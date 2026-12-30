@@ -1,0 +1,375 @@
+import type { Engine } from '../engine/Engine';
+import type {
+  AssetStatus,
+  CameraMode,
+  DropInAssetKey,
+  SeaState,
+  TelemetrySnapshot,
+  WeatherPreset,
+} from '../types';
+
+const WEATHER_PRESETS: WeatherPreset[] = ['NOON', 'GOLDEN', 'DAWN', 'STORM'];
+const SEA_STATES: SeaState[] = ['CALM', 'MOD', 'ROUGH'];
+const CAMERA_MODES: { mode: CameraMode; key: string; label: string }[] = [
+  { mode: 'CAT1', key: '1', label: 'CAT 1' },
+  { mode: 'ORBIT', key: '2', label: 'ORBIT' },
+  { mode: 'ISLAND', key: '3', label: 'ISLAND' },
+  { mode: 'LOWPASS', key: '4', label: 'LOW PASS' },
+];
+
+const DROP_IN_ASSETS: { key: DropInAssetKey; folder: string }[] = [
+  { key: 'fa18.glb', folder: 'models/' },
+  { key: 'carrier.glb', folder: 'models/' },
+  { key: 'crew.glb', folder: 'models/' },
+  { key: 'rain_loop.mp3', folder: 'audio/' },
+  { key: 'thunder.mp3', folder: 'audio/' },
+];
+
+/**
+ * Responsive naval tactical HUD with 12px safe viewport margins,
+ * weather/sea/camera/audio controls, and the [F3] Telemetry & Drop-In Assets panel.
+ */
+export class Overlay {
+  private readonly root: HTMLElement;
+  private readonly engine: Engine;
+
+  private readonly weatherButtons = new Map<WeatherPreset, HTMLButtonElement>();
+  private readonly seaButtons = new Map<SeaState, HTMLButtonElement>();
+  private readonly cameraButtons = new Map<CameraMode, HTMLButtonElement>();
+  private readonly assetBadgeEls = new Map<DropInAssetKey, HTMLElement>();
+
+  private audioButton!: HTMLButtonElement;
+  private f3ToggleButton!: HTMLButtonElement;
+  private telemetryPanel!: HTMLElement;
+
+  private fpsEl!: HTMLElement;
+  private frameEl!: HTMLElement;
+  private drawEl!: HTMLElement;
+  private triEl!: HTMLElement;
+  private deckEl!: HTMLElement;
+  private flipJetBtn!: HTMLButtonElement;
+  private flipCarrierBtn!: HTMLButtonElement;
+  private stormFlashBtn!: HTMLButtonElement;
+
+  private telemetryVisible = true;
+  private unsubscribeTelemetry: () => void;
+
+  constructor(root: HTMLElement, engine: Engine) {
+    this.root = root;
+    this.engine = engine;
+
+    this.renderShell();
+    this.bindKeyboard();
+    this.unsubscribeTelemetry = this.engine.subscribeTelemetry((snap) => {
+      this.sync(snap);
+    });
+  }
+
+  public dispose(): void {
+    this.unsubscribeTelemetry();
+    window.removeEventListener('keydown', this.handleKeyDown);
+  }
+
+  private renderShell(): void {
+    this.root.innerHTML = '';
+
+    const hud = document.createElement('div');
+    hud.className = 'rt-hud';
+
+    // Top-left control dock
+    const topLeft = document.createElement('section');
+    topLeft.className = 'rt-panel rt-top-left';
+
+    const header = document.createElement('div');
+    header.className = 'rt-header';
+    header.innerHTML = `
+      <div class="rt-title-wrap">
+        <span class="rt-dot"></span>
+        <span class="rt-title">ROLLING THUNDER</span>
+      </div>
+      <span class="rt-phase">CVN-76 // DECK OPS</span>
+    `;
+    topLeft.appendChild(header);
+
+    // Weather preset row
+    const weatherRow = document.createElement('div');
+    weatherRow.className = 'rt-row';
+    const weatherLabel = document.createElement('span');
+    weatherLabel.className = 'rt-label';
+    weatherLabel.textContent = 'SKY';
+    weatherRow.appendChild(weatherLabel);
+
+    const weatherGroup = document.createElement('div');
+    weatherGroup.className = 'rt-btn-group';
+    for (const preset of WEATHER_PRESETS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rt-btn';
+      btn.textContent = preset;
+      btn.addEventListener('click', () => this.engine.setWeather(preset));
+      this.weatherButtons.set(preset, btn);
+      weatherGroup.appendChild(btn);
+    }
+    weatherRow.appendChild(weatherGroup);
+    topLeft.appendChild(weatherRow);
+
+    // Sea state + audio row
+    const seaRow = document.createElement('div');
+    seaRow.className = 'rt-row';
+    const seaLabel = document.createElement('span');
+    seaLabel.className = 'rt-label';
+    seaLabel.textContent = 'SEA';
+    seaRow.appendChild(seaLabel);
+
+    const seaGroup = document.createElement('div');
+    seaGroup.className = 'rt-btn-group';
+    for (const sea of SEA_STATES) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rt-btn';
+      btn.textContent = sea;
+      btn.addEventListener('click', () => this.engine.setSeaState(sea));
+      this.seaButtons.set(sea, btn);
+      seaGroup.appendChild(btn);
+    }
+
+    this.audioButton = document.createElement('button');
+    this.audioButton.type = 'button';
+    this.audioButton.className = 'rt-btn rt-btn-audio';
+    this.audioButton.textContent = '[M] AUDIO';
+    this.audioButton.addEventListener('click', () => this.engine.toggleAudioMute());
+    seaGroup.appendChild(this.audioButton);
+
+    this.f3ToggleButton = document.createElement('button');
+    this.f3ToggleButton.type = 'button';
+    this.f3ToggleButton.className = 'rt-btn rt-btn-f3';
+    this.f3ToggleButton.textContent = '[F3]';
+    this.f3ToggleButton.title = 'Toggle Telemetry & Drop-In Assets';
+    this.f3ToggleButton.addEventListener('click', () => this.toggleTelemetry());
+    seaGroup.appendChild(this.f3ToggleButton);
+
+    seaRow.appendChild(seaGroup);
+    topLeft.appendChild(seaRow);
+
+    // Top-right [F3] Telemetry & Drop-In Assets panel
+    const telemetry = document.createElement('aside');
+    telemetry.className = 'rt-panel rt-telemetry';
+    this.telemetryPanel = telemetry;
+
+    const telHeader = document.createElement('div');
+    telHeader.className = 'rt-section-title';
+    telHeader.innerHTML = `<span>TELEMETRY</span><span class="rt-kbd">F3</span>`;
+    telemetry.appendChild(telHeader);
+
+    const metricsGrid = document.createElement('div');
+    metricsGrid.className = 'rt-metrics';
+    metricsGrid.innerHTML = `
+      <div class="rt-metric"><span>FPS</span><strong data-m="fps">--</strong></div>
+      <div class="rt-metric"><span>FRAME</span><strong data-m="frame">--</strong></div>
+      <div class="rt-metric"><span>CALLS</span><strong data-m="draws">--</strong></div>
+      <div class="rt-metric"><span>TRIS</span><strong data-m="tris">--</strong></div>
+      <div class="rt-metric rt-metric-wide"><span>DECK ELEV</span><strong data-m="deck">20.00 m</strong></div>
+    `;
+    telemetry.appendChild(metricsGrid);
+
+    this.fpsEl = metricsGrid.querySelector('[data-m="fps"]') as HTMLElement;
+    this.frameEl = metricsGrid.querySelector('[data-m="frame"]') as HTMLElement;
+    this.drawEl = metricsGrid.querySelector('[data-m="draws"]') as HTMLElement;
+    this.triEl = metricsGrid.querySelector('[data-m="tris"]') as HTMLElement;
+    this.deckEl = metricsGrid.querySelector('[data-m="deck"]') as HTMLElement;
+
+    const assetsHeader = document.createElement('div');
+    assetsHeader.className = 'rt-section-title rt-assets-heading';
+    assetsHeader.innerHTML = `<span>DROP-IN ASSETS</span><span class="rt-subhint">public/</span>`;
+    telemetry.appendChild(assetsHeader);
+
+    const assetList = document.createElement('ul');
+    assetList.className = 'rt-asset-list';
+    for (const item of DROP_IN_ASSETS) {
+      const li = document.createElement('li');
+      li.className = 'rt-asset-item';
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'rt-asset-name';
+      nameSpan.title = `public/${item.folder}${item.key}`;
+      nameSpan.textContent = item.key;
+
+      const badge = document.createElement('span');
+      badge.className = 'rt-badge rt-badge-checking';
+      badge.textContent = 'CHECKING';
+
+      li.appendChild(nameSpan);
+      li.appendChild(badge);
+      assetList.appendChild(li);
+      this.assetBadgeEls.set(item.key, badge);
+    }
+    telemetry.appendChild(assetList);
+
+    // GLB alignment flip hints & live buttons
+    const flipRow = document.createElement('div');
+    flipRow.className = 'rt-flip-row';
+
+    this.flipJetBtn = document.createElement('button');
+    this.flipJetBtn.type = 'button';
+    this.flipJetBtn.className = 'rt-btn rt-btn-compact';
+    this.flipJetBtn.addEventListener('click', () => this.engine.toggleFlipJet());
+
+    this.flipCarrierBtn = document.createElement('button');
+    this.flipCarrierBtn.type = 'button';
+    this.flipCarrierBtn.className = 'rt-btn rt-btn-compact';
+    this.flipCarrierBtn.addEventListener('click', () => this.engine.toggleFlipCarrier());
+
+    flipRow.appendChild(this.flipJetBtn);
+    flipRow.appendChild(this.flipCarrierBtn);
+    telemetry.appendChild(flipRow);
+
+    // Bottom-left camera selector dock
+    const bottomLeft = document.createElement('section');
+    bottomLeft.className = 'rt-panel rt-bottom-left';
+
+    const camGroup = document.createElement('div');
+    camGroup.className = 'rt-btn-group';
+    for (const cam of CAMERA_MODES) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rt-btn';
+      btn.textContent = `[${cam.key}] ${cam.label}`;
+      btn.addEventListener('click', () => this.engine.setCameraMode(cam.mode));
+      this.cameraButtons.set(cam.mode, btn);
+      camGroup.appendChild(btn);
+    }
+
+    this.stormFlashBtn = document.createElement('button');
+    this.stormFlashBtn.type = 'button';
+    this.stormFlashBtn.className = 'rt-btn rt-btn-lightning';
+    this.stormFlashBtn.textContent = '[L] BOLT';
+    this.stormFlashBtn.title = 'Trigger Lightning & Delayed Thunder (STORM)';
+    this.stormFlashBtn.addEventListener('click', () => this.engine.triggerLightningTest());
+    camGroup.appendChild(this.stormFlashBtn);
+
+    bottomLeft.appendChild(camGroup);
+
+    hud.appendChild(topLeft);
+    hud.appendChild(telemetry);
+    hud.appendChild(bottomLeft);
+    this.root.appendChild(hud);
+  }
+
+  private toggleTelemetry(): void {
+    this.telemetryVisible = !this.telemetryVisible;
+    this.telemetryPanel.classList.toggle('is-hidden', !this.telemetryVisible);
+    this.f3ToggleButton.classList.toggle('is-active', this.telemetryVisible);
+  }
+
+  private sync(snap: TelemetrySnapshot): void {
+    for (const [preset, btn] of this.weatherButtons) {
+      btn.classList.toggle('is-active', snap.weather === preset);
+    }
+    for (const [sea, btn] of this.seaButtons) {
+      btn.classList.toggle('is-active', snap.seaState === sea);
+    }
+    for (const [mode, btn] of this.cameraButtons) {
+      btn.classList.toggle('is-active', snap.cameraMode === mode);
+    }
+
+    // Audio button state
+    if (snap.audio.muted) {
+      this.audioButton.textContent = '[M] MUTED';
+      this.audioButton.classList.remove('is-active');
+    } else if (!snap.audio.unlocked) {
+      this.audioButton.textContent = '[M] AUDIO';
+      this.audioButton.classList.remove('is-active');
+    } else {
+      this.audioButton.textContent = '[M] AUDIO ON';
+      this.audioButton.classList.add('is-active');
+    }
+
+    this.f3ToggleButton.classList.toggle('is-active', this.telemetryVisible);
+    this.stormFlashBtn.style.display = snap.weather === 'STORM' ? 'inline-flex' : 'none';
+
+    // Telemetry metrics
+    this.fpsEl.textContent = String(snap.fps);
+    this.frameEl.textContent = `${snap.frameTimeMs.toFixed(1)}ms`;
+    this.drawEl.textContent = String(snap.drawCalls);
+    this.triEl.textContent =
+      snap.triangles >= 1000
+        ? `${(snap.triangles / 1000).toFixed(1)}k`
+        : String(snap.triangles);
+    this.deckEl.textContent = `${snap.deckHeight.toFixed(2)} m`;
+
+    // Drop-in asset badges
+    for (const item of DROP_IN_ASSETS) {
+      const badge = this.assetBadgeEls.get(item.key);
+      if (!badge) continue;
+      const status: AssetStatus = snap.assets[item.key];
+      badge.textContent = status;
+      badge.className = `rt-badge rt-badge-${status.toLowerCase()}`;
+    }
+
+    // Flip Jet & Flip Carrier indicators
+    this.flipJetBtn.textContent = `[J] Flip Jet ${snap.jetFlipped ? '180°' : '0°'}`;
+    this.flipJetBtn.classList.toggle('is-active', snap.jetFlipped);
+
+    this.flipCarrierBtn.textContent = `[K] Flip Carrier ${snap.carrierFlipped ? '180°' : '0°'}`;
+    this.flipCarrierBtn.classList.toggle('is-active', snap.carrierFlipped);
+  }
+
+  private bindKeyboard(): void {
+    window.addEventListener('keydown', this.handleKeyDown);
+  }
+
+  private handleKeyDown = (event: KeyboardEvent): void => {
+    const target = event.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+    ) {
+      return;
+    }
+
+    if (event.key === 'F3') {
+      event.preventDefault();
+      this.toggleTelemetry();
+      return;
+    }
+
+    if (event.metaKey || event.ctrlKey || event.altKey) {
+      return;
+    }
+
+    switch (event.key.toLowerCase()) {
+      case '1':
+        this.engine.setCameraMode('CAT1');
+        break;
+      case '2':
+        this.engine.setCameraMode('ORBIT');
+        break;
+      case '3':
+        this.engine.setCameraMode('ISLAND');
+        break;
+      case '4':
+        this.engine.setCameraMode('LOWPASS');
+        break;
+      case 'j':
+        this.engine.toggleFlipJet();
+        break;
+      case 'k':
+        this.engine.toggleFlipCarrier();
+        break;
+      case 'm':
+        this.engine.toggleAudioMute();
+        break;
+      case 'w':
+        this.engine.cycleWeather();
+        break;
+      case 's':
+        this.engine.cycleSeaState();
+        break;
+      case 'l':
+        this.engine.triggerLightningTest();
+        break;
+      default:
+        break;
+    }
+  };
+}
