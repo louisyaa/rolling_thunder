@@ -15,6 +15,7 @@ import { HornetFleet } from '../scene/HornetModel';
 import { Ocean } from '../scene/Ocean';
 import type {
   CameraMode,
+  DestructionReason,
   SeaState,
   TelemetrySnapshot,
   WeatherPreset,
@@ -117,8 +118,13 @@ export class Engine {
   private readonly tmpDelta = new THREE.Vector3();
   private readonly tmpCarrierPos = new THREE.Vector3();
   private readonly tmpNosePos = new THREE.Vector3();
+  private readonly tmpRightEnginePos = new THREE.Vector3();
   private readonly tmpToCam = new THREE.Vector3();
   private readonly tmpVelDir = new THREE.Vector3();
+  private readonly destructionOrigin = new THREE.Vector3();
+  private playerDestroyed = false;
+  private preCrashCameraMode: CameraMode | null = null;
+  private destructionElapsed = 0;
   private readonly tmpOrbitEuler = new THREE.Euler(0, 0, 0, 'YXZ');
   private readonly tmpOrbitQuat = new THREE.Quaternion();
   private readonly tmpOrbitYawQuat = new THREE.Quaternion();
@@ -214,14 +220,18 @@ export class Engine {
       },
       onWireTrap: () => {
         this.jetAudio.playWireTrap();
+        this.hornetFleet.setEngineFire(false);
         this.weaponsSystem.replenishAll();
+        this.weaponsSystem.syncPlayerHealth(100, false);
+        this.emitTelemetryNow();
       },
       onCrash: (reason) => {
-        if (reason !== 'MISSILE') {
-          this.jetAudio.playCrash(reason === 'WATER');
-        }
+        this.triggerPlayerDestruction(reason, this.flightPhysics.position);
       },
       onReset: () => {
+        this.playerDestroyed = false;
+        this.hornetFleet.playerGroup.visible = true;
+        this.hornetFleet.setEngineFire(false);
         this.jetAudio?.reset();
         this.weaponsSystem.resetOnCat1();
         this.enemyManager.clearThreatLocks();
@@ -230,10 +240,9 @@ export class Engine {
         this.prevChaseAheadOfMachCone = false;
         this.prevTowerAheadOfMachCone = false;
         this.recenterFreeLook(true);
-        if (this.cameraMode === 'ORBIT') {
-          this.snapOrbitCameraToPlayer();
-        }
-        this.emitTelemetryNow();
+        const restoreMode = this.preCrashCameraMode ?? this.cameraMode;
+        this.preCrashCameraMode = null;
+        this.setCameraMode(restoreMode);
       },
     });
     this.scene.add(this.flightPhysics.effectsGroup);
@@ -245,6 +254,9 @@ export class Engine {
       },
       onLaunchEnemyMissile: (origin, vel, dir) => {
         this.weaponsSystem.spawnEnemyMissile(origin, vel, dir);
+      },
+      onFireEnemyCannon: (origin, dir, banditVel) => {
+        this.weaponsSystem.spawnEnemyTracer(origin, dir, banditVel);
       },
       onBanditDamaged: (hitPos, vel) => {
         this.weaponsSystem.spawnHitSparks(hitPos, vel);
@@ -273,14 +285,48 @@ export class Engine {
       onWeaponSwitch: () => {
         this.jetAudio.playWeaponSelectClick();
       },
-      onPlayerDamaged: (_dmg, fatal, impactPos) => {
-        this.weaponsSystem.spawnExplosion(impactPos, fatal ? 1.1 : 0.55);
-        this.jetAudio.playExplosion(impactPos, this.camera.position, 1.25);
-        if (fatal) {
-          this.flightPhysics.triggerCombatCrash();
-        } else {
-          this.flightPhysics.applyExternalShake(1.15);
+      onBulletWhiz: () => {
+        this.jetAudio.playBulletWhiz();
+      },
+      onPlayerMissileHit: (damage, impactPos) => {
+        const outcome = this.flightPhysics.applyMissileHit(damage);
+        if (outcome === 'DAMAGED') {
+          const hp = this.flightPhysics.getPlayerHealth();
+          const onFire = this.flightPhysics.isEngineOnFire();
+          this.weaponsSystem.syncPlayerHealth(hp, onFire, 0.85);
+          this.weaponsSystem.spawnHitBurst(impactPos, this.flightPhysics.velocity);
+          this.hornetFleet.setEngineFire(onFire);
+          this.jetAudio.playDamageImpact();
+          this.jetAudio.playMasterCautionChime();
+          this.emitTelemetryNow();
+        } else if (outcome === 'DESTROYED') {
+          this.triggerPlayerDestruction('MISSILE', impactPos);
         }
+      },
+      onPlayerGunHit: (damage, impactPos) => {
+        const outcome = this.flightPhysics.applyGunHit(damage);
+        if (outcome === 'DESTROYED') {
+          this.triggerPlayerDestruction('GUNFIRE', impactPos);
+        } else if (outcome === 'IGNITED') {
+          const hp = this.flightPhysics.getPlayerHealth();
+          const onFire = this.flightPhysics.isEngineOnFire();
+          this.weaponsSystem.syncPlayerHealth(hp, onFire, 0.85);
+          this.weaponsSystem.spawnHitBurst(impactPos, this.flightPhysics.velocity);
+          this.hornetFleet.setEngineFire(onFire);
+          this.jetAudio.playDamageImpact();
+          this.jetAudio.playMasterCautionChime();
+          this.emitTelemetryNow();
+        } else if (outcome === 'DAMAGED') {
+          const hp = this.flightPhysics.getPlayerHealth();
+          const onFire = this.flightPhysics.isEngineOnFire();
+          this.weaponsSystem.syncPlayerHealth(hp, onFire, 0.32);
+          this.weaponsSystem.spawnHitSparks(impactPos, this.flightPhysics.velocity);
+          this.jetAudio.playGunHitOnPlayer();
+          this.emitTelemetryNow();
+        }
+      },
+      onPlayerMidairCollision: (impactPos) => {
+        this.triggerPlayerDestruction('COLLISION', impactPos);
       },
       onToggleOrSpawnWave: () => {
         this.toggleBandits();
@@ -402,6 +448,16 @@ export class Engine {
   }
 
   public setCameraMode(mode: CameraMode): void {
+    if (this.playerDestroyed) {
+      this.cameraMode = mode;
+      this.preCrashCameraMode = mode;
+      this.cockpit.setVisible(false);
+      this.hornetFleet.playerGroup.visible = false;
+      this.controls.enabled = false;
+      this.emitTelemetryNow();
+      return;
+    }
+
     this.cameraMode = mode;
     this.prevChaseAheadOfMachCone = false;
     this.prevTowerAheadOfMachCone = false;
@@ -520,6 +576,54 @@ export class Engine {
     this.weaponsSystem.setCombatMode(enabled);
     this.emitTelemetryNow();
     return enabled;
+  }
+
+  /**
+   * Unified destruction trigger for ALL fatal events:
+   * - 'MISSILE' (2nd enemy missile hit, 0% HP)
+   * - 'OCEAN' (water impact, with towering 2-stage white water-column splash burst)
+   * - 'DECK' (hard/gear-up carrier deck crash)
+   * - 'ISLAND' (carrier island superstructure impact)
+   * - 'COLLISION' (mid-air bandit collision)
+   */
+  public triggerPlayerDestruction(
+    reason: DestructionReason,
+    impactPos?: THREE.Vector3
+  ): void {
+    if (this.playerDestroyed) return;
+    this.playerDestroyed = true;
+    this.destructionElapsed = 0;
+    this.destructionOrigin.copy(impactPos ?? this.flightPhysics.position);
+
+    this.flightPhysics.enterDestroyedState(reason);
+    this.preCrashCameraMode = this.cameraMode;
+
+    // Hide intact airframe & 3D cockpit, exit pointer lock cleanly
+    this.hornetFleet.playerGroup.visible = false;
+    this.hornetFleet.setEngineFire(false);
+    this.cockpit.setVisible(false);
+    this.exitPointerLockSafe();
+
+    // Clear threat locks & spawn massive fireball + shockwave + 28 tumbling wreckage chunks
+    this.enemyManager.clearThreatLocks();
+    this.weaponsSystem.setPlayerDestroyed(true);
+    this.weaponsSystem.spawnPlayerWreckageExplosion(
+      this.destructionOrigin,
+      this.flightPhysics.velocity,
+      reason === 'OCEAN'
+    );
+
+    this.jetAudio.playExplosion(this.destructionOrigin, this.camera.position, 1.45);
+    this.jetAudio.playCrash(reason === 'OCEAN');
+
+    if (this.cameraMode !== 'TOWER') {
+      this.controls.enabled = false;
+      this.camera.near = 0.5;
+      this.camera.fov = 56;
+      this.camera.updateProjectionMatrix();
+    }
+
+    this.emitTelemetryNow();
   }
 
   public triggerLightningTest(): void {
@@ -750,6 +854,29 @@ export class Engine {
 
   private updateActiveCamera(delta: number, flight: TelemetrySnapshot['flight']): void {
     const playerPos = this.flightPhysics.position;
+
+    if (this.playerDestroyed && this.cameraMode !== 'TOWER') {
+      this.destructionElapsed += delta;
+      const t = Math.min(1, this.destructionElapsed / 5.5);
+      const radius = THREE.MathUtils.lerp(28, 58, t);
+      const angle = 0.65 + this.destructionElapsed * 0.18;
+      const height = Math.max(4.5, THREE.MathUtils.lerp(Math.max(7, this.destructionOrigin.y + 8), this.destructionOrigin.y + 18, t));
+      const shake = this.flightPhysics.getCameraShakeIntensity() * 0.14;
+      this.camera.position.set(
+        this.destructionOrigin.x + Math.cos(angle) * radius + Math.sin(this.elapsed * 53) * shake,
+        Math.max(4.5, height + Math.cos(this.elapsed * 61) * shake),
+        this.destructionOrigin.z + Math.sin(angle) * radius
+      );
+      this.tmpLookTarget.set(
+        this.destructionOrigin.x,
+        Math.max(2.0, this.destructionOrigin.y + 3.0),
+        this.destructionOrigin.z
+      );
+      this.camera.up.set(0, 1, 0);
+      this.camera.lookAt(this.tmpLookTarget);
+      this.camera.updateMatrixWorld(true);
+      return;
+    }
 
     // Smoothly damp free-look yaw & pitch for buttery head / orbit motion
     const lookSmooth = 1 - Math.exp(-delta * 16.0);
@@ -987,6 +1114,7 @@ export class Engine {
         delta,
         this.elapsed,
         this.flightPhysics.position,
+        this.flightPhysics.velocity,
         flight.phase,
         flight.onDeck,
         this.tmpCarrierPos,
@@ -1005,7 +1133,9 @@ export class Engine {
         this.flightPhysics.velocity,
         this.aimDirectionWorld,
         this.camera.position,
-        this.enemyManager
+        this.enemyManager,
+        this.hornetFleet.getRightEngineWorldPos(this.tmpRightEnginePos),
+        this.carrier.getDeckHeight()
       );
       const combat = this.weaponsSystem.getSnapshot();
 
@@ -1090,7 +1220,7 @@ export class Engine {
 
       // 10. Render crisp 2D Phosphor-Green Collimated HUD + Off-Boresight JHMCS + Combat Symbology
       const glassRect =
-        this.cameraMode === 'COCKPIT'
+        this.cameraMode === 'COCKPIT' && !this.playerDestroyed
           ? this.cockpit.projectHudGlassRect(this.camera, this.viewportW, this.viewportH)
           : null;
 

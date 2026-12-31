@@ -46,6 +46,9 @@ export class Overlay {
   private readonly assetBadgeEls = new Map<DropInAssetKey, HTMLElement>();
 
   private hudEl!: HTMLElement;
+  private topLeftPanel!: HTMLElement;
+  private menuCollapsedPill!: HTMLButtonElement;
+  private menuPillDot!: HTMLElement;
   private phaseEl!: HTMLElement;
   private audioButton!: HTMLButtonElement;
   private banditsButton!: HTMLButtonElement;
@@ -57,10 +60,12 @@ export class Overlay {
   private drawEl!: HTMLElement;
   private triEl!: HTMLElement;
   private deckEl!: HTMLElement;
+  private hpEl!: HTMLElement;
   private flipJetBtn!: HTMLButtonElement;
   private stormFlashBtn!: HTMLButtonElement;
 
   private telemetryVisible = false;
+  private topPanelCollapsed = false;
   private unsubscribeTelemetry: () => void;
 
   constructor(root: HTMLElement, engine: Engine) {
@@ -88,6 +93,7 @@ export class Overlay {
     // Top-left control dock
     const topLeft = document.createElement('section');
     topLeft.className = 'rt-panel rt-top-left';
+    this.topLeftPanel = topLeft;
 
     const header = document.createElement('div');
     header.className = 'rt-header';
@@ -96,10 +102,31 @@ export class Overlay {
         <span class="rt-dot"></span>
         <span class="rt-title">ROLLING THUNDER</span>
       </div>
-      <span class="rt-phase">CVN-76 // FREE FLIGHT</span>
+      <div class="rt-header-right">
+        <span class="rt-phase">CVN-76 // FREE FLIGHT</span>
+        <button type="button" class="rt-btn-collapse" title="Hide top-left settings panel ([O])" aria-label="Hide top-left settings panel">&minus; [O]</button>
+      </div>
     `;
     this.phaseEl = header.querySelector('.rt-phase') as HTMLElement;
+    const collapseBtn = header.querySelector('.rt-btn-collapse') as HTMLButtonElement;
+    collapseBtn.addEventListener('click', () => {
+      collapseBtn.blur();
+      this.toggleTopPanel();
+    });
     topLeft.appendChild(header);
+
+    // Floating collapsed pill shown when top-left panel is hidden ([O])
+    const menuPill = document.createElement('button');
+    menuPill.type = 'button';
+    menuPill.className = 'rt-panel rt-menu-pill is-hidden';
+    menuPill.title = 'Show settings panel ([O])';
+    menuPill.innerHTML = `<span class="rt-menu-pill-dot"></span><span>[O] MENU</span>`;
+    menuPill.addEventListener('click', () => {
+      menuPill.blur();
+      this.toggleTopPanel();
+    });
+    this.menuCollapsedPill = menuPill;
+    this.menuPillDot = menuPill.querySelector('.rt-menu-pill-dot') as HTMLElement;
 
     // Weather preset row
     const weatherRow = document.createElement('div');
@@ -205,6 +232,7 @@ export class Overlay {
       <div class="rt-metric"><span>CALLS</span><strong data-m="draws">--</strong></div>
       <div class="rt-metric"><span>TRIS</span><strong data-m="tris">--</strong></div>
       <div class="rt-metric rt-metric-wide"><span>DECK ELEV</span><strong data-m="deck">20.00 m</strong></div>
+      <div class="rt-metric rt-metric-wide"><span>AIRFRAME</span><strong data-m="hp">100%</strong></div>
     `;
     telemetry.appendChild(metricsGrid);
 
@@ -213,6 +241,7 @@ export class Overlay {
     this.drawEl = metricsGrid.querySelector('[data-m="draws"]') as HTMLElement;
     this.triEl = metricsGrid.querySelector('[data-m="tris"]') as HTMLElement;
     this.deckEl = metricsGrid.querySelector('[data-m="deck"]') as HTMLElement;
+    this.hpEl = metricsGrid.querySelector('[data-m="hp"]') as HTMLElement;
 
     const assetsHeader = document.createElement('div');
     assetsHeader.className = 'rt-section-title rt-assets-heading';
@@ -303,6 +332,7 @@ export class Overlay {
     bottomLeft.appendChild(camGroup);
 
     hud.appendChild(topLeft);
+    hud.appendChild(this.menuCollapsedPill);
     hud.appendChild(telemetry);
     hud.appendChild(bottomLeft);
     this.root.appendChild(hud);
@@ -312,6 +342,12 @@ export class Overlay {
     this.telemetryVisible = !this.telemetryVisible;
     this.telemetryPanel.classList.toggle('is-hidden', !this.telemetryVisible);
     this.f3ToggleButton.classList.toggle('is-active', this.telemetryVisible);
+  }
+
+  private toggleTopPanel(): void {
+    this.topPanelCollapsed = !this.topPanelCollapsed;
+    this.topLeftPanel.classList.toggle('is-collapsed', this.topPanelCollapsed);
+    this.menuCollapsedPill.classList.toggle('is-hidden', !this.topPanelCollapsed);
   }
 
   private sync(snap: TelemetrySnapshot): void {
@@ -349,6 +385,11 @@ export class Overlay {
 
     const banditsOn = Boolean(snap.combat?.combatEnabled);
     this.phaseEl.textContent = banditsOn ? 'CVN-76 // COMBAT OPS' : 'CVN-76 // FREE FLIGHT';
+    this.menuPillDot.classList.toggle('is-bandits', banditsOn);
+    this.menuPillDot.classList.toggle(
+      'is-audio-locked',
+      !banditsOn && !snap.audio.muted && !snap.audio.unlocked
+    );
     this.banditsButton.classList.remove('rt-btn-bandits-off', 'rt-btn-bandits-on');
     if (banditsOn) {
       this.banditsButton.textContent = '[K] BANDITS: ON';
@@ -375,6 +416,15 @@ export class Overlay {
         ? `${(snap.triangles / 1000).toFixed(1)}k`
         : String(snap.triangles);
     this.deckEl.textContent = `${snap.deckHeight.toFixed(2)} m`;
+    const hp = Math.round(snap.flight.playerHealth);
+    this.hpEl.textContent =
+      snap.flight.phase === 'CRASHED'
+        ? '0% · DESTROYED'
+        : snap.flight.engineFire
+          ? `${hp}% · ENG FIRE`
+          : `${hp}%`;
+    this.hpEl.style.color =
+      snap.flight.phase === 'CRASHED' || snap.flight.engineFire ? '#ff5a5a' : '#6ee7b7';
 
     // Drop-in asset badges
     for (const item of DROP_IN_ASSETS) {
@@ -454,6 +504,10 @@ export class Overlay {
         break;
       case 'l':
         this.engine.triggerLightningTest();
+        break;
+      case 'o':
+        event.preventDefault();
+        this.toggleTopPanel();
         break;
       default:
         break;

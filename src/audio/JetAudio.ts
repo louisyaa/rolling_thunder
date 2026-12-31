@@ -92,6 +92,10 @@ export class JetAudio {
   private lastMissileLaunchMs = 0;
   private lastFlarePopMs = 0;
   private lastExplosionMs = 0;
+  private lastDamageImpactMs = 0;
+  private lastCautionChimeMs = 0;
+  private lastBulletWhizMs = 0;
+  private lastGunHitMs = 0;
 
   constructor(audioCore: AudioCore) {
     this.audioCore = audioCore;
@@ -1131,6 +1135,352 @@ export class JetAudio {
     };
     osc.start(now);
     osc.stop(now + 0.036);
+  }
+
+  /**
+   * Heavy metallic hull thud + aluminum airframe crunch/shrapnel burst for missile Hit 1 (50% HP).
+   */
+  public playDamageImpact(): void {
+    const ctx = this.audioCore.getContext();
+    if (
+      this.disposed ||
+      !this.graphBuilt ||
+      !this.busGain ||
+      !ctx ||
+      ctx.state !== 'running' ||
+      this.audioCore.isMuted() ||
+      !this.noiseBuffer
+    ) {
+      return;
+    }
+    const nowMs = performance.now();
+    if (nowMs - this.lastDamageImpactMs < 250) return;
+    this.lastDamageImpactMs = nowMs;
+
+    const now = safeTime(ctx);
+    const dest = this.busGain;
+
+    // 1. Deep punchy hull impact thud (140 -> 28 Hz)
+    const thud = ctx.createOscillator();
+    const thudGain = ctx.createGain();
+    thudGain.gain.value = 0.0;
+    thud.type = 'triangle';
+    safeSetValue(thud.frequency, safeFreq(140, ctx), now);
+    safeExpRamp(thud.frequency, safeFreq(28, ctx), now + 0.34);
+    safeSetValue(thudGain.gain, 0.0, now);
+    safeLinearRamp(thudGain.gain, 0.85, now + 0.005);
+    safeExpRamp(thudGain.gain, safeExpGain(0.001), now + 0.36);
+    thud.connect(thudGain);
+    thudGain.connect(dest);
+    thud.onended = () => {
+      try {
+        thud.disconnect();
+        thudGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    thud.start(now);
+    thud.stop(now + 0.38);
+
+    // 2. Dissonant metallic airframe clang partials (510 Hz & 790 Hz)
+    const freqs = [510, 790];
+    for (let i = 0; i < freqs.length; i++) {
+      const mOsc = ctx.createOscillator();
+      const mFilter = ctx.createBiquadFilter();
+      const mGain = ctx.createGain();
+      mOsc.type = 'sawtooth';
+      mFilter.type = 'bandpass';
+      mFilter.frequency.value = safeFreq(freqs[i], ctx);
+      mFilter.Q.value = safeQ(3.4);
+      mGain.gain.value = 0.0;
+      safeSetValue(mOsc.frequency, safeFreq(freqs[i], ctx), now);
+      safeExpRamp(mOsc.frequency, safeFreq(freqs[i] * 0.72, ctx), now + 0.22);
+      safeSetValue(mGain.gain, 0.0, now);
+      safeLinearRamp(mGain.gain, i === 0 ? 0.24 : 0.16, now + 0.004);
+      safeExpRamp(mGain.gain, safeExpGain(0.001), now + 0.24);
+      mOsc.connect(mFilter);
+      mFilter.connect(mGain);
+      mGain.connect(dest);
+      mOsc.onended = () => {
+        try {
+          mOsc.disconnect();
+          mFilter.disconnect();
+          mGain.disconnect();
+        } catch {
+          // Ignore
+        }
+      };
+      mOsc.start(now);
+      mOsc.stop(now + 0.26);
+    }
+
+    // 3. Crisp shrapnel crunch noise burst (1600 -> 280 Hz)
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    src.loop = true;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = safeFreq(1600, ctx);
+    safeSetValue(lp.frequency, safeFreq(1600, ctx), now);
+    safeExpRamp(lp.frequency, safeFreq(280, ctx), now + 0.28);
+    const nGain = ctx.createGain();
+    nGain.gain.value = 0.0;
+    safeSetValue(nGain.gain, 0.0, now);
+    safeLinearRamp(nGain.gain, 0.56, now + 0.004);
+    safeExpRamp(nGain.gain, safeExpGain(0.001), now + 0.3);
+    src.connect(lp);
+    lp.connect(nGain);
+    nGain.connect(dest);
+    src.onended = () => {
+      try {
+        src.disconnect();
+        lp.disconnect();
+        nGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    src.start(now);
+    src.stop(now + 0.32);
+  }
+
+  /**
+   * Authentic brief F/A-18E dual-tone cockpit Master Caution alert ("deedle-deedle").
+   */
+  public playMasterCautionChime(): void {
+    const ctx = this.audioCore.getContext();
+    if (
+      this.disposed ||
+      !this.graphBuilt ||
+      !this.busGain ||
+      !ctx ||
+      ctx.state !== 'running' ||
+      this.audioCore.isMuted()
+    ) {
+      return;
+    }
+    const nowMs = performance.now();
+    if (nowMs - this.lastCautionChimeMs < 2200) return;
+    this.lastCautionChimeMs = nowMs;
+
+    const now = safeTime(ctx, 0.08);
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    gain.gain.value = 0.0;
+
+    // 880 -> 1175 -> 880 -> 1175 Hz over ~0.42s
+    safeSetValue(osc.frequency, safeFreq(880, ctx), now);
+    safeSetValue(osc.frequency, safeFreq(1175, ctx), now + 0.095);
+    safeSetValue(osc.frequency, safeFreq(880, ctx), now + 0.21);
+    safeSetValue(osc.frequency, safeFreq(1175, ctx), now + 0.305);
+
+    safeSetValue(gain.gain, 0.0, now);
+    safeLinearRamp(gain.gain, 0.11, now + 0.008);
+    safeSetValue(gain.gain, 0.11, now + 0.185);
+    safeLinearRamp(gain.gain, 0.02, now + 0.2);
+    safeLinearRamp(gain.gain, 0.11, now + 0.218);
+    safeSetValue(gain.gain, 0.11, now + 0.39);
+    safeExpRamp(gain.gain, safeExpGain(0.001), now + 0.43);
+
+    osc.connect(gain);
+    gain.connect(this.busGain);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    osc.start(now);
+    osc.stop(now + 0.45);
+  }
+
+  /**
+   * Crisp supersonic ballistic bullet whiz / Doppler snap when an enemy 30mm tracer passes within 18m.
+   */
+  public playBulletWhiz(): void {
+    const ctx = this.audioCore.getContext();
+    if (
+      this.disposed ||
+      !this.graphBuilt ||
+      !this.busGain ||
+      !ctx ||
+      ctx.state !== 'running' ||
+      this.audioCore.isMuted() ||
+      !this.noiseBuffer
+    ) {
+      return;
+    }
+    const nowMs = performance.now();
+    if (nowMs - this.lastBulletWhizMs < 85) return;
+    this.lastBulletWhizMs = nowMs;
+
+    const now = safeTime(ctx);
+    const dest = this.busGain;
+
+    // 1. Air-rip bandpass noise snap (3800 -> 950 Hz)
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    src.loop = true;
+
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.Q.value = safeQ(2.4);
+    bp.frequency.value = safeFreq(3800, ctx);
+    safeSetValue(bp.frequency, safeFreq(3800, ctx), now);
+    safeExpRamp(bp.frequency, safeFreq(950, ctx), now + 0.072);
+
+    const nGain = ctx.createGain();
+    nGain.gain.value = 0.0;
+    safeSetValue(nGain.gain, 0.0, now);
+    safeLinearRamp(nGain.gain, 0.22, now + 0.008);
+    safeExpRamp(nGain.gain, safeExpGain(0.001), now + 0.078);
+
+    src.connect(bp);
+    bp.connect(nGain);
+    nGain.connect(dest);
+    src.onended = () => {
+      try {
+        src.disconnect();
+        bp.disconnect();
+        nGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    src.start(now);
+    src.stop(now + 0.09);
+
+    // 2. Crisp Doppler zip oscillator (1650 -> 420 Hz)
+    const osc = ctx.createOscillator();
+    const oGain = ctx.createGain();
+    osc.type = 'triangle';
+    oGain.gain.value = 0.0;
+    safeSetValue(osc.frequency, safeFreq(1650, ctx), now);
+    safeExpRamp(osc.frequency, safeFreq(420, ctx), now + 0.065);
+    safeSetValue(oGain.gain, 0.0, now);
+    safeLinearRamp(oGain.gain, 0.14, now + 0.006);
+    safeExpRamp(oGain.gain, safeExpGain(0.001), now + 0.07);
+    osc.connect(oGain);
+    oGain.connect(dest);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        oGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    osc.start(now);
+    osc.stop(now + 0.08);
+  }
+
+  /**
+   * Sharp metallic hull hit ping + punchy impact thud when an enemy 30mm round strikes the player jet.
+   */
+  public playGunHitOnPlayer(): void {
+    const ctx = this.audioCore.getContext();
+    if (
+      this.disposed ||
+      !this.graphBuilt ||
+      !this.busGain ||
+      !ctx ||
+      ctx.state !== 'running' ||
+      this.audioCore.isMuted() ||
+      !this.noiseBuffer
+    ) {
+      return;
+    }
+    const nowMs = performance.now();
+    if (nowMs - this.lastGunHitMs < 95) return;
+    this.lastGunHitMs = nowMs;
+
+    const now = safeTime(ctx);
+    const dest = this.busGain;
+
+    // 1. Metallic hull ping (920 -> 640 Hz)
+    const ping = ctx.createOscillator();
+    const bp = ctx.createBiquadFilter();
+    const pGain = ctx.createGain();
+    ping.type = 'sawtooth';
+    bp.type = 'bandpass';
+    bp.frequency.value = safeFreq(920, ctx);
+    bp.Q.value = safeQ(4.0);
+    pGain.gain.value = 0.0;
+    safeSetValue(ping.frequency, safeFreq(920, ctx), now);
+    safeExpRamp(ping.frequency, safeFreq(640, ctx), now + 0.09);
+    safeSetValue(pGain.gain, 0.0, now);
+    safeLinearRamp(pGain.gain, 0.24, now + 0.004);
+    safeExpRamp(pGain.gain, safeExpGain(0.001), now + 0.098);
+    ping.connect(bp);
+    bp.connect(pGain);
+    pGain.connect(dest);
+    ping.onended = () => {
+      try {
+        ping.disconnect();
+        bp.disconnect();
+        pGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    ping.start(now);
+    ping.stop(now + 0.11);
+
+    // 2. Punchy airframe impact thud (185 -> 48 Hz)
+    const thud = ctx.createOscillator();
+    const tGain = ctx.createGain();
+    thud.type = 'triangle';
+    tGain.gain.value = 0.0;
+    safeSetValue(thud.frequency, safeFreq(185, ctx), now);
+    safeExpRamp(thud.frequency, safeFreq(48, ctx), now + 0.105);
+    safeSetValue(tGain.gain, 0.0, now);
+    safeLinearRamp(tGain.gain, 0.52, now + 0.003);
+    safeExpRamp(tGain.gain, safeExpGain(0.001), now + 0.115);
+    thud.connect(tGain);
+    tGain.connect(dest);
+    thud.onended = () => {
+      try {
+        thud.disconnect();
+        tGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    thud.start(now);
+    thud.stop(now + 0.125);
+
+    // 3. Brief crunch noise burst (1400 -> 300 Hz)
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    src.loop = true;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = safeFreq(1400, ctx);
+    safeSetValue(lp.frequency, safeFreq(1400, ctx), now);
+    safeExpRamp(lp.frequency, safeFreq(300, ctx), now + 0.085);
+    const nGain = ctx.createGain();
+    nGain.gain.value = 0.0;
+    safeSetValue(nGain.gain, 0.0, now);
+    safeLinearRamp(nGain.gain, 0.3, now + 0.003);
+    safeExpRamp(nGain.gain, safeExpGain(0.001), now + 0.09);
+    src.connect(lp);
+    lp.connect(nGain);
+    nGain.connect(dest);
+    src.onended = () => {
+      try {
+        src.disconnect();
+        lp.disconnect();
+        nGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    src.start(now);
+    src.stop(now + 0.1);
   }
 
   private playRwrChirp(isMissileLaunch: boolean): void {

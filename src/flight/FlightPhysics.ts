@@ -10,14 +10,14 @@ import {
   CAT1_X,
   type Carrier,
 } from '../scene/Carrier';
-import type { FlightPhase, FlightStateSnapshot } from '../types';
+import type { DestructionReason, FlightPhase, FlightStateSnapshot } from '../types';
 
 export interface FlightEventCallbacks {
   onCatapultLaunch?: () => void;
   onMechanicalToggle?: (kind: 'gear' | 'flaps' | 'hook' | 'brake', active: boolean) => void;
   onWireTrap?: (wireNumber: number) => void;
   onBolter?: () => void;
-  onCrash?: (reason: 'WATER' | 'DECK' | 'MISSILE') => void;
+  onCrash?: (reason: DestructionReason) => void;
   onReset?: () => void;
 }
 
@@ -40,6 +40,12 @@ const OSWALD_E = 0.8;
 const THRUST_IDLE_N = 8500;
 const THRUST_MIL_N = 116000; // Twin F414 MIL
 const THRUST_AB_N = 198000; // Twin F414 Full Afterburner
+
+const MAX_PLAYER_HEALTH = 100;
+const HIT_INVULN_DURATION_S = 0.6;
+const GUN_HIT_GRACE_S = 0.12;
+const DAMAGED_THRUST_FACTOR = 0.74;
+const DAMAGED_ROLL_TORQUE_RAD = 2.5 * (Math.PI / 180);
 
 const CAT_DURATION_SEC = 2.3;
 const CAT_STROKE_M = 64.5; // Cat 1 start (-103.5) -> bow edge (-168.0)
@@ -100,7 +106,12 @@ export class FlightPhysics {
   private trapLocalPos = new THREE.Vector3();
   private trapLocalYaw = 0;
   private trapElapsed = 0;
-  private crashReason: 'WATER' | 'DECK' | 'MISSILE' | null = null;
+  private crashReason: DestructionReason | null = null;
+  private playerHealth = MAX_PLAYER_HEALTH;
+  private hitInvulnTimer = 0;
+  private gunHitGraceTimer = 0;
+  private engineFire = false;
+  private repairBannerTimer = 0;
   private bolterTimer = 0;
   private prevAngledHookZ: number | null = null;
 
@@ -185,6 +196,10 @@ export class FlightPhysics {
     catProgress: 0,
     trappedWire: null,
     crashReason: null,
+    playerHealth: MAX_PLAYER_HEALTH,
+    maxHealth: MAX_PLAYER_HEALTH,
+    engineFire: false,
+    repairBannerTimer: 0,
     bolterTimer: 0,
     carrierDistanceNm: 0,
     carrierBearingDeg: 0,
@@ -221,8 +236,8 @@ export class FlightPhysics {
       0.52
     );
 
-    // Initialize ocean splash pool (120 water spray plumes, 1 draw call)
-    const splashCount = 120;
+    // Initialize ocean splash pool (160 water spray plumes, 1 draw call)
+    const splashCount = 160;
     this.splashPositions = new Float32Array(splashCount * 3);
     this.splashAlphas = new Float32Array(splashCount);
     this.splashSizes = new Float32Array(splashCount);
@@ -280,6 +295,72 @@ export class FlightPhysics {
 
   public applyExternalShake(amount: number): void {
     this.externalShake = Math.min(1.6, Math.max(this.externalShake, amount));
+  }
+
+  public getPlayerHealth(): number {
+    return this.playerHealth;
+  }
+
+  public isEngineOnFire(): boolean {
+    return this.engineFire;
+  }
+
+  public applyMissileHit(damage = 50): 'IGNORED' | 'DAMAGED' | 'DESTROYED' {
+    if (this.phase !== 'AIRBORNE' || this.hitInvulnTimer > 0) {
+      return 'IGNORED';
+    }
+    this.hitInvulnTimer = HIT_INVULN_DURATION_S;
+    this.playerHealth = Math.max(0, this.playerHealth - damage);
+    if (this.playerHealth > 0) {
+      this.engineFire = this.playerHealth <= 50;
+      this.applyExternalShake(1.35);
+      return 'DAMAGED';
+    }
+    this.engineFire = false;
+    return 'DESTROYED';
+  }
+
+  public applyGunHit(damage = 10): 'IGNORED' | 'DAMAGED' | 'IGNITED' | 'DESTROYED' {
+    if (this.phase !== 'AIRBORNE' || this.gunHitGraceTimer > 0) {
+      return 'IGNORED';
+    }
+    this.gunHitGraceTimer = GUN_HIT_GRACE_S;
+    const wasOnFire = this.engineFire;
+    this.playerHealth = Math.max(0, this.playerHealth - damage);
+    if (this.playerHealth <= 0) {
+      this.engineFire = false;
+      return 'DESTROYED';
+    }
+    if (this.playerHealth <= 50 && !wasOnFire) {
+      this.engineFire = true;
+      this.applyExternalShake(1.25);
+      return 'IGNITED';
+    }
+    this.applyExternalShake(0.68);
+    return 'DAMAGED';
+  }
+
+  public enterDestroyedState(reason: DestructionReason): void {
+    if (this.phase === 'CRASHED') return;
+    this.phase = 'CRASHED';
+    this.crashReason = reason;
+    this.playerHealth = 0;
+    this.engineFire = false;
+    this.throttle = 0;
+    this.stallWarning = false;
+    this.cameraShakeIntensity = 1.45;
+    this.externalShake = 1.45;
+
+    if (reason === 'MISSILE' || reason === 'GUNFIRE' || reason === 'COLLISION') {
+      this.velocity.multiplyScalar(0.35);
+    } else {
+      this.velocity.multiplyScalar(0.12);
+    }
+
+    if (reason === 'OCEAN') {
+      this.position.y = Math.max(0.5, this.position.y);
+      this.spawnOceanSplash(this.position.x, this.position.z, true);
+    }
   }
 
   public triggerCombatCrash(): void {
@@ -388,6 +469,11 @@ export class FlightPhysics {
     this.trapSpeedMps = 0;
     this.trapElapsed = 0;
     this.crashReason = null;
+    this.playerHealth = MAX_PLAYER_HEALTH;
+    this.hitInvulnTimer = 0;
+    this.gunHitGraceTimer = 0;
+    this.engineFire = false;
+    this.repairBannerTimer = 0;
     this.bolterTimer = 0;
     this.prevAngledHookZ = null;
     this.velocity.set(0, 0, 0);
@@ -438,6 +524,10 @@ export class FlightPhysics {
     s.catProgress = this.catProgress;
     s.trappedWire = this.trappedWire;
     s.crashReason = this.crashReason;
+    s.playerHealth = this.playerHealth;
+    s.maxHealth = MAX_PLAYER_HEALTH;
+    s.engineFire = this.engineFire;
+    s.repairBannerTimer = this.repairBannerTimer;
     s.bolterTimer = this.bolterTimer;
     s.carrierDistanceNm = this.carrierDistanceNm;
     s.carrierBearingDeg = this.carrierBearingDeg;
@@ -490,6 +580,15 @@ export class FlightPhysics {
     }
     if (this.externalShake > 0) {
       this.externalShake = Math.max(0, this.externalShake - dt * 2.8);
+    }
+    if (this.hitInvulnTimer > 0) {
+      this.hitInvulnTimer = Math.max(0, this.hitInvulnTimer - dt);
+    }
+    if (this.gunHitGraceTimer > 0) {
+      this.gunHitGraceTimer = Math.max(0, this.gunHitGraceTimer - dt);
+    }
+    if (this.repairBannerTimer > 0) {
+      this.repairBannerTimer = Math.max(0, this.repairBannerTimer - dt);
     }
 
     // State machine step
@@ -746,9 +845,10 @@ export class FlightPhysics {
         this.onDeck = false;
       }
     } else {
-      // Crisp F/A-18E DFCS pitch, roll, and yaw angular rates
+      // Crisp F/A-18E DFCS pitch, roll, and yaw angular rates (plus ~2.5°/s roll torque on Hit 1)
       const pitchRate = this.smoothPitchInput * 1.18 * authority * highSpeedDamp;
-      const rollRate = this.smoothRollInput * 2.45 * authority;
+      const damageRoll = this.engineFire ? DAMAGED_ROLL_TORQUE_RAD : 0;
+      const rollRate = this.smoothRollInput * 2.45 * authority + damageRoll;
       const yawRate = this.smoothYawInput * 0.62 * authority;
 
       // Natural stall nose-drop + subtle weathercock stabilization when stick neutral
@@ -803,6 +903,10 @@ export class FlightPhysics {
     }
     // High-altitude air-breathing thrust lapse
     thrustN *= Math.pow(airDensity / 1.225, 0.65);
+    // Single-engine limping on Hit 1 (right engine fire caps effective thrust to 74%)
+    if (this.engineFire) {
+      thrustN *= DAMAGED_THRUST_FACTOR;
+    }
 
     // Lift curve vs AoA (with flaps camber & smooth high-AoA stall rolloff)
     const cl0 = 0.14 + (this.flapsDown ? 0.36 : 0.0);
@@ -889,7 +993,7 @@ export class FlightPhysics {
 
     this.position.addScaledVector(this.velocity, dt);
 
-    // Camera feedback: subtle afterburner rumble + stall buffet + transonic Mach 0.98–1.02 buffet
+    // Camera feedback: subtle afterburner rumble + stall buffet + transonic Mach 0.98–1.02 buffet + engine fire vib
     const targetGOffset = this.throttle >= 0.85 ? 0.045 : 0.0;
     this.cameraGOffset += (targetGOffset - this.cameraGOffset) * Math.min(1, dt * 4.5);
     const abShake = this.throttle >= 0.85 ? 0.22 : 0.0;
@@ -899,7 +1003,15 @@ export class FlightPhysics {
       !this.onDeck && curMach > 0.96 && curMach < 1.04
         ? Math.exp(-Math.pow((curMach - 1.0) / 0.022, 2)) * 0.46
         : 0.0;
-    const targetShake = Math.max(abShake, stallShake, deckRollShake, transonicBuffet, this.externalShake);
+    const damageVib = this.engineFire ? 0.24 : 0.0;
+    const targetShake = Math.max(
+      abShake,
+      stallShake,
+      deckRollShake,
+      transonicBuffet,
+      damageVib,
+      this.externalShake
+    );
     if (this.externalShake > this.cameraShakeIntensity) {
       this.cameraShakeIntensity = this.externalShake;
     } else {
@@ -921,7 +1033,7 @@ export class FlightPhysics {
 
     // Island superstructure collision
     if (this.carrier.isInsideIsland(localPos.x, localPos.y, localPos.z)) {
-      this.triggerCrash('DECK');
+      this.triggerCrash('ISLAND');
       return;
     }
 
@@ -983,7 +1095,7 @@ export class FlightPhysics {
     // Ocean impact check
     if (this.position.y <= 0.75) {
       this.position.y = 0.75;
-      this.triggerCrash('WATER');
+      this.triggerCrash('OCEAN');
     }
   }
 
@@ -1035,6 +1147,12 @@ export class FlightPhysics {
     this.onDeck = true;
     this.stallWarning = false;
     this.throttle = 0.0;
+    this.playerHealth = MAX_PLAYER_HEALTH;
+    this.engineFire = false;
+    this.hitInvulnTimer = 0;
+    this.gunHitGraceTimer = 0;
+    this.repairBannerTimer = 4.0;
+    this.fuelPct = Math.max(this.fuelPct, 86.0);
 
     // Store carrier-local yaw along the jet's landing track
     this.tmpFwd.copy(LOCAL_FWD).applyQuaternion(this.quaternion);
@@ -1082,24 +1200,9 @@ export class FlightPhysics {
     this.velocity.copy(this.tmpFwd).multiplyScalar(this.trapSpeedMps);
   }
 
-  private triggerCrash(reason: 'WATER' | 'DECK' | 'MISSILE'): void {
+  private triggerCrash(reason: DestructionReason): void {
     if (this.phase === 'CRASHED') return;
-    this.phase = 'CRASHED';
-    this.crashReason = reason;
-    this.throttle = 0;
-    this.stallWarning = false;
-    if (reason === 'MISSILE') {
-      this.velocity.multiplyScalar(0.35);
-      this.cameraShakeIntensity = 1.45;
-      this.externalShake = 1.45;
-    } else {
-      this.velocity.multiplyScalar(0.15);
-      this.cameraShakeIntensity = 1.2;
-    }
-
-    if (reason === 'WATER') {
-      this.spawnOceanSplash(this.position.x, this.position.z);
-    }
+    this.enterDestroyedState(reason);
     this.callbacks.onCrash?.(reason);
   }
 
@@ -1183,7 +1286,60 @@ export class FlightPhysics {
       (((Math.atan2(toCarrierX, -toCarrierZ) * RAD_TO_DEG) % 360) + 360) % 360;
   }
 
-  private spawnOceanSplash(worldX: number, worldZ: number): void {
+  private spawnOceanSplash(worldX: number, worldZ: number, catastrophic = false): void {
+    if (catastrophic) {
+      // Stage 1: Towering central white water-column geyser
+      for (let i = 0; i < 55; i++) {
+        const angle = Math.random() * Math.PI * 2;
+        const radialSpeed = 1.5 + Math.random() * 7.0;
+        const upSpeed = 28 + Math.random() * 36;
+        this.tmpPuffPos.set(
+          worldX + (Math.random() - 0.5) * 6,
+          0.6 + Math.random() * 2.5,
+          worldZ + (Math.random() - 0.5) * 6
+        );
+        this.tmpPuffVel.set(
+          Math.cos(angle) * radialSpeed,
+          upSpeed,
+          Math.sin(angle) * radialSpeed
+        );
+        this.spawnPuff(
+          this.splashPool,
+          this.tmpPuffPos,
+          this.tmpPuffVel,
+          5.0 + Math.random() * 3.0,
+          20 + Math.random() * 10,
+          2.0 + Math.random() * 1.4
+        );
+      }
+
+      // Stage 2: Wide foaming radial crown spray
+      for (let i = 0; i < 95; i++) {
+        const angle = Math.random() * Math.PI * 2;
+        const radialSpeed = 10 + Math.random() * 32;
+        const upSpeed = 10 + Math.random() * 18;
+        this.tmpPuffPos.set(
+          worldX + (Math.random() - 0.5) * 10,
+          0.6 + Math.random() * 1.5,
+          worldZ + (Math.random() - 0.5) * 10
+        );
+        this.tmpPuffVel.set(
+          Math.cos(angle) * radialSpeed,
+          upSpeed,
+          Math.sin(angle) * radialSpeed
+        );
+        this.spawnPuff(
+          this.splashPool,
+          this.tmpPuffPos,
+          this.tmpPuffVel,
+          4.0 + Math.random() * 3.0,
+          16 + Math.random() * 10,
+          1.7 + Math.random() * 1.2
+        );
+      }
+      return;
+    }
+
     for (let i = 0; i < 95; i++) {
       const angle = Math.random() * Math.PI * 2;
       const radialSpeed = 5 + Math.random() * 28;

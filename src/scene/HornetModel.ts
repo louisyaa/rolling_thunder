@@ -57,6 +57,15 @@ interface AfterburnerRig {
   glowLight: THREE.PointLight;
 }
 
+interface RightEngineFireRig {
+  group: THREE.Group;
+  innerCone: THREE.Mesh;
+  outerCone: THREE.Mesh;
+  coreSprite: THREE.Sprite;
+  fireMaterials: THREE.ShaderMaterial[];
+  spriteMat: THREE.SpriteMaterial;
+}
+
 interface GearNodeRig {
   nose: THREE.Object3D | null;
   mainL: THREE.Object3D | null;
@@ -137,6 +146,8 @@ export class HornetFleet {
   private readonly playerShadowPad: THREE.Mesh;
   private readonly tailhookPivot = new THREE.Group();
   private readonly afterburner: AfterburnerRig;
+  private readonly rightEngineFire: RightEngineFireRig;
+  private engineFireActive = false;
   private readonly exteriorLights: ExteriorLightsRig;
   private readonly vaporCone: VaporConeRig;
   private playerGearNodes: GearNodeRig = { nose: null, mainL: null, mainR: null };
@@ -187,9 +198,12 @@ export class HornetFleet {
 
     this.playerFlipPivot.add(this.playerModelHolder);
 
-    // Twin afterburner plumes + animated tailhook + US Navy exterior lighting + Mach 1 vapor cone
+    // Twin afterburner plumes + right-engine fire rig + animated tailhook + US Navy exterior lighting + Mach 1 vapor cone
     this.afterburner = this.buildAfterburnerRig();
     this.playerFlipPivot.add(this.afterburner.group);
+
+    this.rightEngineFire = this.buildRightEngineFireRig();
+    this.playerFlipPivot.add(this.rightEngineFire.group);
 
     this.buildTailhookRig();
     this.playerFlipPivot.add(this.tailhookPivot);
@@ -265,8 +279,20 @@ export class HornetFleet {
     this.cockpitClipPlane.copy(localPlane).applyMatrix4(this.playerGroup.matrixWorld);
   }
 
+  public setEngineFire(active: boolean): void {
+    this.engineFireActive = active;
+    this.rightEngineFire.group.visible = active;
+    this.afterburner.rightPlume.visible = !active;
+  }
+
+  public getRightEngineWorldPos(out: THREE.Vector3): THREE.Vector3 {
+    const cfg = this.usingGlb ? GLB_NOZZLE_OFFSET : PROC_NOZZLE_OFFSET;
+    this.playerFlipPivot.updateMatrixWorld(true);
+    return out.set(cfg.x, cfg.y, cfg.z + 0.55).applyMatrix4(this.playerFlipPivot.matrixWorld);
+  }
+
   /**
-   * Temporarily makes afterburner, Mach vapor cone, tailhook, landing beam, slime & strobe meshes
+   * Temporarily makes afterburner, right-engine fire, Mach vapor cone, tailhook, landing beam, slime & strobe meshes
    * visible during startup renderer.compile() so first-use activation never causes a shader hitch.
    */
   public setPrewarmState(prewarm: boolean): void {
@@ -275,6 +301,7 @@ export class HornetFleet {
       const targets: THREE.Object3D[] = [
         this.playerModelHolder,
         this.afterburner.group,
+        this.rightEngineFire.group,
         this.vaporCone.group,
         this.tailhookPivot,
         this.exteriorLights.group,
@@ -339,7 +366,7 @@ export class HornetFleet {
   }
 
   /**
-   * Animates the player jet's twin afterburner plumes, 1.8s hydraulic retractable landing gear,
+   * Animates the player jet's twin afterburner plumes, right-engine fire glow, 1.8s hydraulic retractable landing gear,
    * tailhook, authentic US Navy exterior lighting (nav, strobes, slime, nose gear headlight),
    * and 3D Prandtl-Glauert Mach 1 condensation vapor cone.
    */
@@ -355,6 +382,12 @@ export class HornetFleet {
     weather: WeatherPreset,
     lightningFlash: number
   ): void {
+    if (!this.playerGroup.visible) {
+      this.afterburner.glowLight.intensity = 0;
+      this.exteriorLights.landingSpotLight.intensity = 0;
+      return;
+    }
+
     // Contact shadow fades out cleanly as jet lifts off the carrier deck
     const shadowAlpha =
       deckClearanceM >= -0.5 && deckClearanceM < 8.5
@@ -373,9 +406,10 @@ export class HornetFleet {
     this.tailhookPivot.rotation.x = this.currentHookAngle;
     this.tailhookPivot.visible = this.currentHookAngle > 0.02;
 
-    // Twin afterburner plumes strictly at >= 85% throttle
+    // Twin afterburner plumes strictly at >= 85% throttle (right plume suppressed during right-engine fire)
     const abActive = afterburner && throttle >= 0.85;
     this.afterburner.group.visible = abActive;
+    this.afterburner.rightPlume.visible = !this.engineFireActive;
     if (abActive) {
       const abNorm = THREE.MathUtils.clamp((throttle - 0.85) / 0.15, 0.15, 1.0);
       const flickerL =
@@ -401,9 +435,26 @@ export class HornetFleet {
         mat.opacity = THREE.MathUtils.lerp(0.7, 0.98, abNorm);
       }
       this.afterburner.glowLight.intensity =
-        THREE.MathUtils.lerp(12, 28, abNorm) * (0.9 + 0.1 * Math.sin(elapsed * 49.0));
+        THREE.MathUtils.lerp(12, 28, abNorm) *
+        (this.engineFireActive ? 0.55 : 1.0) *
+        (0.9 + 0.1 * Math.sin(elapsed * 49.0));
     } else {
       this.afterburner.glowLight.intensity = 0;
+    }
+
+    // Persistent damaged right-engine fire glow core (zero PointLight)
+    this.rightEngineFire.group.visible = this.engineFireActive;
+    if (this.engineFireActive) {
+      const f1 = 0.86 + Math.sin(elapsed * 37.0) * 0.14 + Math.sin(elapsed * 83.0) * 0.08;
+      const f2 = 0.82 + Math.cos(elapsed * 29.0 + 0.7) * 0.18 + Math.sin(elapsed * 67.0) * 0.09;
+      this.rightEngineFire.innerCone.scale.set(0.92 + f1 * 0.14, 0.92 + f1 * 0.14, f1 * 1.18);
+      this.rightEngineFire.outerCone.scale.set(0.94 + f2 * 0.2, 0.94 + f2 * 0.2, f2 * 1.28);
+      for (let i = 0; i < this.rightEngineFire.fireMaterials.length; i++) {
+        this.rightEngineFire.fireMaterials[i].uniforms['uTime'].value = elapsed;
+      }
+      this.rightEngineFire.spriteMat.opacity = 0.72 + 0.26 * Math.abs(Math.sin(elapsed * 31.0));
+      const sScale = 1.9 + 0.6 * f1;
+      this.rightEngineFire.coreSprite.scale.set(sScale, sScale, 1);
     }
 
     // Authentic US Navy Exterior Lighting (Nav, 1.1Hz Red Tail Beacons, Double-Blink White Strobes, Slime, Nose Gear Headlight)
@@ -666,6 +717,7 @@ export class HornetFleet {
     const cfg = this.usingGlb ? GLB_NOZZLE_OFFSET : PROC_NOZZLE_OFFSET;
     this.afterburner.leftPlume.position.set(-cfg.x, cfg.y, cfg.z);
     this.afterburner.rightPlume.position.set(cfg.x, cfg.y, cfg.z);
+    this.rightEngineFire.group.position.set(cfg.x, cfg.y, cfg.z);
     this.afterburner.glowLight.position.set(0, cfg.y, cfg.z + 1.45);
   }
 
@@ -816,6 +868,98 @@ export class HornetFleet {
       plumeMaterials,
       coreMaterials,
       glowLight,
+    };
+  }
+
+  /**
+   * Lightweight additive emissive flame core & turbulent orange-red sheath at the right tailpipe.
+   * Intentionally uses ZERO THREE.PointLight instances to guarantee zero shader recompiles & steady 60 FPS.
+   */
+  private buildRightEngineFireRig(): RightEngineFireRig {
+    const group = new THREE.Group();
+    group.name = 'right-engine-fire';
+    group.visible = false;
+
+    const fireMaterials: THREE.ShaderMaterial[] = [];
+
+    const makeFlameCone = (
+      tipR: number,
+      baseR: number,
+      length: number,
+      inner: boolean
+    ): THREE.Mesh => {
+      const geo = new THREE.CylinderGeometry(tipR, baseR, length, 12, 6, true);
+      geo.rotateX(Math.PI / 2);
+      geo.translate(0, 0, length * 0.5);
+
+      const mat = new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        uniforms: {
+          uTime: { value: 0 },
+          uInner: { value: inner ? 1.0 : 0.0 },
+        },
+        vertexShader: /* glsl */ `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform float uTime;
+          uniform float uInner;
+          varying vec2 vUv;
+          void main() {
+            float along = vUv.y;
+            float wave = 0.72 + 0.28 * sin(along * 18.0 - uTime * 28.0 + vUv.x * 12.56);
+            float flicker = 0.8 + 0.2 * sin(along * 9.0 - uTime * 41.0);
+            vec3 hotCore = vec3(1.0, 0.88, 0.42);
+            vec3 midOrange = vec3(1.0, 0.42, 0.08);
+            vec3 deepRed = vec3(0.75, 0.12, 0.02);
+            vec3 col = mix(
+              mix(midOrange, hotCore, uInner * smoothstep(0.65, 0.0, along)),
+              deepRed,
+              smoothstep(0.28, 1.0, along)
+            );
+            float fade = smoothstep(0.0, 0.08, along) * pow(max(0.0, 1.0 - along), uInner > 0.5 ? 1.25 : 1.1);
+            float alpha = fade * wave * flicker * (uInner > 0.5 ? 0.92 : 0.72);
+            if (alpha < 0.01) discard;
+            gl_FragColor = vec4(col * (uInner > 0.5 ? 1.35 : 1.1), alpha);
+          }
+        `,
+      });
+      fireMaterials.push(mat);
+      return new THREE.Mesh(geo, mat);
+    };
+
+    const innerCone = makeFlameCone(0.06, 0.28, 1.85, true);
+    const outerCone = makeFlameCone(0.14, 0.44, 3.0, false);
+    group.add(outerCone);
+    group.add(innerCone);
+
+    const spriteMat = new THREE.SpriteMaterial({
+      map: this.glowSpriteTexture,
+      color: 0xff5a18,
+      transparent: true,
+      opacity: 0.85,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const coreSprite = new THREE.Sprite(spriteMat);
+    coreSprite.position.set(0, 0, 0.22);
+    coreSprite.scale.set(2.2, 2.2, 1);
+    group.add(coreSprite);
+
+    return {
+      group,
+      innerCone,
+      outerCone,
+      coreSprite,
+      fireMaterials,
+      spriteMat,
     };
   }
 

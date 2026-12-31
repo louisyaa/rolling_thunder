@@ -20,6 +20,11 @@ export interface EnemyManagerCallbacks {
     vel: THREE.Vector3,
     dir: THREE.Vector3
   ) => void;
+  onFireEnemyCannon: (
+    origin: THREE.Vector3,
+    dir: THREE.Vector3,
+    banditVel: THREE.Vector3
+  ) => void;
   onBanditDamaged: (hitPos: THREE.Vector3, vel: THREE.Vector3) => void;
   onBanditDestroyed: (pos: THREE.Vector3, vel: THREE.Vector3) => void;
   onEmitSmoke: (pos: THREE.Vector3, vel: THREE.Vector3, dark: boolean) => void;
@@ -49,6 +54,9 @@ export interface BanditEntity {
   sonicBoomCooldown: number;
   isLockingPlayer: boolean;
   lockTimer: number;
+  gunBurstTimer: number;
+  gunCooldownTimer: number;
+  gunFireAccum: number;
   evadeDir: THREE.Vector3;
   evadeTimer: number;
   transonicFactor: number;
@@ -61,6 +69,7 @@ export interface BanditEntity {
 
 const MAX_BANDITS = 4;
 const BANDIT_MAX_HP = 100;
+const ENEMY_CANNON_MUZZLE_VEL = 980;
 const GRAVITY = 9.81;
 const M_TO_FT = 3.28084;
 const RAD_TO_DEG = 180 / Math.PI;
@@ -169,6 +178,8 @@ export class EnemyManager {
   private readonly tmpLocalNav = new THREE.Vector3();
   private readonly tmpMslOrigin = new THREE.Vector3();
   private readonly tmpMslVel = new THREE.Vector3();
+  private readonly tmpLeadDir = new THREE.Vector3();
+  private readonly tmpGunOrigin = new THREE.Vector3();
   private readonly tmpMat4 = new THREE.Matrix4();
   private readonly tmpAxis = new THREE.Vector3();
   private readonly worldUp = new THREE.Vector3(0, 1, 0);
@@ -258,6 +269,9 @@ export class EnemyManager {
         sonicBoomCooldown: 0,
         isLockingPlayer: false,
         lockTimer: 0,
+        gunBurstTimer: 0,
+        gunCooldownTimer: 1.5 + i * 0.5,
+        gunFireAccum: 0,
         evadeDir: new THREE.Vector3(1, 0, 0),
         evadeTimer: 0,
         transonicFactor: 0,
@@ -427,6 +441,9 @@ export class EnemyManager {
     for (let i = 0; i < this.bandits.length; i++) {
       this.bandits[i].isLockingPlayer = false;
       this.bandits[i].lockTimer = 0;
+      this.bandits[i].gunBurstTimer = 0;
+      this.bandits[i].gunFireAccum = 0;
+      this.bandits[i].gunCooldownTimer = 1.8;
       this.bandits[i].evadeTimer = 0;
       this.bandits[i].prevAheadOfMachCone = false;
     }
@@ -493,6 +510,9 @@ export class EnemyManager {
       b.sonicBoomCooldown = 0;
       b.isLockingPlayer = false;
       b.lockTimer = 0;
+      b.gunBurstTimer = 0;
+      b.gunFireAccum = 0;
+      b.gunCooldownTimer = 1.4 + i * 0.5;
       b.evadeTimer = 0;
       b.transonicFactor = 0;
       b.root.visible = true;
@@ -583,6 +603,7 @@ export class EnemyManager {
     dt: number,
     elapsed: number,
     playerPos: THREE.Vector3,
+    playerVel: THREE.Vector3,
     playerPhase: FlightPhase,
     playerOnDeck: boolean,
     carrierPos: THREE.Vector3,
@@ -869,6 +890,66 @@ export class EnemyManager {
       } else {
         b.isLockingPlayer = false;
         b.lockTimer = Math.max(0, b.lockTimer - dt * 2.0);
+      }
+
+      // 7b. Onboard 30mm cannon bursts (150-1400 m, ~18° lead cone, 0.75-1.35s bursts @ 11 rps)
+      if (b.gunCooldownTimer > 0) {
+        b.gunCooldownTimer = Math.max(0, b.gunCooldownTimer - dt);
+      }
+      if (engagePlayer && this.playerLaunchGraceTimer <= 0) {
+        if (distToPlayer >= 130 && distToPlayer <= 1550) {
+          const tof = THREE.MathUtils.clamp(distToPlayer / ENEMY_CANNON_MUZZLE_VEL, 0.05, 1.8);
+          this.tmpLeadDir
+            .set(
+              playerPos.x + (playerVel.x - b.vel.x) * tof - b.pos.x,
+              playerPos.y + (playerVel.y - b.vel.y) * tof + 0.5 * GRAVITY * tof * tof - b.pos.y,
+              playerPos.z + (playerVel.z - b.vel.z) * tof - b.pos.z
+            )
+            .normalize();
+          const offLeadDeg =
+            Math.acos(THREE.MathUtils.clamp(b.dir.dot(this.tmpLeadDir), -1, 1)) * RAD_TO_DEG;
+
+          if (b.gunBurstTimer > 0) {
+            b.gunBurstTimer -= dt;
+            if (
+              b.gunBurstTimer <= 0 ||
+              distToPlayer < 130 ||
+              distToPlayer > 1520 ||
+              offLeadDeg > 24.0
+            ) {
+              b.gunBurstTimer = 0;
+              b.gunFireAccum = 0;
+              b.gunCooldownTimer = 2.6 + Math.random() * 1.9;
+            } else {
+              b.gunFireAccum += dt * 11.0;
+              while (b.gunFireAccum >= 1) {
+                b.gunFireAccum -= 1;
+                this.tmpGunOrigin.copy(b.pos).addScaledVector(b.dir, 5.8);
+                this.tmpGunOrigin.y -= 0.35;
+                this.callbacks.onFireEnemyCannon(this.tmpGunOrigin, this.tmpLeadDir, b.vel);
+              }
+            }
+          } else if (
+            b.gunCooldownTimer <= 0 &&
+            distToPlayer >= 150 &&
+            distToPlayer <= 1400 &&
+            offLeadDeg <= 18.0
+          ) {
+            b.gunBurstTimer = 0.75 + Math.random() * 0.6;
+            b.gunFireAccum = 1.0;
+            this.tmpGunOrigin.copy(b.pos).addScaledVector(b.dir, 5.8);
+            this.tmpGunOrigin.y -= 0.35;
+            this.callbacks.onFireEnemyCannon(this.tmpGunOrigin, this.tmpLeadDir, b.vel);
+            b.gunFireAccum = 0;
+          }
+        } else if (b.gunBurstTimer > 0) {
+          b.gunBurstTimer = 0;
+          b.gunFireAccum = 0;
+          b.gunCooldownTimer = 2.6 + Math.random() * 1.9;
+        }
+      } else {
+        b.gunBurstTimer = 0;
+        b.gunFireAccum = 0;
       }
 
       // 8. Damaged bandit emits dark smoke trail

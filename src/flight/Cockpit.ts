@@ -261,9 +261,11 @@ export class Cockpit {
     this.aoaOnSpeedMat.color.setHex(onSpeed ? 0xffb830 : 0x261c0a);
     this.aoaSlowMat.color.setHex(slow ? 0xff3b3b : 0x260c0c);
 
-    // Master Caution blink: bright red on incoming missile warning, amber on stall/crash
-    if (combat?.missileWarning && Math.sin(elapsed * 20) > -0.1) {
-      this.masterCautionMat.color.setHex(0xff3838);
+    // Master Caution blink: bright red on incoming missile warning or right-engine fire, amber on stall/crash
+    if ((combat?.missileWarning || flight.engineFire) && Math.sin(elapsed * 20) > -0.15) {
+      this.masterCautionMat.color.setHex(0xff2a2a);
+    } else if (flight.engineFire) {
+      this.masterCautionMat.color.setHex(0xb81c1c);
     } else {
       const cautionBlink =
         (flight.stallWarning || flight.phase === 'CRASHED') && Math.sin(elapsed * 16) > 0;
@@ -1215,15 +1217,17 @@ export class Cockpit {
     rpm: number,
     rpmPct: number,
     jitter: number,
-    barColor: string
+    barColor: string,
+    textOverride?: string,
+    borderColor = '#24753f'
   ): void {
     const bx = cx - 34;
     const by = 84;
     const bw = 68;
     const bh = 186;
 
-    ctx.strokeStyle = '#24753f';
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = borderColor;
+    ctx.lineWidth = borderColor === '#ff3b3b' ? 3 : 2;
     ctx.strokeRect(bx, by, bw, bh);
 
     // 85% Afterburner threshold tick
@@ -1239,14 +1243,18 @@ export class Cockpit {
     ctx.fillStyle = barColor;
     ctx.fillRect(bx + 3, by + bh - fh + 2, bw - 6, Math.max(0, fh - 4));
 
-    ctx.fillStyle = '#2bff6e';
+    ctx.fillStyle = textOverride ? '#ff4d4d' : '#2bff6e';
     ctx.font = MFD_FONTS.b18;
     ctx.textAlign = 'center';
     ctx.fillText(label, cx, by - 22);
 
     ctx.fillStyle = barColor;
     ctx.font = MFD_FONTS.b24;
-    ctx.fillText(`${Math.min(100, Math.max(0, rpmPct + Math.round(jitter * 100)))}%`, cx, by + bh + 10);
+    ctx.fillText(
+      textOverride ?? `${Math.min(100, Math.max(0, rpmPct + Math.round(jitter * 100)))}%`,
+      cx,
+      by + bh + 10
+    );
   }
 
   private drawConfigBlock(
@@ -1352,7 +1360,21 @@ export class Cockpit {
     const barColor = flight.afterburner ? '#ff9d2e' : '#2bff6e';
 
     this.drawEngineBar(ctx, 92, 'L F414', flight.rpm, rpmPct, 0, barColor);
-    this.drawEngineBar(ctx, 206, 'R F414', flight.rpm, rpmPct, 0.004, barColor);
+    if (flight.engineFire) {
+      this.drawEngineBar(
+        ctx,
+        206,
+        'R F414',
+        Math.min(flight.rpm, 0.24),
+        rpmPct,
+        0,
+        '#ff3b3b',
+        'FIRE',
+        '#ff3b3b'
+      );
+    } else {
+      this.drawEngineBar(ctx, 206, 'R F414', flight.rpm, rpmPct, 0.004, barColor);
+    }
 
     // Right column: EGT, Fuel Flow, Throttle Mode, Afterburner status
     ctx.textAlign = 'left';
@@ -1417,19 +1439,21 @@ export class Cockpit {
     this.drawConfigBlock(ctx, 3, 'SPDBRK', flight.airbrake ? 'OUT' : 'IN', flight.airbrake, flight.airbrake);
 
     // Footer status line
-    const combatFooter = Boolean(!flight.stallWarning && !flight.trappedWire && !(flight.phase === 'DECK_READY' && flight.throttle >= 0.85) && combat?.combatEnabled);
-    ctx.fillStyle = flight.stallWarning ? '#ff4d4d' : combatFooter ? '#d9ff4d' : '#2bff6e';
+    const combatFooter = Boolean(!flight.stallWarning && !flight.engineFire && !flight.trappedWire && !(flight.phase === 'DECK_READY' && flight.throttle >= 0.85) && combat?.combatEnabled);
+    ctx.fillStyle = flight.stallWarning || flight.engineFire ? '#ff4d4d' : combatFooter ? '#d9ff4d' : '#2bff6e';
     ctx.font = MFD_FONTS.b17;
     ctx.textAlign = 'center';
-    const footerMsg = flight.stallWarning
-      ? '!! STALL WARNING — ADD POWER !!'
-      : flight.trappedWire
-        ? `ARRESTED — WIRE ${flight.trappedWire} // PRESS [R] CAT 1`
-        : flight.phase === 'DECK_READY' && flight.throttle >= 0.85
-          ? 'CAT 1 ARMED — PRESS [SPACE] TO LAUNCH'
-          : combat?.combatEnabled
-            ? `COMBAT MODE (∞ AMMO)   |   SPLASH ${combat.splashCount}`
-            : `PITCH: ${flight.invertPitch ? 'INVERTED [I]' : 'NORMAL [I]'}   |   [R] RESET CAT 1`;
+    const footerMsg = flight.engineFire
+      ? `!! R ENG FIRE — AIRFRAME ${Math.round(flight.playerHealth)}% !!`
+      : flight.stallWarning
+        ? '!! STALL WARNING — ADD POWER !!'
+        : flight.trappedWire
+          ? `ARRESTED — WIRE ${flight.trappedWire} // PRESS [R] CAT 1`
+          : flight.phase === 'DECK_READY' && flight.throttle >= 0.85
+            ? 'CAT 1 ARMED — PRESS [SPACE] TO LAUNCH'
+            : combat?.combatEnabled
+              ? `COMBAT MODE (∞ AMMO)   |   SPLASH ${combat.splashCount}`
+              : `PITCH: ${flight.invertPitch ? 'INVERTED [I]' : 'NORMAL [I]'}   |   [R] RESET CAT 1`;
     ctx.fillText(footerMsg, W * 0.5, 466);
   }
 

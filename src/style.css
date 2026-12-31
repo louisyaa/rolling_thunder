@@ -71,6 +71,13 @@ body,
   display: flex;
   flex-direction: column;
   gap: 7px;
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.rt-top-left.is-collapsed {
+  opacity: 0;
+  transform: translateY(-10px) scale(0.97);
+  pointer-events: none;
 }
 
 .rt-header {
@@ -80,6 +87,83 @@ body,
   gap: 10px;
   padding-bottom: 5px;
   border-bottom: 1px solid rgba(142, 174, 206, 0.16);
+}
+
+.rt-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rt-btn-collapse {
+  appearance: none;
+  border: 1px solid rgba(148, 179, 209, 0.28);
+  background: rgba(20, 31, 46, 0.72);
+  color: #a9c0d8;
+  font-family: inherit;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  line-height: 1.25;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.rt-btn-collapse:hover {
+  border-color: rgba(56, 189, 248, 0.7);
+  background: rgba(56, 189, 248, 0.16);
+  color: #ffffff;
+}
+
+.rt-menu-pill {
+  position: fixed;
+  top: var(--hud-pad);
+  left: var(--hud-pad);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  color: #dce9f7;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  cursor: pointer;
+  opacity: 0.42;
+  transition: opacity 0.18s ease, border-color 0.16s ease, transform 0.18s ease;
+}
+
+.rt-menu-pill:hover {
+  opacity: 1;
+  border-color: rgba(56, 189, 248, 0.65);
+}
+
+.rt-menu-pill.is-hidden {
+  opacity: 0;
+  transform: translateY(-6px) scale(0.95);
+  pointer-events: none;
+}
+
+.rt-menu-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 6px var(--accent);
+  flex-shrink: 0;
+}
+
+.rt-menu-pill-dot.is-bandits {
+  background: #ff4d4d;
+  box-shadow: 0 0 8px rgba(255, 77, 77, 0.95);
+}
+
+.rt-menu-pill-dot.is-audio-locked {
+  background: #f59e0b;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.9);
 }
 
 .rt-title-wrap {

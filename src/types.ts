@@ -11,6 +11,8 @@ export type FlightPhase =
   | 'TRAPPED'
   | 'CRASHED';
 
+export type DestructionReason = 'MISSILE' | 'GUNFIRE' | 'OCEAN' | 'DECK' | 'ISLAND' | 'COLLISION';
+
 export interface FlightStateSnapshot {
   phase: FlightPhase;
   airspeedKts: number;
@@ -41,7 +43,11 @@ export interface FlightStateSnapshot {
   onDeck: boolean;
   catProgress: number;
   trappedWire: number | null;
-  crashReason: 'WATER' | 'DECK' | 'MISSILE' | null;
+  crashReason: DestructionReason | null;
+  playerHealth: number;
+  maxHealth: number;
+  engineFire: boolean;
+  repairBannerTimer: number;
   bolterTimer: number;
   carrierDistanceNm: number;
   carrierBearingDeg: number;
@@ -106,6 +112,8 @@ export interface CombatHudSnapshot {
   waveBannerText: string | null;
   waveBannerTimer: number;
   playerHp: number;
+  maxHp: number;
+  engineFire: boolean;
   damageFlashTimer: number;
   vulcanFiring: boolean;
   lockedBanditId: number | null;

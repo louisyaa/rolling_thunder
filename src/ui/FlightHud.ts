@@ -12,6 +12,23 @@ const HUD_AIM9X = '#d9ff4d';
 const HUD_AIM120 = '#38e8ff';
 const JHMCS_ARC_ANGLES = [0, Math.PI * 0.5, Math.PI, Math.PI * 1.5] as const;
 
+// Static normalized outer-corner canopy crack segments (strictly within outer ~14% corners)
+const CANOPY_CORNER_CRACKS: ReadonlyArray<ReadonlyArray<readonly [number, number]>> = [
+  // Top-left corner stress web
+  [[0.0, 0.06], [0.05, 0.09], [0.09, 0.14], [0.115, 0.19]],
+  [[0.05, 0.09], [0.08, 0.04], [0.11, 0.0]],
+  [[0.09, 0.14], [0.135, 0.125]],
+  // Top-right corner stress web
+  [[1.0, 0.08], [0.94, 0.11], [0.895, 0.16], [0.87, 0.21]],
+  [[0.94, 0.11], [0.915, 0.055], [0.89, 0.0]],
+  [[0.895, 0.16], [0.855, 0.145]],
+  // Bottom-right corner stress crack
+  [[1.0, 0.88], [0.945, 0.85], [0.91, 0.805]],
+  [[0.945, 0.85], [0.93, 0.915]],
+  // Bottom-left subtle stress crack
+  [[0.0, 0.82], [0.048, 0.79], [0.082, 0.75]],
+];
+
 interface CanopyRainDrop {
   angle: number;
   baseRadius: number;
@@ -172,6 +189,7 @@ export class FlightHud {
         <span>Gear (1.8s) / Flaps</span><strong>G / F</strong>
         <span>Tailhook / Airbrake</span><strong>H / B</strong>
         <span>Invert Pitch / Reset</span><strong>I / R</strong>
+        <span>Hide/Show Top Panel</span><strong>O</strong>
         <span>Cameras</span><strong>1&ndash;4</strong>
       </div>
     `;
@@ -271,6 +289,18 @@ export class FlightHud {
       this.drawDamageVignette(ctx, combat.damageFlashTimer);
     }
 
+    // Unobstructed cinematic view of explosion, water column & tumbling wreckage when CRASHED
+    if (flight.phase === 'CRASHED') {
+      this.fallbackCalloutFrame.top = 76;
+      this.fallbackCalloutFrame.bottom = this.cssH - 70;
+      this.fallbackCalloutFrame.cx = this.cssW * 0.5;
+      this.fallbackCalloutFrame.cy = this.cssH * 0.45;
+      this.fallbackCalloutFrame.scale = 1;
+      this.drawPhaseCallouts(ctx, flight, this.fallbackCalloutFrame, elapsed, launchBlockedTimer, combat);
+      ctx.restore();
+      return;
+    }
+
     // Subtle phosphor glow for all HUD strokes & text
     ctx.shadowColor = 'rgba(43, 255, 110, 0.52)';
     ctx.shadowBlur = 5;
@@ -290,6 +320,11 @@ export class FlightHud {
           lookCtx.weather,
           lookCtx.lightningFlash
         );
+      }
+
+      // 0b. Subtle outer-corner canopy stress cracks & scorch accents on Hit 1 (engine fire)
+      if (flight.engineFire) {
+        this.drawCanopyDamageAccents(ctx);
       }
 
       // Optical exit-pupil fade as pilot glances far off-boresight from the fixed HUD Combiner
@@ -378,7 +413,7 @@ export class FlightHud {
         this.drawFreeLookPill(ctx, 'HEAD-LOOK LOCKED · [V] / [ESC] UNLOCK · [0] CENTER');
       }
       if (combat) {
-        this.drawWeaponModeBadge(ctx, combat);
+        this.drawWeaponModeBadge(ctx, combat, flight);
       }
     } else if (cameraMode === 'CHASE') {
       if (lookCtx.chaseFreeLookActive) {
@@ -423,7 +458,7 @@ export class FlightHud {
 
         this.drawPhaseCallouts(ctx, flight, frame, elapsed, launchBlockedTimer, combat);
         if (combat) {
-          this.drawWeaponModeBadge(ctx, combat);
+          this.drawWeaponModeBadge(ctx, combat, flight);
         }
         if (lookCtx.pointerLocked) {
           this.drawFreeLookPill(ctx, 'CHASE FREE-LOOK LOCKED · [V] / [ESC] UNLOCK · [0] CENTER');
@@ -695,15 +730,54 @@ export class FlightHud {
     return HUD_GREEN;
   }
 
+  private drawCanopyDamageAccents(ctx: CanvasRenderingContext2D): void {
+    const w = this.cssW;
+    const h = this.cssH;
+    const outerR = Math.hypot(w * 0.5, h * 0.5);
+
+    ctx.save();
+    ctx.shadowBlur = 0;
+
+    // Subtle dark-amber scorch vignette strictly around outer viewport corners
+    const grad = ctx.createRadialGradient(w * 0.5, h * 0.5, outerR * 0.68, w * 0.5, h * 0.5, outerR);
+    grad.addColorStop(0, 'rgba(20, 10, 4, 0)');
+    grad.addColorStop(0.7, 'rgba(42, 16, 6, 0.14)');
+    grad.addColorStop(1, 'rgba(28, 8, 4, 0.42)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+
+    // Thin translucent glass stress cracks strictly in the outer 14% corners
+    ctx.strokeStyle = 'rgba(220, 240, 255, 0.34)';
+    ctx.lineWidth = 1.1;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (let i = 0; i < CANOPY_CORNER_CRACKS.length; i++) {
+      const poly = CANOPY_CORNER_CRACKS[i];
+      ctx.beginPath();
+      ctx.moveTo(poly[0][0] * w, poly[0][1] * h);
+      for (let j = 1; j < poly.length; j++) {
+        ctx.lineTo(poly[j][0] * w, poly[j][1] * h);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   /**
    * Unmistakable bottom-left HUD weapon mode badge showing active weapon class,
-   * guidance type, max range, infinite/finite ammo count, flares & splash score.
+   * guidance type, max range, infinite/finite ammo count, airframe HP, flares & splash score.
    */
-  private drawWeaponModeBadge(ctx: CanvasRenderingContext2D, combat: CombatHudSnapshot): void {
+  private drawWeaponModeBadge(
+    ctx: CanvasRenderingContext2D,
+    combat: CombatHudSnapshot,
+    flight: FlightStateSnapshot
+  ): void {
     const mode = combat.weaponMode;
     const inf = combat.infiniteAmmo;
     const accent = this.getWeaponAccentColor(mode);
     const flrStr = inf ? '∞' : String(combat.flares);
+    const hpPct = Math.round(flight.playerHealth);
+    const hpStr = flight.engineFire ? `HP ${hpPct}% FIRE` : `HP ${hpPct}%`;
 
     let title: string;
     let countStr: string;
@@ -711,15 +785,15 @@ export class FlightHud {
     if (mode === 'AIM-9X') {
       title = 'AIM-9X SIDEWINDER · IR / JHMCS (6 KM)';
       countStr = `9X ${inf ? '∞' : combat.aim9xAmmo}`;
-      subline = `${combat.irSeekerLocked ? 'IR LOCK — SHOOT [SPACE]' : 'IR SEEKER · LOOK TO LOCK'} · FLR ${flrStr} · SPL ${combat.splashCount}`;
+      subline = `${hpStr} · ${combat.irSeekerLocked ? 'IR LOCK [SPACE]' : 'IR SEEKER'} · FLR ${flrStr} · SPL ${combat.splashCount}`;
     } else if (mode === 'AIM-120') {
       title = 'AIM-120 AMRAAM · RADAR BVR (18 KM)';
       countStr = `120 ${inf ? '∞' : combat.aim120Ammo}`;
-      subline = `${combat.lockedBanditId !== null && combat.lockedInRange ? 'RDR LOCK — SHOOT [SPACE]' : '[T] RADAR LOCK · NOSE ±35°'} · FLR ${flrStr} · SPL ${combat.splashCount}`;
+      subline = `${hpStr} · ${combat.lockedBanditId !== null && combat.lockedInRange ? 'RDR LOCK [SPACE]' : '[T] RDR LOCK'} · FLR ${flrStr} · SPL ${combat.splashCount}`;
     } else {
       title = 'M61A2 20MM · EEGS';
       countStr = `GUN ${inf ? '∞' : combat.gunAmmo}`;
-      subline = `FLR ${flrStr} · SPLASH ${combat.splashCount} · [TAB] WEAPON · [SPACE] FIRE`;
+      subline = `${hpStr} · FLR ${flrStr} · SPLASH ${combat.splashCount} · [TAB] WPN`;
     }
 
     ctx.save();
@@ -741,13 +815,13 @@ export class FlightHud {
     ctx.fillStyle = 'rgba(6, 15, 22, 0.82)';
     ctx.fillRect(x, y, w, h);
 
-    ctx.shadowColor = accent;
+    ctx.shadowColor = flight.engineFire ? HUD_RED : accent;
     ctx.shadowBlur = 6;
-    ctx.strokeStyle = accent;
+    ctx.strokeStyle = flight.engineFire ? HUD_RED : accent;
     ctx.lineWidth = 1.4;
     ctx.strokeRect(x, y, w, h);
 
-    ctx.fillStyle = accent;
+    ctx.fillStyle = flight.engineFire ? HUD_RED : accent;
     ctx.fillRect(x, y, 4, h);
 
     // Title line
@@ -772,8 +846,12 @@ export class FlightHud {
     ctx.textAlign = 'center';
     ctx.fillText(countStr, pillX + countW * 0.5, pillY + 8.5);
 
-    // Subline guidance & flare/splash summary
-    ctx.fillStyle = combat.irSeekerLocked && mode === 'AIM-9X' ? HUD_AMBER : 'rgba(218, 236, 245, 0.82)';
+    // Subline guidance, HP & flare/splash summary
+    ctx.fillStyle = flight.engineFire
+      ? HUD_RED
+      : combat.irSeekerLocked && mode === 'AIM-9X'
+        ? HUD_AMBER
+        : 'rgba(218, 236, 245, 0.82)';
     ctx.font = this.getFont(600, 9.5);
     ctx.textAlign = 'left';
     ctx.fillText(subline, x + 11, y + 31);
@@ -1356,6 +1434,10 @@ export class FlightHud {
 
     if (combat) {
       const inf = combat.infiniteAmmo;
+      if (flight.engineFire) {
+        ctx.fillStyle = HUD_RED;
+        ctx.fillText(`ENG FIRE ${Math.round(flight.playerHealth)}%`, rx, by - 54 * s);
+      }
       ctx.fillStyle =
         !inf && combat.flares === 0
           ? HUD_RED
@@ -1365,6 +1447,9 @@ export class FlightHud {
       ctx.fillText(`FLR ${inf ? '∞' : combat.flares}`, rx, by - 40 * s);
       ctx.fillStyle = combat.splashCount > 0 ? HUD_CYAN : HUD_GREEN_SOFT;
       ctx.fillText(`SPLASH ${combat.splashCount}`, rx, by - 26 * s);
+    } else if (flight.engineFire) {
+      ctx.fillStyle = HUD_RED;
+      ctx.fillText(`ENG FIRE ${Math.round(flight.playerHealth)}%`, rx, by - 26 * s);
     }
 
     // TACAN distance summary above lower-right status strip
@@ -1544,27 +1629,67 @@ export class FlightHud {
       const title =
         flight.crashReason === 'MISSILE'
           ? 'SHOT DOWN — MISSILE IMPACT'
-          : flight.crashReason === 'WATER'
-            ? 'SPLASHED IN OCEAN'
-            : 'CARRIER DECK IMPACT';
-      this.drawBanner(ctx, title, 'PRESS [R] TO RESET ON CATAPULT 1', HUD_RED, this.cssH * 0.44, 1);
+          : flight.crashReason === 'GUNFIRE'
+            ? 'AIRCRAFT DESTROYED — SHOT DOWN (GUNS)'
+            : flight.crashReason === 'OCEAN'
+              ? 'SPLASHED IN OCEAN'
+              : flight.crashReason === 'ISLAND'
+                ? 'CARRIER ISLAND COLLISION'
+                : flight.crashReason === 'COLLISION'
+                  ? 'MID-AIR COLLISION'
+                  : 'CARRIER DECK IMPACT';
+      this.drawBanner(
+        ctx,
+        title,
+        'AIRFRAME DESTROYED  ·  PRESS [R] TO RESET ON CATAPULT 1',
+        HUD_RED,
+        this.cssH * 0.44,
+        1
+      );
       return;
     }
 
+    const hpVal = Math.round(flight.playerHealth);
+    const fireTitle =
+      hpVal === 50
+        ? 'ENGINE FIRE — AIRFRAME 50% (1 HIT LEFT)'
+        : `ENGINE FIRE — AIRFRAME ${hpVal}%`;
+
     if (combat?.missileWarning) {
+      const warnY = Math.max(66, bannerY);
       this.drawBanner(
         ctx,
         'MISSILE WARNING — POP FLARES [C]',
         `INBOUND THREAT  ·  ${(combat.nearestThreatDistM / 1852).toFixed(1)} NM`,
         HUD_RED,
-        Math.max(66, bannerY),
+        warnY,
         fastPulse
       );
+      if (flight.engineFire) {
+        this.drawBanner(
+          ctx,
+          fireTitle,
+          'SINGLE ENGINE (74% THRUST)  ·  RTB CVN-76 FOR REPAIR',
+          HUD_AMBER,
+          warnY + 54,
+          pulse
+        );
+      }
       return;
     }
 
     let drewPrimaryBanner = false;
-    if (flight.phase === 'DECK_READY') {
+    if (flight.engineFire) {
+      drewPrimaryBanner = true;
+      this.drawBanner(
+        ctx,
+        fireTitle,
+        'SINGLE ENGINE (74% THRUST)  ·  RTB CVN-76 FOR REPAIR',
+        HUD_RED,
+        bannerY,
+        pulse
+      );
+    } else if (flight.phase === 'DECK_READY') {
       drewPrimaryBanner = true;
       if (flight.throttle >= 0.85) {
         this.drawBanner(ctx, 'CAT 1 READY — PRESS [SPACE] TO LAUNCH', null, HUD_GREEN, bannerY, pulse);
@@ -1608,7 +1733,7 @@ export class FlightHud {
       this.drawBanner(
         ctx,
         `TRAPPED — ${flight.trappedWire} WIRE!`,
-        `${grade}  ·  PRESS [R] FOR CAT 1`,
+        `${grade}  ·  REARM & REPAIR COMPLETE  ·  [R] CAT 1`,
         HUD_CYAN,
         bannerY,
         1

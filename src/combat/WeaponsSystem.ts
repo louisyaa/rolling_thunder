@@ -12,7 +12,10 @@ export interface WeaponsSystemCallbacks {
   onMissileLaunch: (kind: 'AIM-9X' | 'AIM-120') => void;
   onFlarePop: () => void;
   onWeaponSwitch: (mode: WeaponMode) => void;
-  onPlayerDamaged: (damage: number, fatal: boolean, impactPos: THREE.Vector3) => void;
+  onPlayerMissileHit: (damage: number, impactPos: THREE.Vector3) => void;
+  onPlayerGunHit: (damage: number, impactPos: THREE.Vector3) => void;
+  onBulletWhiz: () => void;
+  onPlayerMidairCollision: (impactPos: THREE.Vector3) => void;
   onToggleOrSpawnWave: () => void;
 }
 
@@ -23,6 +26,16 @@ interface TracerSlot {
   pos: THREE.Vector3;
   prevPos: THREE.Vector3;
   vel: THREE.Vector3;
+}
+
+interface EnemyTracerSlot {
+  active: boolean;
+  age: number;
+  life: number;
+  pos: THREE.Vector3;
+  prevPos: THREE.Vector3;
+  vel: THREE.Vector3;
+  whizzed: boolean;
 }
 
 interface MissileSlot {
@@ -89,6 +102,19 @@ interface ExplosionSlot {
   ringMat: THREE.MeshBasicMaterial;
 }
 
+interface DebrisSlot {
+  active: boolean;
+  age: number;
+  life: number;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  rot: THREE.Euler;
+  rotVel: THREE.Vector3;
+  scale: THREE.Vector3;
+  smokes: boolean;
+  smokeAccum: number;
+}
+
 const WEAPON_ORDER: WeaponMode[] = ['GUN', 'AIM-9X', 'AIM-120'];
 const MAX_GUN_AMMO = 578;
 const MAX_AIM9X_AMMO = 4;
@@ -96,21 +122,25 @@ const MAX_AIM120_AMMO = 4;
 const MAX_FLARES = 36;
 
 const MAX_TRACERS = 96;
+const MAX_ENEMY_TRACERS = 96;
 const MAX_MISSILES = 12;
 const MAX_FLARE_POOL = 30;
 const MAX_SMOKE = 220;
 const MAX_SPARKS = 180;
 const MAX_EXPLOSIONS = 6;
+const MAX_DEBRIS = 28;
 
 const MISSILE_COOLDOWN_S = 0.75;
 const FLARE_COOLDOWN_COMBAT_S = 0.6;
 const FLARE_COOLDOWN_FREE_S = 1.2;
 
 const VULCAN_MUZZLE_VEL = 1050;
+const ENEMY_CANNON_MUZZLE_VEL = 980;
 const GRAVITY = 9.81;
 const M_TO_NM = 1 / 1852;
 const MPS_TO_KTS = 1.943844;
 const RAD_TO_DEG = 180 / Math.PI;
+const DEG_TO_RAD = Math.PI / 180;
 
 const MUZZLE_OFFSET_LOCAL = new THREE.Vector3(0, 2.38, -7.85);
 const LOCAL_Z_AXIS = new THREE.Vector3(0, 0, -1);
@@ -121,7 +151,7 @@ const LOCAL_Z_AXIS = new THREE.Vector3(0, 0, -1);
  * - AIM-9X Sidewinder (4 missiles or ∞ in Combat Mode, JHMCS off-boresight ±70°/6km IR lock, Mach 2.8 / 35G ProNav)
  * - AIM-120 AMRAAM (4 missiles or ∞ in Combat Mode, radar lock ±35°/18km, Mach 3.8 lofted ProNav)
  * - Flares & Chaff ([C], 36 total or ∞ in Combat Mode in 6-flare bursts, golden-white burning cores & missile spoofing)
- * - Pooled 3D fireball + shockwave ring explosions, shared white/dark smoke pool & hit sparks
+ * - Pooled 3D fireball + shockwave ring explosions, tumbling wreckage debris, shared smoke pool & hit sparks
  */
 export class WeaponsSystem {
   public readonly group = new THREE.Group();
@@ -136,6 +166,9 @@ export class WeaponsSystem {
   private flares = MAX_FLARES;
   private infiniteAmmo = false;
   private playerHp = 100;
+  private engineFireActive = false;
+  private engineFireSmokeAccum = 0;
+  private playerDestroyed = false;
   private damageFlashTimer = 0;
 
   // Input / trigger gating
@@ -165,6 +198,9 @@ export class WeaponsSystem {
   // Pre-allocated pools
   private readonly tracers: TracerSlot[] = [];
   private readonly tracerInst: THREE.InstancedMesh;
+
+  private readonly enemyTracers: EnemyTracerSlot[] = [];
+  private readonly enemyTracerInst: THREE.InstancedMesh;
 
   private readonly missiles: MissileSlot[] = [];
   private readonly missileInst: THREE.InstancedMesh;
@@ -196,6 +232,9 @@ export class WeaponsSystem {
 
   private readonly explosions: ExplosionSlot[] = [];
 
+  private readonly debrisSlots: DebrisSlot[] = [];
+  private readonly debrisInst: THREE.InstancedMesh;
+
   // Muzzle flash rig (zero dynamic lights — emissive core + additive sprite only)
   private readonly muzzleFlashGroup = new THREE.Group();
   private readonly muzzleFlashMat: THREE.SpriteMaterial;
@@ -203,8 +242,10 @@ export class WeaponsSystem {
   private readonly targetCandidates: number[] = [];
   private prewarmSavedState = {
     tracerCount: 0,
+    enemyTracerCount: 0,
     missileCount: 0,
     flareCount: 0,
+    debrisCount: 0,
     smokeRange: 0,
     sparkRange: 0,
     flareGlowRange: 0,
@@ -214,6 +255,7 @@ export class WeaponsSystem {
   private readonly tmpMat4 = new THREE.Matrix4();
   private readonly tmpScale = new THREE.Vector3();
   private readonly tmpQuat = new THREE.Quaternion();
+  private readonly tmpDebrisQuat = new THREE.Quaternion();
   private readonly tmpVecA = new THREE.Vector3();
   private readonly tmpVecB = new THREE.Vector3();
   private readonly tmpVecC = new THREE.Vector3();
@@ -225,6 +267,9 @@ export class WeaponsSystem {
   private readonly tmpHitPt = new THREE.Vector3();
   private readonly colorFriendlyGlow = new THREE.Color(0xffb84d);
   private readonly colorEnemyGlow = new THREE.Color(0xff3824);
+  private readonly colorDebrisChar = new THREE.Color(0x232830);
+  private readonly colorDebrisSlate = new THREE.Color(0x4a5562);
+  private readonly colorDebrisHot = new THREE.Color(0xc8521c);
 
   // Reusable HUD snapshot (mutated in-place every frame)
   private readonly snapshot: CombatHudSnapshot = {
@@ -246,6 +291,8 @@ export class WeaponsSystem {
     waveBannerText: null,
     waveBannerTimer: 0,
     playerHp: 100,
+    maxHp: 100,
+    engineFire: false,
     damageFlashTimer: 0,
     vulcanFiring: false,
     lockedBanditId: null,
@@ -299,6 +346,38 @@ export class WeaponsSystem {
         pos: new THREE.Vector3(),
         prevPos: new THREE.Vector3(),
         vel: new THREE.Vector3(),
+      });
+    }
+
+    // 1b. Enemy 30mm Cannon Tracers (vivid crimson-red InstancedMesh, 1 draw call)
+    const enemyTracerGeo = new THREE.BoxGeometry(0.22, 0.22, 8.8);
+    const enemyTracerMat = new THREE.MeshBasicMaterial({
+      color: 0xff2e1f,
+      transparent: true,
+      opacity: 0.98,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.enemyTracerInst = new THREE.InstancedMesh(
+      enemyTracerGeo,
+      enemyTracerMat,
+      MAX_ENEMY_TRACERS
+    );
+    this.enemyTracerInst.count = 0;
+    this.enemyTracerInst.frustumCulled = false;
+    this.enemyTracerInst.castShadow = false;
+    this.enemyTracerInst.receiveShadow = false;
+    this.enemyTracerInst.renderOrder = 15;
+    this.group.add(this.enemyTracerInst);
+    for (let i = 0; i < MAX_ENEMY_TRACERS; i++) {
+      this.enemyTracers.push({
+        active: false,
+        age: 0,
+        life: 2.4,
+        pos: new THREE.Vector3(),
+        prevPos: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        whizzed: false,
       });
     }
 
@@ -623,6 +702,41 @@ export class WeaponsSystem {
       });
     }
 
+    // 6b. Pooled charred wreckage debris InstancedMesh (1 draw call, pre-allocated instanceColor)
+    const debrisGeo = new THREE.DodecahedronGeometry(0.62, 0);
+    const debrisMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.78,
+      metalness: 0.42,
+    });
+    this.debrisInst = new THREE.InstancedMesh(debrisGeo, debrisMat, MAX_DEBRIS);
+    this.debrisInst.count = 0;
+    this.debrisInst.frustumCulled = false;
+    this.debrisInst.castShadow = false;
+    this.debrisInst.receiveShadow = false;
+    for (let i = 0; i < MAX_DEBRIS; i++) {
+      this.debrisInst.setColorAt(
+        i,
+        i < 8 ? this.colorDebrisHot : i % 2 === 0 ? this.colorDebrisChar : this.colorDebrisSlate
+      );
+      this.debrisSlots.push({
+        active: false,
+        age: 0,
+        life: 6.0,
+        pos: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        rot: new THREE.Euler(),
+        rotVel: new THREE.Vector3(),
+        scale: new THREE.Vector3(1, 0.35, 1.4),
+        smokes: i < 8,
+        smokeAccum: 0,
+      });
+    }
+    if (this.debrisInst.instanceColor) {
+      this.debrisInst.instanceColor.needsUpdate = true;
+    }
+    this.group.add(this.debrisInst);
+
     // 7. M61A2 Vulcan muzzle flash near F/A-18 nose top-center (ZERO PointLights!)
     this.muzzleFlashMat = new THREE.SpriteMaterial({
       map: this.createGlowTexture(),
@@ -669,8 +783,10 @@ export class WeaponsSystem {
     const s = this.prewarmSavedState;
     if (prewarm) {
       s.tracerCount = this.tracerInst.count;
+      s.enemyTracerCount = this.enemyTracerInst.count;
       s.missileCount = this.missileInst.count;
       s.flareCount = this.flareInst.count;
+      s.debrisCount = this.debrisInst.count;
       s.smokeRange = this.smokeGeo.drawRange.count;
       s.sparkRange = this.sparkGeo.drawRange.count;
       s.flareGlowRange = this.flareGlowGeo.drawRange.count;
@@ -684,6 +800,10 @@ export class WeaponsSystem {
       this.tracerInst.count = 1;
       this.tracerInst.instanceMatrix.needsUpdate = true;
 
+      this.enemyTracerInst.setMatrixAt(0, this.tmpMat4);
+      this.enemyTracerInst.count = 1;
+      this.enemyTracerInst.instanceMatrix.needsUpdate = true;
+
       this.missileInst.setMatrixAt(0, this.tmpMat4);
       this.missileInst.count = 1;
       this.missileInst.instanceMatrix.needsUpdate = true;
@@ -695,6 +815,10 @@ export class WeaponsSystem {
       this.flareInst.setMatrixAt(0, this.tmpMat4);
       this.flareInst.count = 1;
       this.flareInst.instanceMatrix.needsUpdate = true;
+
+      this.debrisInst.setMatrixAt(0, this.tmpMat4);
+      this.debrisInst.count = 1;
+      this.debrisInst.instanceMatrix.needsUpdate = true;
 
       this.smokePositions[0] = 0;
       this.smokePositions[1] = -9999;
@@ -725,9 +849,11 @@ export class WeaponsSystem {
       this.muzzleFlashGroup.visible = true;
     } else {
       this.tracerInst.count = s.tracerCount;
+      this.enemyTracerInst.count = s.enemyTracerCount;
       this.missileInst.count = s.missileCount;
       this.missileGlowInst.count = s.missileCount;
       this.flareInst.count = s.flareCount;
+      this.debrisInst.count = s.debrisCount;
       this.smokeGeo.setDrawRange(0, s.smokeRange);
       this.sparkGeo.setDrawRange(0, s.sparkRange);
       this.flareGlowGeo.setDrawRange(0, s.flareGlowRange);
@@ -751,10 +877,120 @@ export class WeaponsSystem {
     this.aim120Ammo = MAX_AIM120_AMMO;
     this.flares = MAX_FLARES;
     this.playerHp = 100;
+    this.engineFireActive = false;
+    this.engineFireSmokeAccum = 0;
+  }
+
+  public syncPlayerHealth(hp: number, engineFire: boolean, flashDuration = 0): void {
+    this.playerHp = hp;
+    this.engineFireActive = engineFire;
+    if (flashDuration > 0) {
+      this.damageFlashTimer = Math.max(this.damageFlashTimer, flashDuration);
+    }
+  }
+
+  public setPlayerDestroyed(destroyed: boolean): void {
+    this.playerDestroyed = destroyed;
+    if (destroyed) {
+      this.engineFireActive = false;
+      this.engineFireSmokeAccum = 0;
+      this.playerHp = 0;
+      this.triggerHeld = false;
+      this.muzzleFlashGroup.visible = false;
+      this.snapshot.missileWarning = false;
+      this.snapshot.rwrLockedByEnemy = false;
+      this.damageFlashTimer = 0.95;
+    }
+  }
+
+  public spawnHitBurst(pos: THREE.Vector3, vel: THREE.Vector3): void {
+    this.spawnExplosion(pos, 0.52);
+    this.spawnHitSparks(pos, vel);
+    for (let i = 0; i < 10; i++) {
+      const sp = this.allocateSparkSlot();
+      if (!sp) break;
+      sp.active = true;
+      sp.age = 0;
+      sp.life = 0.3 + Math.random() * 0.3;
+      sp.pos.copy(pos);
+      sp.vel.set(
+        vel.x * 0.28 + (Math.random() - 0.5) * 180,
+        vel.y * 0.28 + (Math.random() - 0.4) * 160,
+        vel.z * 0.28 + (Math.random() - 0.5) * 180
+      );
+      sp.size = 1.8 + Math.random() * 2.2;
+    }
+  }
+
+  public spawnPlayerWreckageExplosion(
+    pos: THREE.Vector3,
+    vel: THREE.Vector3,
+    isOcean: boolean
+  ): void {
+    // Primary massive fireball + expanding shockwave ring
+    this.spawnExplosion(pos, 1.45);
+
+    // Offset secondary fireball for layered volume
+    this.tmpVecA.copy(pos).addScaledVector(vel, 0.04);
+    this.tmpVecA.y += 2.2;
+    this.spawnExplosion(this.tmpVecA, 0.95);
+
+    // Dark billowing fuel-slick smoke ring rising above ocean crash site
+    if (isOcean) {
+      for (let i = 0; i < 10; i++) {
+        const ang = (i / 10) * Math.PI * 2;
+        this.tmpVecA.set(pos.x + Math.cos(ang) * 7.5, 2.0, pos.z + Math.sin(ang) * 7.5);
+        this.tmpVecB.set(Math.cos(ang) * 8, 9 + Math.random() * 8, Math.sin(ang) * 8);
+        this.emitSmokePuff(this.tmpVecA, this.tmpVecB, true, 4.2, 16.0, 2.4);
+      }
+    }
+
+    // Burst all 28 charred tumbling wreckage chunks outward
+    const extraUpKick = isOcean ? 12 : 6;
+    for (let i = 0; i < MAX_DEBRIS; i++) {
+      const d = this.debrisSlots[i];
+      const ang = Math.random() * Math.PI * 2;
+      const radial = 16 + Math.random() * 42;
+      d.active = true;
+      d.age = 0;
+      d.life = 5.5 + Math.random() * 3.0;
+      d.pos.set(
+        pos.x + (Math.random() - 0.5) * 4.5,
+        Math.max(1.2, pos.y + (Math.random() - 0.3) * 3.5),
+        pos.z + (Math.random() - 0.5) * 4.5
+      );
+      d.vel.set(
+        vel.x * 0.35 + Math.cos(ang) * radial,
+        vel.y * 0.35 + 10 + Math.random() * 34 + extraUpKick,
+        vel.z * 0.35 + Math.sin(ang) * radial
+      );
+      d.rot.set(
+        Math.random() * Math.PI * 2,
+        Math.random() * Math.PI * 2,
+        Math.random() * Math.PI * 2
+      );
+      d.rotVel.set(
+        (Math.random() > 0.5 ? 1 : -1) * (3 + Math.random() * 6),
+        (Math.random() > 0.5 ? 1 : -1) * (3 + Math.random() * 6),
+        (Math.random() > 0.5 ? 1 : -1) * (3 + Math.random() * 6)
+      );
+      // Varied plate/spar/slab wreckage silhouettes
+      const kind = i % 3;
+      if (kind === 0) {
+        d.scale.set(1.4 + Math.random() * 1.4, 0.2 + Math.random() * 0.16, 0.8 + Math.random() * 1.1);
+      } else if (kind === 1) {
+        d.scale.set(0.45 + Math.random() * 0.45, 0.4 + Math.random() * 0.4, 1.5 + Math.random() * 1.6);
+      } else {
+        d.scale.set(0.75 + Math.random() * 0.8, 0.55 + Math.random() * 0.65, 0.75 + Math.random() * 0.9);
+      }
+      d.smokes = i < 8;
+      d.smokeAccum = 0;
+    }
   }
 
   public resetOnCat1(): void {
     this.replenishAll();
+    this.playerDestroyed = false;
     this.damageFlashTimer = 0;
     this.gunFireAccum = 0;
     this.gunTracerCounter = 0;
@@ -795,13 +1031,27 @@ export class WeaponsSystem {
       this.explosions[i].fireball.visible = false;
       this.explosions[i].ring.visible = false;
     }
+    for (let i = 0; i < MAX_DEBRIS; i++) {
+      this.debrisSlots[i].active = false;
+      this.debrisSlots[i].smokeAccum = 0;
+    }
+    this.clearEnemyTracers();
     this.tracerInst.count = 0;
     this.missileInst.count = 0;
     this.missileGlowInst.count = 0;
     this.flareInst.count = 0;
+    this.debrisInst.count = 0;
     this.flareGlowGeo.setDrawRange(0, 0);
     this.smokeGeo.setDrawRange(0, 0);
     this.sparkGeo.setDrawRange(0, 0);
+  }
+
+  public clearEnemyTracers(): void {
+    for (let i = 0; i < MAX_ENEMY_TRACERS; i++) {
+      this.enemyTracers[i].active = false;
+      this.enemyTracers[i].whizzed = false;
+    }
+    this.enemyTracerInst.count = 0;
   }
 
   public clearEnemyMissiles(): void {
@@ -822,6 +1072,7 @@ export class WeaponsSystem {
       this.replenishAll();
     } else {
       this.clearEnemyMissiles();
+      this.clearEnemyTracers();
       this.lockedBanditId = null;
       this.irSeekerLocked = false;
       this.irGimbalLimited = false;
@@ -988,7 +1239,9 @@ export class WeaponsSystem {
     playerVel: THREE.Vector3,
     aimDirWorld: THREE.Vector3,
     cameraPos: THREE.Vector3,
-    enemyManager: EnemyManager
+    enemyManager: EnemyManager,
+    rightEngineWorldPos: THREE.Vector3,
+    carrierDeckY: number
   ): void {
     this.lastPlayerPhase = playerPhase;
     const isAirborne = playerPhase === 'AIRBORNE';
@@ -1070,11 +1323,57 @@ export class WeaponsSystem {
       }
     }
 
-    // 6. Step tracers, flares, missiles, explosions, smoke & sparks
+    // 6. Step tracers, flares, missiles, Hit 1 engine fire smoke/embers, mid-air collision, explosions, debris, smoke & sparks
     this.updateTracers(dt, enemyManager);
+    this.updateEnemyTracers(dt, playerPos, playerPhase);
     this.updateFlares(dt);
     this.updateMissiles(dt, playerPos, playerVel, playerPhase, enemyManager);
+
+    // Hit 1 persistent right-engine dark smoke + occasional ember sparks (~20 Hz, zero-alloc)
+    if (this.engineFireActive && isAirborne && !this.playerDestroyed) {
+      this.engineFireSmokeAccum += dt * 20.0;
+      while (this.engineFireSmokeAccum >= 1) {
+        this.engineFireSmokeAccum -= 1;
+        this.tmpVecA.copy(playerVel).multiplyScalar(0.15).addScaledVector(playerFwd, -18);
+        this.tmpVecA.y += 2.4;
+        this.emitSmokePuff(rightEngineWorldPos, this.tmpVecA, true, 1.25, 7.6, 1.45);
+        if (Math.random() < 0.4) {
+          const sp = this.allocateSparkSlot();
+          if (sp) {
+            sp.active = true;
+            sp.age = 0;
+            sp.life = 0.28 + Math.random() * 0.27;
+            sp.pos.copy(rightEngineWorldPos);
+            sp.vel
+              .copy(playerVel)
+              .multiplyScalar(0.25)
+              .addScaledVector(playerFwd, -(28 + Math.random() * 22));
+            sp.vel.x += (Math.random() - 0.5) * 14;
+            sp.vel.y += (Math.random() - 0.5) * 14;
+            sp.vel.z += (Math.random() - 0.5) * 14;
+            sp.size = 1.6 + Math.random() * 1.2;
+          }
+        }
+      }
+    }
+
+    // Mid-air bandit collision check (zero-alloc)
+    if (isAirborne && !this.playerDestroyed) {
+      const bandits = enemyManager.getBandits();
+      for (let i = 0; i < bandits.length; i++) {
+        const b = bandits[i];
+        if (!b.active) continue;
+        if (playerPos.distanceToSquared(b.pos) <= 13.5 * 13.5) {
+          this.tmpHitPt.copy(playerPos).lerp(b.pos, 0.5);
+          enemyManager.applyDamage(b.id, 999, b.pos);
+          this.callbacks.onPlayerMidairCollision(this.tmpHitPt);
+          break;
+        }
+      }
+    }
+
     this.updateExplosions(dt, cameraPos);
+    this.updateDebris(dt, carrierDeckY);
     this.updateSmokePool(dt);
     this.updateSparkPool(dt);
 
@@ -1116,6 +1415,8 @@ export class WeaponsSystem {
     s.waveBannerText = enemyManager.getWaveBannerText();
     s.waveBannerTimer = enemyManager.getWaveBannerTimer();
     s.playerHp = this.playerHp;
+    s.maxHp = 100;
+    s.engineFire = this.engineFireActive;
     s.damageFlashTimer = this.damageFlashTimer;
     s.vulcanFiring = vulcanFiring;
     s.lockedBanditId = locked ? locked.id : null;
@@ -1175,12 +1476,16 @@ export class WeaponsSystem {
 
     this.tracerInst.geometry.dispose();
     (this.tracerInst.material as THREE.Material).dispose();
+    this.enemyTracerInst.geometry.dispose();
+    (this.enemyTracerInst.material as THREE.Material).dispose();
     this.missileInst.geometry.dispose();
     (this.missileInst.material as THREE.Material).dispose();
     this.missileGlowInst.geometry.dispose();
     (this.missileGlowInst.material as THREE.Material).dispose();
     this.flareInst.geometry.dispose();
     (this.flareInst.material as THREE.Material).dispose();
+    this.debrisInst.geometry.dispose();
+    (this.debrisInst.material as THREE.Material).dispose();
     this.flareGlowGeo.dispose();
     (this.flareGlowPoints.material as THREE.Material).dispose();
     this.smokeGeo.dispose();
@@ -1472,6 +1777,103 @@ export class WeaponsSystem {
     }
   }
 
+  public spawnEnemyTracer(
+    origin: THREE.Vector3,
+    dir: THREE.Vector3,
+    banditVel: THREE.Vector3
+  ): void {
+    let slot: EnemyTracerSlot | null = null;
+    for (let i = 0; i < MAX_ENEMY_TRACERS; i++) {
+      if (!this.enemyTracers[i].active) {
+        slot = this.enemyTracers[i];
+        break;
+      }
+    }
+    if (!slot) {
+      let oldest = -1;
+      for (let i = 0; i < MAX_ENEMY_TRACERS; i++) {
+        if (this.enemyTracers[i].age > oldest) {
+          oldest = this.enemyTracers[i].age;
+          slot = this.enemyTracers[i];
+        }
+      }
+    }
+    if (!slot) return;
+
+    // Orthonormal basis around normalized aim direction for realistic ~1.6-2.4° spread cone
+    this.tmpDir.copy(dir).normalize();
+    if (Math.abs(this.tmpDir.y) < 0.9) {
+      this.tmpVecA.set(0, 1, 0);
+    } else {
+      this.tmpVecA.set(1, 0, 0);
+    }
+    this.tmpVecB.crossVectors(this.tmpDir, this.tmpVecA).normalize();
+    this.tmpVecA.crossVectors(this.tmpVecB, this.tmpDir).normalize();
+
+    const spreadAngle = (0.4 + Math.random() * 1.9) * DEG_TO_RAD;
+    const roll = Math.random() * Math.PI * 2;
+    const tanSpread = Math.tan(spreadAngle);
+    this.tmpDir
+      .addScaledVector(this.tmpVecB, Math.cos(roll) * tanSpread)
+      .addScaledVector(this.tmpVecA, Math.sin(roll) * tanSpread)
+      .normalize();
+
+    slot.active = true;
+    slot.age = 0;
+    slot.life = 2.4;
+    slot.whizzed = false;
+    slot.pos.copy(origin);
+    slot.prevPos.copy(origin);
+    slot.vel.copy(banditVel).addScaledVector(this.tmpDir, ENEMY_CANNON_MUZZLE_VEL);
+  }
+
+  private updateEnemyTracers(
+    dt: number,
+    playerPos: THREE.Vector3,
+    playerPhase: FlightPhase
+  ): void {
+    const canHitPlayer = playerPhase === 'AIRBORNE' && !this.playerDestroyed;
+    let count = 0;
+    this.tmpScale.set(1, 1, 1);
+
+    for (let i = 0; i < MAX_ENEMY_TRACERS; i++) {
+      const t = this.enemyTracers[i];
+      if (!t.active) continue;
+      t.age += dt;
+      if (t.age >= t.life || t.pos.y <= 0.5) {
+        t.active = false;
+        continue;
+      }
+      t.prevPos.copy(t.pos);
+      t.vel.y -= GRAVITY * dt;
+      t.pos.addScaledVector(t.vel, dt);
+
+      if (canHitPlayer) {
+        const dSq = this.pointToSegmentDistSq(playerPos, t.prevPos, t.pos, this.tmpHitPt);
+        if (dSq <= 9.5 * 9.5) {
+          t.active = false;
+          this.callbacks.onPlayerGunHit(10, this.tmpHitPt);
+          continue;
+        }
+        if (!t.whizzed && dSq <= 18.0 * 18.0) {
+          t.whizzed = true;
+          this.callbacks.onBulletWhiz();
+        }
+      }
+
+      this.tmpDir.copy(t.vel).normalize();
+      this.tmpQuat.setFromUnitVectors(LOCAL_Z_AXIS, this.tmpDir);
+      this.tmpMat4.compose(t.pos, this.tmpQuat, this.tmpScale);
+      this.enemyTracerInst.setMatrixAt(count, this.tmpMat4);
+      count++;
+    }
+
+    this.enemyTracerInst.count = count;
+    if (count > 0) {
+      this.enemyTracerInst.instanceMatrix.needsUpdate = true;
+    }
+  }
+
   private updateFlares(dt: number): void {
     let count = 0;
     let dirtyGlow = false;
@@ -1651,13 +2053,10 @@ export class WeaponsSystem {
           }
           enemyActiveCount++;
 
-          if (playerPhase === 'AIRBORNE') {
+          if (playerPhase === 'AIRBORNE' && !this.playerDestroyed) {
             const dSq = this.pointToSegmentDistSq(playerPos, m.prevPos, m.pos, this.tmpHitPt);
             if (dSq <= 24.0 * 24.0) {
-              const dmg = dSq <= 13.0 * 13.0 ? 100 : 55;
-              this.playerHp = Math.max(0, this.playerHp - dmg);
-              this.damageFlashTimer = 0.75;
-              this.callbacks.onPlayerDamaged(dmg, this.playerHp <= 0, this.tmpHitPt);
+              this.callbacks.onPlayerMissileHit(50, this.tmpHitPt);
               m.active = false;
               blip.active = false;
               continue;
@@ -1762,6 +2161,67 @@ export class WeaponsSystem {
       } else {
         e.ring.visible = false;
       }
+    }
+  }
+
+  private updateDebris(dt: number, carrierDeckY: number): void {
+    let activeCount = 0;
+    for (let i = 0; i < MAX_DEBRIS; i++) {
+      const d = this.debrisSlots[i];
+      if (!d.active) continue;
+      d.age += dt;
+      if (d.age >= d.life) {
+        d.active = false;
+        continue;
+      }
+
+      // Gravity + mild air drag
+      d.vel.y -= 18.0 * dt;
+      d.vel.multiplyScalar(Math.exp(-dt * 0.28));
+      d.pos.addScaledVector(d.vel, dt);
+
+      // Gentle splash/stop at ocean surface (and light bounce off carrier deck footprint)
+      if (d.pos.y < 0.45) {
+        d.pos.y = 0.45;
+        d.vel.y = Math.abs(d.vel.y) * 0.22;
+        d.vel.x *= 0.65;
+        d.vel.z *= 0.65;
+        d.rotVel.multiplyScalar(0.75);
+      } else if (
+        Math.abs(d.pos.x) < 34 &&
+        Math.abs(d.pos.z) < 166 &&
+        d.pos.y < carrierDeckY + 0.45 &&
+        d.pos.y > carrierDeckY - 1.5 &&
+        d.vel.y < 0
+      ) {
+        d.pos.y = carrierDeckY + 0.45;
+        d.vel.y = Math.abs(d.vel.y) * 0.35;
+        d.vel.x *= 0.72;
+        d.vel.z *= 0.72;
+        d.rotVel.multiplyScalar(0.78);
+      }
+
+      d.rot.x += d.rotVel.x * dt;
+      d.rot.y += d.rotVel.y * dt;
+      d.rot.z += d.rotVel.z * dt;
+
+      if (d.smokes && d.age < 3.8) {
+        d.smokeAccum += dt * 7.5;
+        if (d.smokeAccum >= 1) {
+          d.smokeAccum -= 1;
+          this.emitSmokePuff(d.pos, d.vel, true, 1.35, 6.2, 1.35);
+        }
+      }
+
+      this.tmpDebrisQuat.setFromEuler(d.rot);
+      this.tmpMat4.compose(d.pos, this.tmpDebrisQuat, d.scale);
+      this.debrisInst.setMatrixAt(activeCount, this.tmpMat4);
+      activeCount++;
+    }
+
+    this.debrisInst.count = activeCount;
+    if (activeCount > 0) {
+      this.debrisInst.instanceMatrix.needsUpdate = true;
     }
   }
 
