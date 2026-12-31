@@ -16,5 +16,16 @@
     "@types/three": "^0.172.0",
     "typescript": "^5.7.2",
     "vite": "^6.0.7"
-  }
+  },
+  "description": "",
+  "main": "index.js",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/louisyaa/rolling_thunder.git"
+  },
+  "keywords": [],
+  "bugs": {
+    "url": "https://github.com/louisyaa/rolling_thunder/issues"
+  },
+  "homepage": "https://github.com/louisyaa/rolling_thunder#readme"
 }

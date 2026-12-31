@@ -260,7 +260,8 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   padding: 4px 6px;
   border-radius: 5px;
   background: rgba(15, 24, 36, 0.65);
@@ -270,18 +271,17 @@ body,
 
 .rt-asset-name {
   color: #d8e6f4;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .rt-badge {
   font-size: 9.5px;
   font-weight: 700;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.05em;
   padding: 2px 6px;
   border-radius: 4px;
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .rt-badge-loaded {
@@ -294,6 +294,18 @@ body,
   color: var(--fallback);
   background: var(--fallback-bg);
   border: 1px solid rgba(245, 158, 11, 0.32);
+}
+
+.rt-badge-error {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.18);
+  border: 1px solid rgba(248, 113, 113, 0.42);
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+  flex: 1 1 100%;
+  text-align: left;
 }
 
 .rt-badge-checking {

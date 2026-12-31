@@ -48,7 +48,7 @@ const PRESET_CONFIGS: Record<WeatherPreset, PresetConfig> = {
     hemiIntensity: 0.42,
     fogColor: 0x89a8c9,
     fogDensity: 0.00005,
-    fallbackBgColor: 0x6d93ba,
+    fallbackBgColor: 0x3a6494,
   },
   GOLDEN: {
     hdri: 'golden',

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
-import { AssetRegistry, probeAssetExists } from '../assets/AssetProbe';
+import { AssetRegistry } from '../assets/AssetProbe';
+import { formatShortError, loadDropInGlb } from '../assets/GlbLoader';
 
 export type CrewRole =
   | 'SHOOTER'
@@ -146,15 +146,18 @@ export class DeckCrew {
   }
 
   private async tryLoadExternalGlb(): Promise<void> {
-    const exists = await probeAssetExists(CREW_GLB_URL);
-    if (!exists) {
+    const result = await loadDropInGlb(CREW_GLB_URL);
+    if (result.status === 'missing') {
       this.registry.setStatus('crew.glb', 'FALLBACK');
       return;
     }
+    if (result.status === 'error') {
+      this.registry.setStatus('crew.glb', 'FALLBACK', result.reason);
+      return;
+    }
 
-    const loader = new GLTFLoader();
     try {
-      const gltf = await loader.loadAsync(CREW_GLB_URL);
+      const { gltf } = result;
       const { scale, offset } = this.computeGlbNormalization(gltf.scene);
 
       this.clearCrew();
@@ -192,8 +195,9 @@ export class DeckCrew {
 
       this.registry.setStatus('crew.glb', 'LOADED');
     } catch (err) {
-      console.warn('[DeckCrew] Failed to parse /models/crew.glb, using procedural crew:', err);
-      this.registry.setStatus('crew.glb', 'FALLBACK');
+      const reason = `Normalize: ${formatShortError(err)}`;
+      console.error('[DeckCrew] Failed while normalizing /models/crew.glb:', err);
+      this.registry.setStatus('crew.glb', 'FALLBACK', reason);
     }
   }
 

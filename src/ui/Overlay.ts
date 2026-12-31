@@ -18,8 +18,8 @@ const CAMERA_MODES: { mode: CameraMode; key: string; label: string }[] = [
 ];
 
 const DROP_IN_ASSETS: { key: DropInAssetKey; folder: string }[] = [
+  { key: 'CVN-76 STUDIO', folder: 'built-in' },
   { key: 'fa18.glb', folder: 'models/' },
-  { key: 'carrier.glb', folder: 'models/' },
   { key: 'crew.glb', folder: 'models/' },
   { key: 'rain_loop.mp3', folder: 'audio/' },
   { key: 'thunder.mp3', folder: 'audio/' },
@@ -48,7 +48,6 @@ export class Overlay {
   private triEl!: HTMLElement;
   private deckEl!: HTMLElement;
   private flipJetBtn!: HTMLButtonElement;
-  private flipCarrierBtn!: HTMLButtonElement;
   private stormFlashBtn!: HTMLButtonElement;
 
   private telemetryVisible = true;
@@ -191,7 +190,10 @@ export class Overlay {
 
       const nameSpan = document.createElement('span');
       nameSpan.className = 'rt-asset-name';
-      nameSpan.title = `public/${item.folder}${item.key}`;
+      nameSpan.title =
+        item.folder === 'built-in'
+          ? 'Procedural Studio Nimitz CVN-76 Carrier'
+          : `public/${item.folder}${item.key}`;
       nameSpan.textContent = item.key;
 
       const badge = document.createElement('span');
@@ -205,7 +207,7 @@ export class Overlay {
     }
     telemetry.appendChild(assetList);
 
-    // GLB alignment flip hints & live buttons
+    // GLB jet orientation toggle
     const flipRow = document.createElement('div');
     flipRow.className = 'rt-flip-row';
 
@@ -214,13 +216,7 @@ export class Overlay {
     this.flipJetBtn.className = 'rt-btn rt-btn-compact';
     this.flipJetBtn.addEventListener('click', () => this.engine.toggleFlipJet());
 
-    this.flipCarrierBtn = document.createElement('button');
-    this.flipCarrierBtn.type = 'button';
-    this.flipCarrierBtn.className = 'rt-btn rt-btn-compact';
-    this.flipCarrierBtn.addEventListener('click', () => this.engine.toggleFlipCarrier());
-
     flipRow.appendChild(this.flipJetBtn);
-    flipRow.appendChild(this.flipCarrierBtn);
     telemetry.appendChild(flipRow);
 
     // Bottom-left camera selector dock
@@ -301,17 +297,28 @@ export class Overlay {
     for (const item of DROP_IN_ASSETS) {
       const badge = this.assetBadgeEls.get(item.key);
       if (!badge) continue;
+      if (item.key === 'CVN-76 STUDIO') {
+        badge.textContent = 'ACTIVE';
+        badge.title = 'Studio Nimitz-Class CVN-76 Carrier (333m x 77m)';
+        badge.className = 'rt-badge rt-badge-loaded';
+        continue;
+      }
       const status: AssetStatus = snap.assets[item.key];
-      badge.textContent = status;
-      badge.className = `rt-badge rt-badge-${status.toLowerCase()}`;
+      const errReason = snap.assetErrors[item.key];
+      if (status === 'FALLBACK' && errReason) {
+        badge.textContent = `FALLBACK · ${errReason}`;
+        badge.title = errReason;
+        badge.className = 'rt-badge rt-badge-error';
+      } else {
+        badge.textContent = status;
+        badge.title = `public/${item.folder}${item.key}`;
+        badge.className = `rt-badge rt-badge-${status.toLowerCase()}`;
+      }
     }
 
-    // Flip Jet & Flip Carrier indicators
+    // Flip Jet indicator
     this.flipJetBtn.textContent = `[J] Flip Jet ${snap.jetFlipped ? '180°' : '0°'}`;
     this.flipJetBtn.classList.toggle('is-active', snap.jetFlipped);
-
-    this.flipCarrierBtn.textContent = `[K] Flip Carrier ${snap.carrierFlipped ? '180°' : '0°'}`;
-    this.flipCarrierBtn.classList.toggle('is-active', snap.carrierFlipped);
   }
 
   private bindKeyboard(): void {
@@ -352,9 +359,6 @@ export class Overlay {
         break;
       case 'j':
         this.engine.toggleFlipJet();
-        break;
-      case 'k':
-        this.engine.toggleFlipCarrier();
         break;
       case 'm':
         this.engine.toggleAudioMute();

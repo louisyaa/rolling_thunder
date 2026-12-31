@@ -39,6 +39,8 @@ export class Engine {
 
   private readonly telemetryListeners = new Set<(snap: TelemetrySnapshot) => void>();
   private readonly clock = new THREE.Clock();
+  private readonly resizeObserver: ResizeObserver | null = null;
+  private readonly canvasElement: HTMLCanvasElement;
 
   private cameraMode: CameraMode = 'CAT1';
   private animationFrameId = 0;
@@ -50,6 +52,8 @@ export class Engine {
   private lastTelemetryEmit = 0;
 
   constructor(canvas: HTMLCanvasElement) {
+    this.canvasElement = canvas;
+
     // Direct WebGLRenderer — no UnrealBloomPass, no EffectComposer
     this.renderer = new THREE.WebGLRenderer({
       canvas,
@@ -57,7 +61,10 @@ export class Engine {
       powerPreference: 'high-performance',
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    this.renderer.setSize(window.innerWidth, window.innerHeight, false);
+
+    const initW = Math.max(canvas.clientWidth || window.innerWidth || 1, 1);
+    const initH = Math.max(canvas.clientHeight || window.innerHeight || 1, 1);
+    this.renderer.setSize(initW, initH, false);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 0.85;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -65,13 +72,10 @@ export class Engine {
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
     this.scene = new THREE.Scene();
+    // Immediate visible sky-blue fallback before HDRIs finish streaming
+    this.scene.background = new THREE.Color(0x3a6494);
 
-    this.camera = new THREE.PerspectiveCamera(
-      52,
-      window.innerWidth / Math.max(window.innerHeight, 1),
-      0.5,
-      26000
-    );
+    this.camera = new THREE.PerspectiveCamera(52, initW / initH, 0.5, 26000);
 
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.enableDamping = true;
@@ -92,7 +96,8 @@ export class Engine {
     this.ocean = new Ocean(this.atmosphere.getSunDirection());
     this.scene.add(this.ocean.group);
 
-    this.carrier = new Carrier(this.registry, {
+    const maxAnisotropy = Math.max(1, this.renderer.capabilities.getMaxAnisotropy() || 1);
+    this.carrier = new Carrier(this.registry, maxAnisotropy, {
       onDeckHeightChange: (deckHeight) => {
         this.handleDeckHeightChange(deckHeight);
       },
@@ -118,6 +123,12 @@ export class Engine {
     this.stormAudio.subscribe(() => this.emitTelemetryNow());
 
     window.addEventListener('resize', this.handleResize);
+    if (typeof ResizeObserver !== 'undefined' && canvas.parentElement) {
+      this.resizeObserver = new ResizeObserver(() => this.handleResize());
+      this.resizeObserver.observe(canvas.parentElement);
+    }
+
+    // Start render loop immediately (never block frame 1 on async asset loads)
     this.startLoop();
   }
 
@@ -132,8 +143,8 @@ export class Engine {
       cameraMode: this.cameraMode,
       deckHeight: this.carrier.getDeckHeight(),
       jetFlipped: this.hornetFleet.isJetFlipped(),
-      carrierFlipped: this.carrier.isCarrierFlipped(),
       assets: this.registry.getSnapshot(),
+      assetErrors: this.registry.getErrors(),
       audio: this.stormAudio.getSnapshot(),
     };
   }
@@ -179,8 +190,8 @@ export class Engine {
 
     if (mode === 'CAT1') {
       // Dramatic rear-quarter deck view behind Catapult 1 Hornet looking down the bow
-      this.camera.position.set(22.5, deckY + 6.4, -78.5);
-      this.controls.target.set(5.8, deckY + 2.5, -106.0);
+      this.camera.position.set(21.5, deckY + 6.2, -79.5);
+      this.controls.target.set(6.8, deckY + 2.4, -104.5);
       this.controls.enableRotate = true;
       this.controls.enablePan = true;
       this.controls.minDistance = 8;
@@ -195,7 +206,7 @@ export class Engine {
       this.controls.maxDistance = 760;
     } else if (mode === 'ISLAND') {
       // Pri-Fly bridge wing view overlooking bow catapults and angled deck
-      this.camera.position.set(21.5, deckY + 21.5, 4.5);
+      this.camera.position.set(21.5, deckY + 21.5, 10.5);
       this.controls.target.set(-2.5, deckY + 1.8, -94.0);
       this.controls.enableRotate = true;
       this.controls.enablePan = false;
@@ -218,12 +229,6 @@ export class Engine {
     return flipped;
   }
 
-  public toggleFlipCarrier(): boolean {
-    const flipped = this.carrier.toggleFlip();
-    this.emitTelemetryNow();
-    return flipped;
-  }
-
   public toggleAudioMute(): boolean {
     const muted = this.stormAudio.toggleMute();
     this.emitTelemetryNow();
@@ -239,6 +244,7 @@ export class Engine {
   public dispose(): void {
     window.cancelAnimationFrame(this.animationFrameId);
     window.removeEventListener('resize', this.handleResize);
+    this.resizeObserver?.disconnect();
     this.controls.dispose();
     this.atmosphere.dispose();
     this.stormAudio.dispose();
@@ -246,10 +252,12 @@ export class Engine {
   }
 
   private handleDeckHeightChange(deckHeight: number): void {
+    if (!this.hornetFleet || !this.deckCrew || !this.carrier) {
+      return;
+    }
     this.hornetFleet.setDeckHeight(deckHeight);
     this.deckCrew.setDeckHeight(deckHeight);
 
-    // Keep deck-relative cameras flush if carrier.glb adjusts deckHeight
     if (this.cameraMode === 'CAT1' || this.cameraMode === 'ISLAND') {
       this.setCameraMode(this.cameraMode);
     }
@@ -257,8 +265,9 @@ export class Engine {
   }
 
   private handleResize = (): void => {
-    const width = window.innerWidth;
-    const height = Math.max(window.innerHeight, 1);
+    const parent = this.canvasElement.parentElement;
+    const width = Math.max(parent?.clientWidth || window.innerWidth || 1, 1);
+    const height = Math.max(parent?.clientHeight || window.innerHeight || 1, 1);
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height, false);

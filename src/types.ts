@@ -5,8 +5,8 @@ export type SeaState = 'CALM' | 'MOD' | 'ROUGH';
 export type CameraMode = 'CAT1' | 'ORBIT' | 'ISLAND' | 'LOWPASS';
 
 export type DropInAssetKey =
+  | 'CVN-76 STUDIO'
   | 'fa18.glb'
-  | 'carrier.glb'
   | 'crew.glb'
   | 'rain_loop.mp3'
   | 'thunder.mp3';
@@ -14,6 +14,8 @@ export type DropInAssetKey =
 export type AssetStatus = 'CHECKING' | 'LOADED' | 'FALLBACK';
 
 export type DropInAssetStatusMap = Record<DropInAssetKey, AssetStatus>;
+
+export type DropInAssetErrorMap = Partial<Record<DropInAssetKey, string>>;
 
 export interface AudioStateSnapshot {
   muted: boolean;
@@ -33,12 +35,11 @@ export interface TelemetrySnapshot {
   cameraMode: CameraMode;
   deckHeight: number;
   jetFlipped: boolean;
-  carrierFlipped: boolean;
   assets: DropInAssetStatusMap;
+  assetErrors: DropInAssetErrorMap;
   audio: AudioStateSnapshot;
 }
 
 export const STORAGE_KEYS = {
-  FLIP_JET: 'rolling_thunder_flip_jet',
-  FLIP_CARRIER: 'rolling_thunder_flip_carrier',
+  FLIP_JET: 'rolling_thunder_flip_jet_v2',
 } as const;

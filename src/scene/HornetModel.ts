@@ -1,6 +1,6 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { AssetRegistry, probeAssetExists } from '../assets/AssetProbe';
+import { AssetRegistry } from '../assets/AssetProbe';
+import { formatShortError, loadDropInGlb } from '../assets/GlbLoader';
 import { STORAGE_KEYS } from '../types';
 
 export interface JetPlacement {
@@ -12,21 +12,21 @@ export interface JetPlacement {
 }
 
 /**
- * Curated deck spotting coordinates (carrier bow = -Z, starboard = +X, port = -X).
- * Kept strictly clear of the starboard island (x ~ +25, z ~ +18) and deck crew positions.
+ * Authentic CVN-76 deck spotting coordinates (bow = -Z, starboard = +X, port = -X).
+ * Hero F/A-18 is centered precisely on Bow Catapult 1 (x = 7.4) directly ahead of
+ * the raised Cat 1 JBD (z = -90.2); 5 parked Hornets line starboard/aft parking lanes
+ * cleanly away from the island, elevators, landing strip, and deck crew.
  */
 export const DECK_JET_PLACEMENTS: JetPlacement[] = [
-  // Hero jet spotted on Bow Catapult 1, ready for launch
-  { id: 'cat1-hero', x: 7.4, z: -102, yawDeg: 0, isCatapultHero: true },
-  // Starboard bow parked jets (angled neatly along deck edge)
-  { id: 'park-stbd-1', x: 24.5, z: -64, yawDeg: 138 },
-  { id: 'park-stbd-2', x: 25.5, z: -38, yawDeg: 142 },
-  // Port forward / waist parked jets (clear of Cat 2 & angled landing strip)
-  { id: 'park-port-1', x: -24.5, z: -72, yawDeg: -135 },
-  { id: 'park-port-2', x: -30.0, z: -10, yawDeg: -118 },
-  // Aft starboard / fantail parked jets behind the island
-  { id: 'park-aft-1', x: 21.5, z: 78, yawDeg: 152 },
-  { id: 'park-aft-2', x: 18.5, z: 112, yawDeg: 162 },
+  // Hero jet spotted on Bow Catapult 1, pointed straight down the bow track (-Z)
+  { id: 'cat1-hero', x: 7.4, z: -103.5, yawDeg: 0, isCatapultHero: true },
+  // Starboard forward parking line (ahead of island)
+  { id: 'park-stbd-1', x: 24.5, z: -66.0, yawDeg: 138 },
+  { id: 'park-stbd-2', x: 24.5, z: -38.0, yawDeg: 142 },
+  // Starboard aft / fantail parking line (behind island)
+  { id: 'park-aft-1', x: 22.0, z: 68.0, yawDeg: 148 },
+  { id: 'park-aft-2', x: 21.0, z: 104.0, yawDeg: 152 },
+  { id: 'park-aft-3', x: 18.0, z: 136.0, yawDeg: 160 },
 ];
 
 const TARGET_HORNET_LENGTH_M = 18.3;
@@ -44,15 +44,16 @@ function writeBoolStorage(key: string, value: boolean): void {
   try {
     window.localStorage.setItem(key, value ? '1' : '0');
   } catch {
-    // Ignore storage quota / privacy mode errors
+    // Ignore storage errors
   }
 }
 
 /**
  * Manages the F/A-18E/F Super Hornet air wing on the carrier deck.
  * Automatically detects and loads /models/fa18.glb (normalized to 18.3m,
- * longest horizontal axis along Z, tires flush at y = 0, centered X/Z),
- * or falls back cleanly to a detailed procedural Super Hornet.
+ * longest horizontal axis along Z, tail-vs-nose mathematically detected so
+ * nose points -Z down Cat 1, tires flush at y = 0, centered X/Z).
+ * No idle afterburner glow sprites are attached in Phase 1.
  */
 export class HornetFleet {
   public readonly group = new THREE.Group();
@@ -60,8 +61,8 @@ export class HornetFleet {
   private readonly registry: AssetRegistry;
   private readonly placements: JetPlacement[];
   private readonly flipPivots: THREE.Group[] = [];
-  private readonly strobeLights: THREE.Mesh[] = [];
-  private readonly afterburnerGlows: THREE.Mesh[] = [];
+  private readonly contactShadowMaterial: THREE.MeshBasicMaterial;
+  private readonly contactShadowGeo = new THREE.PlaneGeometry(14.5, 19.5);
 
   private usingGlb = false;
   private jetFlipped: boolean;
@@ -72,11 +73,12 @@ export class HornetFleet {
     this.placements = placements;
     this.jetFlipped = readBoolStorage(STORAGE_KEYS.FLIP_JET);
     this.group.position.y = this.deckHeight;
+    this.contactShadowMaterial = this.createSharedContactShadowMaterial();
 
-    // Build procedural fallback immediately so the deck is populated on frame 1
-    this.populateWithBuilder(() => this.createProceduralHornet(), false);
+    // Build procedural fallback immediately so deck is populated on frame 1
+    this.populateWithBuilder(() => this.createProceduralHornet());
 
-    // Probe and seamlessly upgrade if /models/fa18.glb exists
+    // Probe and seamlessly upgrade to optimized /models/fa18.glb
     void this.tryLoadExternalGlb();
   }
 
@@ -100,44 +102,32 @@ export class HornetFleet {
     return this.jetFlipped;
   }
 
-  public update(elapsed: number, darkFactor: number): void {
-    // Realistic anti-collision red strobe pulse on aircraft tails
-    const cycle = elapsed % 1.45;
-    const pulse =
-      (cycle > 0.0 && cycle < 0.09) || (cycle > 0.17 && cycle < 0.25) ? 1.0 : 0.08;
-
-    for (let i = 0; i < this.strobeLights.length; i++) {
-      const mat = this.strobeLights[i].material as THREE.MeshBasicMaterial;
-      const offsetPulse = i === 0 ? pulse : ((elapsed + i * 0.37) % 1.8 < 0.1 ? 0.9 : 0.06);
-      mat.opacity = THREE.MathUtils.clamp(offsetPulse * (0.55 + darkFactor * 0.45), 0.05, 1.0);
-    }
-
-    // Subtle idle heat shimmer / exhaust glow on Cat 1 hero Hornet
-    for (const mesh of this.afterburnerGlows) {
-      const mat = mesh.material as THREE.MeshBasicMaterial;
-      const flicker = 0.78 + Math.sin(elapsed * 24.0) * 0.12 + Math.sin(elapsed * 41.0) * 0.1;
-      mat.opacity = (0.34 + darkFactor * 0.36) * flicker;
-    }
+  public update(_elapsed: number, _darkFactor: number): void {
+    // Reserved for Phase 2 engine spool / afterburner effects
   }
 
   private async tryLoadExternalGlb(): Promise<void> {
-    const exists = await probeAssetExists(HORNET_GLB_URL);
-    if (!exists) {
+    const result = await loadDropInGlb(HORNET_GLB_URL);
+    if (result.status === 'missing') {
       this.registry.setStatus('fa18.glb', 'FALLBACK');
       return;
     }
+    if (result.status === 'error') {
+      this.usingGlb = false;
+      this.registry.setStatus('fa18.glb', 'FALLBACK', result.reason);
+      return;
+    }
 
-    const loader = new GLTFLoader();
     try {
-      const gltf = await loader.loadAsync(HORNET_GLB_URL);
-      const normalizedTemplate = this.normalizeGlbModel(gltf.scene);
+      const normalizedTemplate = this.normalizeGlbModel(result.gltf.scene);
       this.usingGlb = true;
-      this.populateWithBuilder(() => normalizedTemplate.clone(true), true);
+      this.populateWithBuilder(() => normalizedTemplate.clone(true));
       this.registry.setStatus('fa18.glb', 'LOADED');
     } catch (err) {
-      console.warn('[HornetModel] Failed to parse /models/fa18.glb, using procedural fallback:', err);
+      const reason = `Normalize: ${formatShortError(err)}`;
+      console.error('[HornetModel] Failed while normalizing /models/fa18.glb:', err);
       this.usingGlb = false;
-      this.registry.setStatus('fa18.glb', 'FALLBACK');
+      this.registry.setStatus('fa18.glb', 'FALLBACK', reason);
     }
   }
 
@@ -145,8 +135,9 @@ export class HornetFleet {
    * Auto-Normalizes an arbitrary downloaded F/A-18 GLB:
    * - Aligns longest horizontal axis along Z
    * - Scales uniformly to 18.3m length
-   * - Shifts min.y to 0 so tires sit flush on the deck
-   * - Centers X and Z around 0
+   * - Mathematically detects vertical tail fins (+Z rear) vs pointed nose (-Z forward)
+   *   so the nose points straight down Catapult 1 (-Z) automatically
+   * - Shifts min.y to 0 so tires sit flush on the deck and centers X/Z
    */
   private normalizeGlbModel(rawScene: THREE.Group): THREE.Group {
     const wrapper = new THREE.Group();
@@ -162,6 +153,10 @@ export class HornetFleet {
 
     wrapper.updateMatrixWorld(true);
     const initialBox = new THREE.Box3().setFromObject(inner);
+    if (initialBox.isEmpty()) {
+      throw new Error('GLB contains no renderable geometry');
+    }
+
     const initialSize = new THREE.Vector3();
     initialBox.getSize(initialSize);
 
@@ -176,24 +171,53 @@ export class HornetFleet {
     alignedBox.getSize(alignedSize);
 
     const currentLength = Math.max(alignedSize.z, 0.001);
+    if (!Number.isFinite(currentLength)) {
+      throw new Error('Non-finite bounding box');
+    }
     const scale = TARGET_HORNET_LENGTH_M / currentLength;
     inner.scale.multiplyScalar(scale);
     wrapper.updateMatrixWorld(true);
 
-    const scaledBox = new THREE.Box3().setFromObject(inner);
-    const center = new THREE.Vector3();
-    scaledBox.getCenter(center);
+    // Center X/Z and ground min.y to 0
+    const centerAndGround = () => {
+      wrapper.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(inner);
+      const center = new THREE.Vector3();
+      box.getCenter(center);
+      inner.position.x -= center.x;
+      inner.position.z -= center.z;
+      inner.position.y -= box.min.y;
+      wrapper.updateMatrixWorld(true);
+    };
+    centerAndGround();
 
-    // Ground min.y to 0 and center X/Z
-    inner.position.x -= center.x;
-    inner.position.z -= center.z;
-    inner.position.y -= scaledBox.min.y;
-    wrapper.updateMatrixWorld(true);
+    // Detect tail vs nose along Z: fighter vertical stabilizers rise noticeably higher
+    // at the tail (~4.9m) than the radome nose cone (~2.0-2.9m). Ensure tails sit at +Z
+    // so nose automatically faces -Z (bow launch direction).
+    let negZMaxY = -Infinity;
+    let posZMaxY = -Infinity;
+    const v = new THREE.Vector3();
+    inner.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh)) return;
+      const pos = obj.geometry.attributes['position'];
+      if (!pos) return;
+      const stride = Math.max(1, Math.floor(pos.count / 2500));
+      for (let i = 0; i < pos.count; i += stride) {
+        v.fromBufferAttribute(pos, i).applyMatrix4(obj.matrixWorld);
+        if (v.z < -5.2 && v.y > negZMaxY) negZMaxY = v.y;
+        if (v.z > 5.2 && v.y > posZMaxY) posZMaxY = v.y;
+      }
+    });
+
+    if (negZMaxY > posZMaxY + 0.4) {
+      inner.rotation.y += Math.PI;
+      centerAndGround();
+    }
 
     return wrapper;
   }
 
-  private populateWithBuilder(buildInstance: () => THREE.Object3D, isGlb: boolean): void {
+  private populateWithBuilder(buildInstance: () => THREE.Object3D): void {
     this.clearCurrentJets();
 
     for (const spot of this.placements) {
@@ -206,29 +230,18 @@ export class HornetFleet {
       const model = buildInstance();
       flipPivot.add(model);
 
-      // Add subtle nav/strobe markers and contact shadow pad
-      const shadowPad = this.createContactShadow();
+      // Soft shared contact shadow flush on the non-skid deck
+      const shadowPad = new THREE.Mesh(this.contactShadowGeo, this.contactShadowMaterial);
+      shadowPad.rotation.x = -Math.PI / 2;
+      shadowPad.position.y = 0.04;
       spotGroup.add(shadowPad);
-
-      if (spot.isCatapultHero) {
-        const exhaustGlow = this.createExhaustGlowPair();
-        flipPivot.add(exhaustGlow);
-      }
-
-      const strobe = this.createStrobeMarker();
-      flipPivot.add(strobe);
 
       spotGroup.add(flipPivot);
       this.group.add(spotGroup);
       this.flipPivots.push(flipPivot);
     }
 
-    if (isGlb) {
-      this.applyFlipRotation();
-    } else {
-      // Procedural model faces -Z by default; still allow [J] preview if user presses it
-      this.applyFlipRotation();
-    }
+    this.applyFlipRotation();
   }
 
   private applyFlipRotation(): void {
@@ -243,66 +256,31 @@ export class HornetFleet {
       this.group.remove(this.group.children[0]);
     }
     this.flipPivots.length = 0;
-    this.strobeLights.length = 0;
-    this.afterburnerGlows.length = 0;
   }
 
-  private createContactShadow(): THREE.Mesh {
+  private createSharedContactShadowMaterial(): THREE.MeshBasicMaterial {
     const canvas = document.createElement('canvas');
     canvas.width = 128;
     canvas.height = 128;
     const ctx = canvas.getContext('2d');
     if (ctx) {
       const grad = ctx.createRadialGradient(64, 64, 10, 64, 64, 60);
-      grad.addColorStop(0, 'rgba(4, 7, 12, 0.52)');
-      grad.addColorStop(0.6, 'rgba(4, 7, 12, 0.22)');
+      grad.addColorStop(0, 'rgba(4, 7, 12, 0.56)');
+      grad.addColorStop(0.6, 'rgba(4, 7, 12, 0.24)');
       grad.addColorStop(1, 'rgba(4, 7, 12, 0.0)');
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, 128, 128);
     }
     const tex = new THREE.CanvasTexture(canvas);
-    const mat = new THREE.MeshBasicMaterial({
+    return new THREE.MeshBasicMaterial({
       map: tex,
       transparent: true,
       depthWrite: false,
     });
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(14.5, 19.5), mat);
-    mesh.rotation.x = -Math.PI / 2;
-    mesh.position.y = 0.04;
-    return mesh;
-  }
-
-  private createStrobeMarker(): THREE.Mesh {
-    const mat = new THREE.MeshBasicMaterial({
-      color: 0xff3b2f,
-      transparent: true,
-      opacity: 0.85,
-    });
-    const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.11, 8, 8), mat);
-    mesh.position.set(1.55, 4.45, 7.2);
-    this.strobeLights.push(mesh);
-    return mesh;
-  }
-
-  private createExhaustGlowPair(): THREE.Group {
-    const pair = new THREE.Group();
-    const mat = new THREE.MeshBasicMaterial({
-      color: 0xff8a33,
-      transparent: true,
-      opacity: 0.45,
-    });
-    for (const side of [-0.66, 0.66]) {
-      const glow = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.24, 0.6, 12), mat.clone());
-      glow.rotation.x = Math.PI / 2;
-      glow.position.set(side, 1.85, 8.95);
-      this.afterburnerGlows.push(glow);
-      pair.add(glow);
-    }
-    return pair;
   }
 
   /**
-   * Detailed procedural F/A-18E/F Super Hornet (18.3m length, 13.6m wingspan).
+   * Detailed procedural F/A-18E/F Super Hornet fallback (18.3m length, 13.6m wingspan).
    * Nose faces -Z, landing gear tires sit flush at y = 0.
    */
   private createProceduralHornet(): THREE.Group {
@@ -310,22 +288,22 @@ export class HornetFleet {
 
     const bodyUpperMat = new THREE.MeshStandardMaterial({
       color: 0x6f7b87,
-      roughness: 0.52,
-      metalness: 0.28,
+      roughness: 0.56,
+      metalness: 0.24,
     });
     const bodyLowerMat = new THREE.MeshStandardMaterial({
       color: 0x8994a0,
-      roughness: 0.56,
-      metalness: 0.22,
+      roughness: 0.6,
+      metalness: 0.2,
     });
     const darkMetalMat = new THREE.MeshStandardMaterial({
       color: 0x262c33,
-      roughness: 0.38,
-      metalness: 0.72,
+      roughness: 0.42,
+      metalness: 0.7,
     });
     const canopyMat = new THREE.MeshStandardMaterial({
       color: 0x162433,
-      roughness: 0.12,
+      roughness: 0.14,
       metalness: 0.85,
     });
     const tireMat = new THREE.MeshStandardMaterial({
@@ -340,22 +318,20 @@ export class HornetFleet {
     });
     const accentStripeMat = new THREE.MeshStandardMaterial({
       color: 0x3b444e,
-      roughness: 0.55,
-      metalness: 0.25,
+      roughness: 0.58,
+      metalness: 0.22,
     });
 
     const wheelRadiusMain = 0.42;
     const wheelRadiusNose = 0.3;
     const bellyY = 1.65;
 
-    // Main center fuselage spine
     const fuselage = new THREE.Mesh(new THREE.BoxGeometry(2.15, 1.35, 11.4), bodyUpperMat);
     fuselage.position.set(0, bellyY + 0.42, 0.9);
     fuselage.castShadow = true;
     fuselage.receiveShadow = true;
     jet.add(fuselage);
 
-    // Tapered forward fuselage
     const fwdFuselage = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 1.05, 5.2, 10), bodyUpperMat);
     fwdFuselage.rotation.x = Math.PI / 2;
     fwdFuselage.scale.set(1.02, 1.0, 0.76);
@@ -363,14 +339,12 @@ export class HornetFleet {
     fwdFuselage.castShadow = true;
     jet.add(fwdFuselage);
 
-    // Sharp nose radome cone (-Z tip at -9.15)
     const noseCone = new THREE.Mesh(new THREE.ConeGeometry(0.62, 2.55, 12), accentStripeMat);
     noseCone.rotation.x = -Math.PI / 2;
     noseCone.position.set(0, bellyY + 0.16, -9.15 + 1.275);
     noseCone.castShadow = true;
     jet.add(noseCone);
 
-    // Twin side engine nacelles / intakes (Super Hornet rhomboid intakes)
     for (const side of [-1, 1]) {
       const intake = new THREE.Mesh(new THREE.BoxGeometry(0.95, 1.12, 9.2), bodyLowerMat);
       intake.position.set(side * 1.18, bellyY + 0.22, 2.4);
@@ -382,7 +356,6 @@ export class HornetFleet {
       intakeOpening.position.set(side * 1.2, bellyY + 0.22, -2.22);
       jet.add(intakeOpening);
 
-      // Exhaust nozzle (aft tip at +9.15)
       const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.54, 1.55, 14), darkMetalMat);
       nozzle.rotation.x = Math.PI / 2;
       nozzle.position.set(side * 0.66, bellyY + 0.22, 8.38);
@@ -390,14 +363,12 @@ export class HornetFleet {
       jet.add(nozzle);
     }
 
-    // Bubble cockpit canopy + coaming
     const canopy = new THREE.Mesh(new THREE.SphereGeometry(0.68, 16, 12), canopyMat);
     canopy.scale.set(0.92, 0.78, 3.05);
     canopy.position.set(0, bellyY + 1.02, -4.1);
     canopy.castShadow = true;
     jet.add(canopy);
 
-    // Leading-Edge Extensions (LEX)
     const lexShape = new THREE.Shape();
     lexShape.moveTo(0, 0);
     lexShape.lineTo(1.15, -0.4);
@@ -415,7 +386,6 @@ export class HornetFleet {
       jet.add(lex);
     }
 
-    // Swept Main Wings (13.6m span)
     const wingShape = new THREE.Shape();
     wingShape.moveTo(0, 0);
     wingShape.lineTo(5.6, 1.75);
@@ -433,21 +403,11 @@ export class HornetFleet {
       wing.receiveShadow = true;
       jet.add(wing);
 
-      // Wingtip missile launch rail
       const rail = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.16, 2.35), darkMetalMat);
       rail.position.set(side * 6.85, bellyY + 0.48, 1.9);
       jet.add(rail);
-
-      // Wingtip navigation light (port = red, starboard = green)
-      const navLight = new THREE.Mesh(
-        new THREE.SphereGeometry(0.08, 6, 6),
-        new THREE.MeshBasicMaterial({ color: side < 0 ? 0xff2f2f : 0x2cff66 })
-      );
-      navLight.position.set(side * 6.88, bellyY + 0.52, 0.85);
-      jet.add(navLight);
     }
 
-    // Twin outward-canted vertical stabilizers (signature F/A-18 silhouette)
     const tailShape = new THREE.Shape();
     tailShape.moveTo(0, 0);
     tailShape.lineTo(1.15, 2.85);
@@ -465,7 +425,6 @@ export class HornetFleet {
       jet.add(vTail);
     }
 
-    // Twin horizontal stabilators
     const stabShape = new THREE.Shape();
     stabShape.moveTo(0, 0);
     stabShape.lineTo(2.7, 1.15);
@@ -482,8 +441,7 @@ export class HornetFleet {
       jet.add(stab);
     }
 
-    // Tricycle landing gear — bottom of all tires sits cleanly at y = 0
-    // Nose gear strut & dual tires
+    // Tricycle landing gear — bottom of all tires flush at y = 0
     const noseStrut = new THREE.Mesh(
       new THREE.CylinderGeometry(0.08, 0.08, bellyY - wheelRadiusNose, 8),
       strutMat
@@ -502,7 +460,6 @@ export class HornetFleet {
       jet.add(noseTire);
     }
 
-    // Main gear struts & tires
     for (const side of [-1, 1]) {
       const mainStrut = new THREE.Mesh(
         new THREE.CylinderGeometry(0.11, 0.09, bellyY - wheelRadiusMain + 0.2, 8),
