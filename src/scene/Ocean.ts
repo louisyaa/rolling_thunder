@@ -101,6 +101,8 @@ export class Ocean {
 
   private weather: WeatherPreset = 'NOON';
   private seaState: SeaState = 'MOD';
+  private reflectionExcluded: THREE.Object3D[] = [];
+  private reflectionSavedVis: boolean[] = [];
 
   constructor(sunDirection: THREE.Vector3) {
     const waterGeometry = new THREE.PlaneGeometry(20000, 20000);
@@ -112,8 +114,8 @@ export class Ocean {
 
     const initialStyle = OCEAN_PRESETS.NOON;
     this.water = new Water(waterGeometry, {
-      textureWidth: 512,
-      textureHeight: 512,
+      textureWidth: 256,
+      textureHeight: 256,
       waterNormals,
       sunDirection: sunDirection.clone().normalize(),
       sunColor: initialStyle.sunColor,
@@ -121,6 +123,21 @@ export class Ocean {
       distortionScale: initialStyle.baseDistortion,
       fog: true,
     });
+
+    // Exclude heavy combat VFX, rain curtains, cockpit & steam from the planar mirror reflection pass
+    const origOnBeforeRender = this.water.onBeforeRender;
+    this.water.onBeforeRender = (renderer, scene, camera, geometry, material, group) => {
+      const excluded = this.reflectionExcluded;
+      const saved = this.reflectionSavedVis;
+      for (let i = 0; i < excluded.length; i++) {
+        saved[i] = excluded[i].visible;
+        excluded[i].visible = false;
+      }
+      origOnBeforeRender.call(this.water, renderer, scene, camera, geometry, material, group);
+      for (let i = 0; i < excluded.length; i++) {
+        excluded[i].visible = saved[i];
+      }
+    };
 
     this.water.rotation.x = -Math.PI / 2;
     this.water.position.y = 0;
@@ -137,6 +154,11 @@ export class Ocean {
     this.group.add(wakeMesh);
 
     this.applyUniforms();
+  }
+
+  public setReflectionExcludedObjects(objects: THREE.Object3D[]): void {
+    this.reflectionExcluded = objects;
+    this.reflectionSavedVis = new Array<boolean>(objects.length).fill(false);
   }
 
   public setWeather(preset: WeatherPreset, sunDirection: THREE.Vector3): void {

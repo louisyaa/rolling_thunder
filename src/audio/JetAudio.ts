@@ -1,5 +1,5 @@
 import type * as THREE from 'three';
-import type { CameraMode, FlightStateSnapshot } from '../types';
+import type { CameraMode, CombatHudSnapshot, FlightStateSnapshot } from '../types';
 import {
   type AudioCore,
   safeExpGain,
@@ -61,6 +61,24 @@ export class JetAudio {
   private cockpitHumFilter: BiquadFilterNode | null = null;
   private cockpitHumGain: GainNode | null = null;
 
+  // Phase 3 M61A2 Vulcan 20mm rotary cannon "BRRRT" synthesis nodes
+  private vulcanOsc1: OscillatorNode | null = null;
+  private vulcanOsc2: OscillatorNode | null = null;
+  private vulcanSubOsc: OscillatorNode | null = null;
+  private vulcanNoise: AudioBufferSourceNode | null = null;
+  private vulcanFilter: BiquadFilterNode | null = null;
+  private vulcanLfo: OscillatorNode | null = null;
+  private vulcanLfoGain: GainNode | null = null;
+  private vulcanGain: GainNode | null = null;
+
+  // Phase 3 AIM-9X Sidewinder IR seeker tone (low raspy growl -> steady high lock tone)
+  private seekerOsc1: OscillatorNode | null = null;
+  private seekerOsc2: OscillatorNode | null = null;
+  private seekerLfo: OscillatorNode | null = null;
+  private seekerLfoGain: GainNode | null = null;
+  private seekerFilter: BiquadFilterNode | null = null;
+  private seekerGain: GainNode | null = null;
+
   private noiseBuffer: AudioBuffer | null = null;
 
   private graphBuilt = false;
@@ -69,7 +87,11 @@ export class JetAudio {
   private disposed = false;
 
   private stallBeepCooldown = 0.75;
+  private rwrBeepCooldown = 0.5;
   private startupGraceSec = 0.6;
+  private lastMissileLaunchMs = 0;
+  private lastFlarePopMs = 0;
+  private lastExplosionMs = 0;
 
   constructor(audioCore: AudioCore) {
     this.audioCore = audioCore;
@@ -83,6 +105,7 @@ export class JetAudio {
    */
   public reset(): void {
     this.stallBeepCooldown = 0.75;
+    this.rwrBeepCooldown = 0.5;
     this.startupGraceSec = 0.45;
 
     const ctx = this.audioCore.getContext();
@@ -90,6 +113,8 @@ export class JetAudio {
       const now = safeTime(ctx);
       safeSetTarget(this.abGain?.gain, 0.0, now, 0.04);
       safeSetTarget(this.abLfoGain?.gain, 0.0, now, 0.04);
+      safeSetTarget(this.vulcanGain?.gain, 0.0, now, 0.018);
+      safeSetTarget(this.seekerGain?.gain, 0.0, now, 0.025);
     }
   }
 
@@ -747,6 +772,412 @@ export class JetAudio {
     src.stop(now + 2.0);
   }
 
+  /**
+   * Modulates M61A2 Vulcan "BRRRT" cannon gate, AIM-9X IR seeker tone (growl -> lock),
+   * and accelerating RWR lock / incoming missile warning chirps.
+   */
+  public updateCombatAudio(
+    delta: number,
+    combat: CombatHudSnapshot,
+    flight: FlightStateSnapshot
+  ): void {
+    if (this.disposed || !this.graphBuilt || !this.busGain) {
+      return;
+    }
+    const ctx = this.audioCore.getContext();
+    if (!ctx || ctx.state !== 'running') {
+      return;
+    }
+
+    const dt = Math.max(0, Math.min(0.1, safeFinite(delta, 0.016)));
+    const now = safeTime(ctx);
+    const muted = this.audioCore.isMuted();
+    const isAirborne = flight.phase === 'AIRBORNE' && !flight.onDeck;
+
+    // 1. M61A2 Vulcan 20mm rotary cannon "BRRRT" gate
+    const vulcanActive = !muted && isAirborne && combat.vulcanFiring;
+    safeSetTarget(
+      this.vulcanGain?.gain,
+      vulcanActive ? 0.36 : 0.0,
+      now,
+      vulcanActive ? 0.008 : 0.032
+    );
+
+    // 2. AIM-9X Sidewinder IR seeker tone (low raspy growl -> crisp high steady lock tone)
+    const seekerActive =
+      !muted &&
+      isAirborne &&
+      combat.weaponMode === 'AIM-9X' &&
+      (combat.infiniteAmmo || combat.aim9xAmmo > 0);
+    if (seekerActive) {
+      if (combat.irSeekerLocked) {
+        safeSetTarget(this.seekerOsc1?.frequency, safeFreq(1560, ctx), now, 0.02);
+        safeSetTarget(this.seekerOsc2?.frequency, safeFreq(1564, ctx), now, 0.02);
+        safeSetTarget(this.seekerLfoGain?.gain, 0.0, now, 0.015);
+        safeSetTarget(this.seekerFilter?.frequency, safeFreq(1620, ctx), now, 0.025);
+        safeSetTarget(this.seekerGain?.gain, 0.072, now, 0.025);
+      } else {
+        safeSetTarget(this.seekerOsc1?.frequency, safeFreq(470, ctx), now, 0.03);
+        safeSetTarget(this.seekerOsc2?.frequency, safeFreq(505, ctx), now, 0.03);
+        safeSetTarget(this.seekerLfo?.frequency, 36, now, 0.03);
+        safeSetTarget(this.seekerLfoGain?.gain, 65, now, 0.025);
+        safeSetTarget(this.seekerFilter?.frequency, safeFreq(780, ctx), now, 0.03);
+        safeSetTarget(this.seekerGain?.gain, 0.048, now, 0.035);
+      }
+    } else {
+      safeSetTarget(this.seekerGain?.gain, 0.0, now, 0.03);
+    }
+
+    // 3. RWR Lock & Accelerating Incoming Missile Warning Chirp
+    if (this.rwrBeepCooldown > 0) {
+      this.rwrBeepCooldown = Math.max(0, this.rwrBeepCooldown - dt);
+    }
+    if (!muted && isAirborne && this.rwrBeepCooldown <= 0) {
+      if (combat.missileWarning) {
+        this.playRwrChirp(true);
+        const distNorm = Math.max(0, Math.min(1, safeFinite(combat.nearestThreatDistM, 5500) / 5500));
+        this.rwrBeepCooldown = 0.085 + distNorm * 0.335;
+      } else if (combat.rwrLockedByEnemy) {
+        this.playRwrChirp(false);
+        this.rwrBeepCooldown = 0.78;
+      }
+    }
+  }
+
+  /**
+   * Rocket motor ignition crack + bandpass noise whoosh for AIM-9X / AIM-120 launch.
+   */
+  public playMissileLaunch(kind: 'AIM-9X' | 'AIM-120'): void {
+    const ctx = this.audioCore.getContext();
+    if (
+      this.disposed ||
+      !this.graphBuilt ||
+      !this.busGain ||
+      !ctx ||
+      ctx.state !== 'running' ||
+      this.audioCore.isMuted() ||
+      !this.noiseBuffer
+    ) {
+      return;
+    }
+    const nowMs = performance.now();
+    if (nowMs - this.lastMissileLaunchMs < 100) return;
+    this.lastMissileLaunchMs = nowMs;
+
+    const now = safeTime(ctx);
+    const dest = this.busGain;
+    const isAmraam = kind === 'AIM-120';
+
+    // 1. Sub ignition thump
+    const thump = ctx.createOscillator();
+    const thumpGain = ctx.createGain();
+    thumpGain.gain.value = 0.0;
+    thump.type = 'triangle';
+    safeSetValue(thump.frequency, safeFreq(isAmraam ? 118 : 142, ctx), now);
+    safeExpRamp(thump.frequency, safeFreq(28, ctx), now + (isAmraam ? 0.32 : 0.24));
+    safeSetValue(thumpGain.gain, 0.0, now);
+    safeLinearRamp(thumpGain.gain, isAmraam ? 0.62 : 0.48, now + 0.005);
+    safeExpRamp(thumpGain.gain, safeExpGain(0.001), now + 0.36);
+    thump.connect(thumpGain);
+    thumpGain.connect(dest);
+    thump.onended = () => {
+      try {
+        thump.disconnect();
+        thumpGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    thump.start(now);
+    thump.stop(now + 0.38);
+
+    // 2. Bandpass noise rocket whoosh sweeping 2400 -> 360 Hz over 1.15s
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    src.loop = true;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.Q.value = safeQ(0.95);
+    const fStart = safeFreq(isAmraam ? 2100 : 2500, ctx);
+    filter.frequency.value = fStart;
+    safeSetValue(filter.frequency, fStart, now);
+    safeExpRamp(filter.frequency, safeFreq(340, ctx), now + 1.15);
+
+    const gain = ctx.createGain();
+    gain.gain.value = 0.0;
+    safeSetValue(gain.gain, 0.0, now);
+    safeLinearRamp(gain.gain, isAmraam ? 0.48 : 0.4, now + 0.025);
+    safeExpRamp(gain.gain, safeExpGain(0.001), now + 1.18);
+
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(dest);
+    src.onended = () => {
+      try {
+        src.disconnect();
+        filter.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    src.start(now);
+    src.stop(now + 1.22);
+  }
+
+  /**
+   * Crisp pyrotechnic ejection pop + high-frequency burning flare hiss.
+   */
+  public playFlarePop(): void {
+    const ctx = this.audioCore.getContext();
+    if (
+      this.disposed ||
+      !this.graphBuilt ||
+      !this.busGain ||
+      !ctx ||
+      ctx.state !== 'running' ||
+      this.audioCore.isMuted() ||
+      !this.noiseBuffer
+    ) {
+      return;
+    }
+    const nowMs = performance.now();
+    if (nowMs - this.lastFlarePopMs < 55) return;
+    this.lastFlarePopMs = nowMs;
+
+    const now = safeTime(ctx);
+    const dest = this.busGain;
+
+    const popOsc = ctx.createOscillator();
+    const popGain = ctx.createGain();
+    popGain.gain.value = 0.0;
+    popOsc.type = 'triangle';
+    safeSetValue(popOsc.frequency, safeFreq(225, ctx), now);
+    safeExpRamp(popOsc.frequency, safeFreq(54, ctx), now + 0.065);
+    safeSetValue(popGain.gain, 0.0, now);
+    safeLinearRamp(popGain.gain, 0.28, now + 0.004);
+    safeExpRamp(popGain.gain, safeExpGain(0.001), now + 0.078);
+    popOsc.connect(popGain);
+    popGain.connect(dest);
+    popOsc.onended = () => {
+      try {
+        popOsc.disconnect();
+        popGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    popOsc.start(now);
+    popOsc.stop(now + 0.09);
+
+    const hiss = ctx.createBufferSource();
+    hiss.buffer = this.noiseBuffer;
+    hiss.loop = true;
+
+    const hp = ctx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.value = safeFreq(1900, ctx);
+
+    const hGain = ctx.createGain();
+    hGain.gain.value = 0.0;
+    safeSetValue(hGain.gain, 0.0, now);
+    safeLinearRamp(hGain.gain, 0.14, now + 0.006);
+    safeExpRamp(hGain.gain, safeExpGain(0.001), now + 0.14);
+
+    hiss.connect(hp);
+    hp.connect(hGain);
+    hGain.connect(dest);
+    hiss.onended = () => {
+      try {
+        hiss.disconnect();
+        hp.disconnect();
+        hGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    hiss.start(now);
+    hiss.stop(now + 0.16);
+  }
+
+  /**
+   * Distant/close air-to-air explosion boom with physical distance attenuation
+   * and speed-of-sound propagation delay.
+   */
+  public playExplosion(
+    sourceWorldPos: THREE.Vector3,
+    listenerWorldPos: THREE.Vector3,
+    intensity = 1.0
+  ): void {
+    const ctx = this.audioCore.getContext();
+    if (
+      this.disposed ||
+      !this.graphBuilt ||
+      !this.busGain ||
+      !ctx ||
+      ctx.state !== 'running' ||
+      this.audioCore.isMuted() ||
+      !this.noiseBuffer
+    ) {
+      return;
+    }
+
+    const dist = safeFinite(sourceWorldPos.distanceTo(listenerWorldPos), 99999);
+    if (dist > 14000) return;
+
+    const cleanIntensity = Math.max(0, Math.min(1.5, safeFinite(intensity, 1.0)));
+    const nowMs = performance.now();
+    if (cleanIntensity < 1.2 && nowMs - this.lastExplosionMs < 120) return;
+    this.lastExplosionMs = nowMs;
+    const distAtten = Math.min(1.0, 320 / Math.max(320, dist));
+    const eff = safeGain(cleanIntensity * distAtten, 1.3);
+    if (eff < 0.025) return;
+
+    const delaySec = dist < 55 ? 0 : Math.min(4.8, (dist - 55) / 340.29);
+    const t0 = safeTime(ctx, delaySec);
+    const dest = this.busGain;
+
+    // 1. Sub-bass detonation drop (96 -> 20 Hz)
+    const sub = ctx.createOscillator();
+    const subGain = ctx.createGain();
+    subGain.gain.value = 0.0;
+    sub.type = 'sine';
+    safeSetValue(sub.frequency, safeFreq(96, ctx), t0);
+    safeExpRamp(sub.frequency, safeFreq(20, ctx), t0 + 0.52);
+    safeSetValue(subGain.gain, 0.0, t0);
+    safeLinearRamp(subGain.gain, safeGain(0.88 * eff, 1.25), t0 + 0.006);
+    safeExpRamp(subGain.gain, safeExpGain(0.001), t0 + 0.58);
+    sub.connect(subGain);
+    subGain.connect(dest);
+    sub.onended = () => {
+      try {
+        sub.disconnect();
+        subGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    sub.start(t0);
+    sub.stop(t0 + 0.62);
+
+    // 2. Filtered blast roar cracking down over 1.7s
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    src.loop = true;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    const startHz = safeFreq(Math.max(360, 2600 * distAtten), ctx);
+    filter.frequency.value = startHz;
+    safeSetValue(filter.frequency, startHz, t0);
+    safeExpRamp(filter.frequency, safeFreq(75, ctx), t0 + 1.68);
+
+    const nGain = ctx.createGain();
+    nGain.gain.value = 0.0;
+    safeSetValue(nGain.gain, 0.0, t0);
+    safeLinearRamp(nGain.gain, safeGain(0.76 * eff, 1.2), t0 + 0.01);
+    safeExpRamp(nGain.gain, safeExpGain(0.001), t0 + 1.72);
+
+    src.connect(filter);
+    filter.connect(nGain);
+    nGain.connect(dest);
+    src.onended = () => {
+      try {
+        src.disconnect();
+        filter.disconnect();
+        nGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    src.start(t0);
+    src.stop(t0 + 1.76);
+  }
+
+  /**
+   * Subtle 28ms tactical HOTAS weapon-select click.
+   */
+  public playWeaponSelectClick(): void {
+    const ctx = this.audioCore.getContext();
+    if (
+      this.disposed ||
+      !this.graphBuilt ||
+      !this.busGain ||
+      !ctx ||
+      ctx.state !== 'running' ||
+      this.audioCore.isMuted()
+    ) {
+      return;
+    }
+    const now = safeTime(ctx);
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    gain.gain.value = 0.0;
+    osc.type = 'sine';
+    safeSetValue(osc.frequency, safeFreq(1180, ctx), now);
+    safeSetValue(gain.gain, 0.0, now);
+    safeLinearRamp(gain.gain, 0.065, now + 0.003);
+    safeExpRamp(gain.gain, safeExpGain(0.001), now + 0.028);
+    osc.connect(gain);
+    gain.connect(this.busGain);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    osc.start(now);
+    osc.stop(now + 0.036);
+  }
+
+  private playRwrChirp(isMissileLaunch: boolean): void {
+    const ctx = this.audioCore.getContext();
+    if (!ctx || ctx.state !== 'running' || !this.busGain) return;
+    const now = safeTime(ctx);
+
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    gain.gain.value = 0.0;
+    osc.type = isMissileLaunch ? 'square' : 'triangle';
+
+    if (isMissileLaunch) {
+      safeSetValue(osc.frequency, safeFreq(1480, ctx), now);
+      safeSetValue(osc.frequency, safeFreq(1960, ctx), now + 0.036);
+      safeSetValue(gain.gain, 0.0, now);
+      safeLinearRamp(gain.gain, 0.09, now + 0.003);
+      safeSetValue(gain.gain, 0.08, now + 0.062);
+      safeExpRamp(gain.gain, safeExpGain(0.001), now + 0.075);
+    } else {
+      safeSetValue(osc.frequency, safeFreq(980, ctx), now);
+      safeSetValue(gain.gain, 0.0, now);
+      safeLinearRamp(gain.gain, 0.06, now + 0.004);
+      safeExpRamp(gain.gain, safeExpGain(0.001), now + 0.095);
+    }
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = safeFreq(isMissileLaunch ? 1750 : 1020, ctx);
+    filter.Q.value = safeQ(2.0);
+
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.busGain);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        filter.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    osc.start(now);
+    osc.stop(now + 0.11);
+  }
+
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -770,6 +1201,14 @@ export class JetAudio {
     stopSafe(this.cockpitHumOsc1);
     stopSafe(this.cockpitHumOsc2);
     stopSafe(this.cockpitHumNoise);
+    stopSafe(this.vulcanOsc1);
+    stopSafe(this.vulcanOsc2);
+    stopSafe(this.vulcanSubOsc);
+    stopSafe(this.vulcanNoise);
+    stopSafe(this.vulcanLfo);
+    stopSafe(this.seekerOsc1);
+    stopSafe(this.seekerOsc2);
+    stopSafe(this.seekerLfo);
 
     this.turbineOsc1 = null;
     this.turbineOsc2 = null;
@@ -779,6 +1218,20 @@ export class JetAudio {
     this.cockpitHumOsc1 = null;
     this.cockpitHumOsc2 = null;
     this.cockpitHumNoise = null;
+    this.vulcanOsc1 = null;
+    this.vulcanOsc2 = null;
+    this.vulcanSubOsc = null;
+    this.vulcanNoise = null;
+    this.vulcanLfo = null;
+    this.vulcanLfoGain = null;
+    this.vulcanFilter = null;
+    this.vulcanGain = null;
+    this.seekerOsc1 = null;
+    this.seekerOsc2 = null;
+    this.seekerLfo = null;
+    this.seekerLfoGain = null;
+    this.seekerFilter = null;
+    this.seekerGain = null;
 
     if (this.busGain) {
       try {
@@ -988,5 +1441,105 @@ export class JetAudio {
     this.cockpitHumOsc1.start(now);
     this.cockpitHumOsc2.start(now);
     this.cockpitHumNoise.start(now);
+
+    // 5. Phase 3 M61A2 Vulcan 20mm Rotary Cannon "BRRRT" (~100 Hz mechanical buzz + sub thump)
+    this.vulcanOsc1 = ctx.createOscillator();
+    this.vulcanOsc1.type = 'sawtooth';
+    this.vulcanOsc1.frequency.value = safeFreq(100, ctx);
+
+    this.vulcanOsc2 = ctx.createOscillator();
+    this.vulcanOsc2.type = 'square';
+    this.vulcanOsc2.frequency.value = safeFreq(202, ctx);
+
+    this.vulcanSubOsc = ctx.createOscillator();
+    this.vulcanSubOsc.type = 'triangle';
+    this.vulcanSubOsc.frequency.value = safeFreq(50, ctx);
+
+    this.vulcanNoise = ctx.createBufferSource();
+    this.vulcanNoise.buffer = buf;
+    this.vulcanNoise.loop = true;
+
+    this.vulcanFilter = ctx.createBiquadFilter();
+    this.vulcanFilter.type = 'bandpass';
+    this.vulcanFilter.frequency.value = safeFreq(440, ctx);
+    this.vulcanFilter.Q.value = safeQ(1.3);
+
+    const vulcanDrive = ctx.createWaveShaper();
+    const vCurve = new Float32Array(256);
+    for (let i = 0; i < 256; i++) {
+      const x = (i * 2) / 256 - 1;
+      vCurve[i] = Math.tanh(x * 2.2);
+    }
+    vulcanDrive.curve = vCurve;
+
+    const vulcanSubMix = ctx.createGain();
+    vulcanSubMix.gain.value = 0.0;
+    safeSetValue(vulcanSubMix.gain, 0.55, now);
+
+    const vulcanOscMix = ctx.createGain();
+    vulcanOscMix.gain.value = 0.0;
+    safeSetValue(vulcanOscMix.gain, 0.45, now);
+
+    this.vulcanGain = ctx.createGain();
+    this.vulcanGain.gain.value = 0.0;
+
+    // 100 Hz rotary amplitude/filter chop for unmistakable mechanical "BRRRT" rattle
+    this.vulcanLfo = ctx.createOscillator();
+    this.vulcanLfo.type = 'square';
+    this.vulcanLfo.frequency.value = 100;
+    this.vulcanLfoGain = ctx.createGain();
+    this.vulcanLfoGain.gain.value = 260;
+    this.vulcanLfo.connect(this.vulcanLfoGain);
+    this.vulcanLfoGain.connect(this.vulcanFilter.frequency);
+
+    this.vulcanOsc1.connect(vulcanOscMix);
+    this.vulcanOsc2.connect(vulcanOscMix);
+    vulcanOscMix.connect(this.vulcanFilter);
+    this.vulcanNoise.connect(this.vulcanFilter);
+    this.vulcanFilter.connect(vulcanDrive);
+    vulcanDrive.connect(this.vulcanGain);
+    this.vulcanSubOsc.connect(vulcanSubMix);
+    vulcanSubMix.connect(this.vulcanGain);
+    this.vulcanGain.connect(this.busGain);
+
+    this.vulcanOsc1.start(now);
+    this.vulcanOsc2.start(now);
+    this.vulcanSubOsc.start(now);
+    this.vulcanNoise.start(now);
+    this.vulcanLfo.start(now);
+
+    // 6. Phase 3 AIM-9X Sidewinder IR Seeker Tone (growl -> lock)
+    this.seekerOsc1 = ctx.createOscillator();
+    this.seekerOsc1.type = 'sawtooth';
+    this.seekerOsc1.frequency.value = safeFreq(470, ctx);
+
+    this.seekerOsc2 = ctx.createOscillator();
+    this.seekerOsc2.type = 'triangle';
+    this.seekerOsc2.frequency.value = safeFreq(505, ctx);
+
+    this.seekerLfo = ctx.createOscillator();
+    this.seekerLfo.type = 'triangle';
+    this.seekerLfo.frequency.value = 36;
+    this.seekerLfoGain = ctx.createGain();
+    this.seekerLfoGain.gain.value = 0.0;
+    this.seekerLfo.connect(this.seekerLfoGain);
+    this.seekerLfoGain.connect(this.seekerOsc1.frequency);
+
+    this.seekerFilter = ctx.createBiquadFilter();
+    this.seekerFilter.type = 'bandpass';
+    this.seekerFilter.frequency.value = safeFreq(780, ctx);
+    this.seekerFilter.Q.value = safeQ(2.2);
+
+    this.seekerGain = ctx.createGain();
+    this.seekerGain.gain.value = 0.0;
+
+    this.seekerOsc1.connect(this.seekerFilter);
+    this.seekerOsc2.connect(this.seekerFilter);
+    this.seekerFilter.connect(this.seekerGain);
+    this.seekerGain.connect(this.busGain);
+
+    this.seekerOsc1.start(now);
+    this.seekerOsc2.start(now);
+    this.seekerLfo.start(now);
   }
 }

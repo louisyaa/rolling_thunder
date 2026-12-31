@@ -271,6 +271,10 @@ export class Atmosphere {
     return this.currentPreset;
   }
 
+  public getRainGroup(): THREE.Group {
+    return this.rainGroup;
+  }
+
   public getSunDirection(): THREE.Vector3 {
     return this.sunDirection;
   }

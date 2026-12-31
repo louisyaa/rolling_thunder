@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { HudGlassScreenRect } from '../flight/Cockpit';
-import type { CameraMode, FlightStateSnapshot, WeatherPreset } from '../types';
+import type { CameraMode, CombatHudSnapshot, FlightStateSnapshot, WeatherPreset } from '../types';
 
 const HUD_GREEN = '#2bff6e';
 const HUD_GREEN_SOFT = 'rgba(43, 255, 110, 0.65)';
@@ -8,6 +8,8 @@ const HUD_GREEN_DIM = 'rgba(43, 255, 110, 0.38)';
 const HUD_AMBER = '#ffbe3b';
 const HUD_RED = '#ff4d4d';
 const HUD_CYAN = '#47f0ff';
+const HUD_AIM9X = '#d9ff4d';
+const HUD_AIM120 = '#38e8ff';
 const JHMCS_ARC_ANGLES = [0, Math.PI * 0.5, Math.PI, Math.PI * 1.5] as const;
 
 interface CanopyRainDrop {
@@ -93,6 +95,13 @@ export class FlightHud {
   private readonly tmpCamLocal = new THREE.Vector3();
   private readonly tmpProj = new THREE.Vector3();
   private readonly tmpInvCamQuat = new THREE.Quaternion();
+  private readonly tmpTargetProj = {
+    drawX: 0,
+    drawY: 0,
+    sx: 0,
+    sy: 0,
+    offFrame: false,
+  };
 
   constructor(hostRoot: HTMLElement, actions: FlightHudActions) {
     this.actions = actions;
@@ -149,6 +158,13 @@ export class FlightHud {
         <span>Throttle</span><strong>Wheel / Shift / Ctrl / &plusmn;</strong>
         <span>MIL (84%) / IDLE</span><strong>X / Z</strong>
         <span>Cat 1 Launch (&ge;85% AB)</span><strong>Space</strong>
+        <span>Fire Weapon (Air)</span><strong>Space</strong>
+        <span>Weapon Cycle (Gun/9X/120)</span><strong>Tab / U</strong>
+        <span>AIM-9X (IR Close / Look)</span><strong>6 km &middot; JHMCS</strong>
+        <span>AIM-120 (Radar Long / [T])</span><strong>18 km &middot; BVR</strong>
+        <span>Lock / Cycle Target</span><strong>T</strong>
+        <span>Flares / Chaff</span><strong>C</strong>
+        <span>Toggle Bandits (&infin; Ammo)</span><strong>K</strong>
         <span>Free-Look / Ptr-Lock</span><strong>Mouse Drag / V</strong>
         <span>Center View</span><strong>Dbl-Click / MMB / 0</strong>
         <span>Pitch (Nose Up/Dn)</span><strong>S / W &nbsp;(&darr;/&uarr;)</strong>
@@ -238,7 +254,8 @@ export class FlightHud {
     glassRect: HudGlassScreenRect | null,
     elapsed: number,
     launchBlockedTimer: number,
-    lookCtx: FreeLookHudContext
+    lookCtx: FreeLookHudContext,
+    combat?: CombatHudSnapshot
   ): void {
     const ctx = this.ctx;
     if (!ctx) return;
@@ -248,6 +265,11 @@ export class FlightHud {
     ctx.save();
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.clearRect(0, 0, this.cssW, this.cssH);
+
+    // Subtle red edge vignette on incoming missile damage
+    if (combat && combat.damageFlashTimer > 0) {
+      this.drawDamageVignette(ctx, combat.damageFlashTimer);
+    }
 
     // Subtle phosphor glow for all HUD strokes & text
     ctx.shadowColor = 'rgba(43, 255, 110, 0.52)';
@@ -294,7 +316,6 @@ export class FlightHud {
         ctx.save();
         ctx.globalAlpha = combinerAlpha;
 
-        // Clip cleanly to the exact 4-corner perspective polygon of the angled 3D HUD glass!
         if (glassRect.quad.length === 4) {
           ctx.beginPath();
           ctx.moveTo(glassRect.quad[0][0], glassRect.quad[0][1]);
@@ -315,18 +336,31 @@ export class FlightHud {
         this.drawAirspeedTape(ctx, flight, frame, true);
         this.drawAltitudeTape(ctx, flight, frame, true);
         this.drawHeadingTape(ctx, flight, frame, true);
-        this.drawFlightDataCluster(ctx, flight, frame, true, elapsed);
+        this.drawFlightDataCluster(ctx, flight, frame, true, elapsed, combat);
         this.drawCarrierWaypoint(ctx, camera, flight, carrierWorldPos, frame);
+        if (combat) {
+          this.drawWeaponReticle(ctx, camera, combat, frame, boreX, boreY, false, elapsed);
+          this.drawCombatTargets(ctx, camera, combat, frame, elapsed);
+        }
         ctx.restore();
       }
 
       // 2. Fade in Aiming-Ready JHMCS Helmet Sight whenever pilot looks > 14° off-boresight!
       if (lookCtx.isOffBoresight) {
         const jhmcsAlpha = THREE.MathUtils.clamp((lookCtx.offBoresightDeg - 14.0) / 8.0, 0, 1);
-        this.drawJhmcsHelmetSight(ctx, camera, flight, carrierWorldPos, lookCtx, jhmcsAlpha);
+        this.drawJhmcsHelmetSight(
+          ctx,
+          camera,
+          flight,
+          carrierWorldPos,
+          lookCtx,
+          jhmcsAlpha,
+          elapsed,
+          combat
+        );
       }
 
-      // 3. Top-center phase callouts (anchored safely above HUD/reticle)
+      // 3. Top-center phase & combat callouts (unclipped)
       let calloutFrame: { top: number; bottom: number; cx: number; cy: number; scale: number };
       if (glassRect && glassRect.valid && !lookCtx.isOffBoresight) {
         calloutFrame = this.computeHudFrame('COCKPIT', glassRect);
@@ -338,15 +372,17 @@ export class FlightHud {
         this.fallbackCalloutFrame.scale = 1;
         calloutFrame = this.fallbackCalloutFrame;
       }
-      this.drawPhaseCallouts(ctx, flight, calloutFrame, elapsed, launchBlockedTimer);
+      this.drawPhaseCallouts(ctx, flight, calloutFrame, elapsed, launchBlockedTimer, combat);
 
       if (lookCtx.pointerLocked) {
         this.drawFreeLookPill(ctx, 'HEAD-LOOK LOCKED · [V] / [ESC] UNLOCK · [0] CENTER');
       }
+      if (combat) {
+        this.drawWeaponModeBadge(ctx, combat);
+      }
     } else if (cameraMode === 'CHASE') {
       if (lookCtx.chaseFreeLookActive) {
-        // Unobtrusive 360° Chase inspection mode (lets you admire retractable gear, AB & carrier cleanly)
-        this.drawExternalViewStrip(ctx, flight, elapsed, launchBlockedTimer);
+        this.drawExternalViewStrip(ctx, flight, elapsed, launchBlockedTimer, combat);
         this.drawFreeLookPill(
           ctx,
           lookCtx.pointerLocked
@@ -377,18 +413,24 @@ export class FlightHud {
         this.drawAirspeedTape(ctx, flight, frame, false);
         this.drawAltitudeTape(ctx, flight, frame, false);
         this.drawHeadingTape(ctx, flight, frame, false);
-        this.drawFlightDataCluster(ctx, flight, frame, false, elapsed);
+        this.drawFlightDataCluster(ctx, flight, frame, false, elapsed, combat);
         this.drawCarrierWaypoint(ctx, camera, flight, carrierWorldPos, frame);
+        if (combat) {
+          this.drawWeaponReticle(ctx, camera, combat, frame, boreX, boreY, false, elapsed);
+          this.drawCombatTargets(ctx, camera, combat, frame, elapsed);
+        }
         ctx.restore();
 
-        this.drawPhaseCallouts(ctx, flight, frame, elapsed, launchBlockedTimer);
+        this.drawPhaseCallouts(ctx, flight, frame, elapsed, launchBlockedTimer, combat);
+        if (combat) {
+          this.drawWeaponModeBadge(ctx, combat);
+        }
         if (lookCtx.pointerLocked) {
           this.drawFreeLookPill(ctx, 'CHASE FREE-LOOK LOCKED · [V] / [ESC] UNLOCK · [0] CENTER');
         }
       }
     } else {
-      // Camera [3] ORBIT & [4] PRI-FLY TOWER: minimal unobtrusive phase callouts + compact top strip
-      this.drawExternalViewStrip(ctx, flight, elapsed, launchBlockedTimer);
+      this.drawExternalViewStrip(ctx, flight, elapsed, launchBlockedTimer, combat);
     }
 
     ctx.restore();
@@ -502,7 +544,9 @@ export class FlightHud {
     flight: FlightStateSnapshot,
     carrierWorldPos: THREE.Vector3,
     lookCtx: FreeLookHudContext,
-    alpha: number
+    alpha: number,
+    elapsed: number,
+    combat?: CombatHudSnapshot
   ): void {
     const cx = this.cssW * 0.5;
     const cy = this.cssH * 0.5;
@@ -538,7 +582,7 @@ export class FlightHud {
     ctx.lineTo(cx, cy + r + 9);
     ctx.stroke();
 
-    // Inner center aiming dot & micro-bracket
+    // Inner center aiming dot
     ctx.beginPath();
     ctx.arc(cx, cy, 2.2, 0, Math.PI * 2);
     ctx.fill();
@@ -558,6 +602,27 @@ export class FlightHud {
     ctx.font = this.getFont(700, 10);
     ctx.fillStyle = HUD_GREEN_SOFT;
     ctx.fillText(`JHMCS · ${Math.round(lookCtx.offBoresightDeg)}° OFF`, cx, cy + r + 20);
+
+    if (combat) {
+      const inf = combat.infiniteAmmo;
+      const wTag =
+        combat.weaponMode === 'GUN'
+          ? `GUN ${inf ? '∞' : combat.gunAmmo}`
+          : combat.weaponMode === 'AIM-9X'
+            ? `9X IR ${inf ? '∞' : combat.aim9xAmmo}`
+            : `120 BVR ${inf ? '∞' : combat.aim120Ammo}`;
+      const isEmpty =
+        !inf &&
+        ((combat.weaponMode === 'GUN' && combat.gunAmmo === 0) ||
+          (combat.weaponMode === 'AIM-9X' && combat.aim9xAmmo === 0) ||
+          (combat.weaponMode === 'AIM-120' && combat.aim120Ammo === 0));
+      ctx.fillStyle = isEmpty ? HUD_RED : this.getWeaponAccentColor(combat.weaponMode);
+      ctx.fillText(
+        `${wTag}  ·  FLR ${inf ? '∞' : combat.flares}  ·  SPL ${combat.splashCount}`,
+        cx,
+        cy + r + 36
+      );
+    }
 
     // Left boxed Airspeed (KTS)
     const ktsStr = String(Math.round(flight.airspeedKts));
@@ -587,7 +652,7 @@ export class FlightHud {
     ctx.fillStyle = HUD_GREEN_SOFT;
     ctx.fillText('ALT', cx + r + 23, cy - 18);
 
-    // CVN-76 TACAN Waypoint Diamond in JHMCS visor (projected onto carrier or clamped to visor perimeter)
+    // CVN-76 TACAN Waypoint Diamond & Combat Targets in JHMCS visor
     const visorFrame = this.visorFrameCache;
     visorFrame.left = 36;
     visorFrame.top = 56;
@@ -597,6 +662,10 @@ export class FlightHud {
     visorFrame.cy = cy;
     visorFrame.scale = 0.95;
     this.drawCarrierWaypoint(ctx, camera, flight, carrierWorldPos, visorFrame);
+    if (combat) {
+      this.drawWeaponReticle(ctx, camera, combat, visorFrame, cx, cy, true, elapsed);
+      this.drawCombatTargets(ctx, camera, combat, visorFrame, elapsed);
+    }
 
     ctx.restore();
   }
@@ -617,6 +686,98 @@ export class FlightHud {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(text, this.cssW * 0.5, y + 11);
+    ctx.restore();
+  }
+
+  private getWeaponAccentColor(mode: CombatHudSnapshot['weaponMode']): string {
+    if (mode === 'AIM-9X') return HUD_AIM9X;
+    if (mode === 'AIM-120') return HUD_AIM120;
+    return HUD_GREEN;
+  }
+
+  /**
+   * Unmistakable bottom-left HUD weapon mode badge showing active weapon class,
+   * guidance type, max range, infinite/finite ammo count, flares & splash score.
+   */
+  private drawWeaponModeBadge(ctx: CanvasRenderingContext2D, combat: CombatHudSnapshot): void {
+    const mode = combat.weaponMode;
+    const inf = combat.infiniteAmmo;
+    const accent = this.getWeaponAccentColor(mode);
+    const flrStr = inf ? '∞' : String(combat.flares);
+
+    let title: string;
+    let countStr: string;
+    let subline: string;
+    if (mode === 'AIM-9X') {
+      title = 'AIM-9X SIDEWINDER · IR / JHMCS (6 KM)';
+      countStr = `9X ${inf ? '∞' : combat.aim9xAmmo}`;
+      subline = `${combat.irSeekerLocked ? 'IR LOCK — SHOOT [SPACE]' : 'IR SEEKER · LOOK TO LOCK'} · FLR ${flrStr} · SPL ${combat.splashCount}`;
+    } else if (mode === 'AIM-120') {
+      title = 'AIM-120 AMRAAM · RADAR BVR (18 KM)';
+      countStr = `120 ${inf ? '∞' : combat.aim120Ammo}`;
+      subline = `${combat.lockedBanditId !== null && combat.lockedInRange ? 'RDR LOCK — SHOOT [SPACE]' : '[T] RADAR LOCK · NOSE ±35°'} · FLR ${flrStr} · SPL ${combat.splashCount}`;
+    } else {
+      title = 'M61A2 20MM · EEGS';
+      countStr = `GUN ${inf ? '∞' : combat.gunAmmo}`;
+      subline = `FLR ${flrStr} · SPLASH ${combat.splashCount} · [TAB] WEAPON · [SPACE] FIRE`;
+    }
+
+    ctx.save();
+    const x = 12;
+    const h = 42;
+    const y = this.cssH - (this.cssW < 640 ? 124 : 96);
+
+    ctx.font = this.getFont(700, 11.5);
+    const titleW = ctx.measureText(title).width;
+    ctx.font = this.getFont(700, 11);
+    const countW = ctx.measureText(countStr).width + 12;
+    ctx.font = this.getFont(600, 9.5);
+    const subW = ctx.measureText(subline).width;
+
+    const w = Math.max(titleW + countW + 30, subW + 24, 240);
+
+    // Translucent dark backing with solid left accent bar
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(6, 15, 22, 0.82)';
+    ctx.fillRect(x, y, w, h);
+
+    ctx.shadowColor = accent;
+    ctx.shadowBlur = 6;
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1.4;
+    ctx.strokeRect(x, y, w, h);
+
+    ctx.fillStyle = accent;
+    ctx.fillRect(x, y, 4, h);
+
+    // Title line
+    ctx.shadowBlur = 4;
+    ctx.font = this.getFont(700, 11.5);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(title, x + 11, y + 14);
+
+    // Right-aligned ammo pill
+    const pillX = x + w - countW - 7;
+    const pillY = y + 6;
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(10, 22, 30, 0.9)';
+    ctx.fillRect(pillX, pillY, countW, 16);
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1.1;
+    ctx.strokeRect(pillX, pillY, countW, 16);
+
+    ctx.fillStyle = accent;
+    ctx.font = this.getFont(700, 11);
+    ctx.textAlign = 'center';
+    ctx.fillText(countStr, pillX + countW * 0.5, pillY + 8.5);
+
+    // Subline guidance & flare/splash summary
+    ctx.fillStyle = combat.irSeekerLocked && mode === 'AIM-9X' ? HUD_AMBER : 'rgba(218, 236, 245, 0.82)';
+    ctx.font = this.getFont(600, 9.5);
+    ctx.textAlign = 'left';
+    ctx.fillText(subline, x + 11, y + 31);
+
     ctx.restore();
   }
 
@@ -1105,18 +1266,41 @@ export class FlightHud {
     flight: FlightStateSnapshot,
     frame: { left: number; right: number; bottom: number; cx: number; width: number; height: number; scale: number },
     isCockpit: boolean,
-    elapsed: number
+    elapsed: number,
+    combat?: CombatHudSnapshot
   ): void {
     const s = frame.scale;
-    const font = `700 ${Math.max(8.5, Math.round(10.5 * s))}px "JetBrains Mono", monospace`;
-    ctx.font = font;
+    ctx.font = this.getFont(700, Math.max(8.5, Math.round(10.5 * s)));
     ctx.textBaseline = 'middle';
 
-    // Lower-left block: α AoA, G-load, and proportional Throttle bar
+    // Lower-left block: Weapon, α AoA, G-load, and proportional Throttle bar
     const lx = frame.left + frame.width * (isCockpit ? 0.05 : 0.04);
     const by = frame.bottom - frame.height * (isCockpit ? 0.14 : 0.11);
 
     ctx.textAlign = 'left';
+    if (combat) {
+      const inf = combat.infiniteAmmo;
+      const wAmmo =
+        combat.weaponMode === 'GUN'
+          ? combat.gunAmmo
+          : combat.weaponMode === 'AIM-9X'
+            ? combat.aim9xAmmo
+            : combat.aim120Ammo;
+      const wText =
+        combat.weaponMode === 'GUN'
+          ? `GUN ${inf ? '∞' : wAmmo}`
+          : combat.weaponMode === 'AIM-9X'
+            ? `9X IR ${inf ? '∞' : wAmmo}`
+            : `120 BVR ${inf ? '∞' : wAmmo}`;
+      ctx.fillStyle =
+        !inf && wAmmo === 0
+          ? HUD_RED
+          : !inf && wAmmo <= 1 && combat.weaponMode !== 'GUN'
+            ? HUD_AMBER
+            : this.getWeaponAccentColor(combat.weaponMode);
+      ctx.fillText(wText, lx, by - 40 * s);
+    }
+
     ctx.fillStyle = flight.stallWarning ? HUD_RED : HUD_GREEN;
     ctx.fillText(`α ${flight.aoaDeg.toFixed(1)}°`, lx, by - 26 * s);
 
@@ -1151,7 +1335,7 @@ export class FlightHud {
     ctx.fillRect(lx + 1, barY + 1, Math.max(0, (barW - 2) * flight.throttle), barH - 2);
     ctx.fillText(thrLabel, lx + barW + 5 * s, barY + barH * 0.5);
 
-    // Lower-right block: GEAR DN / GEAR TRANS (amber), FLAP, HOOK, BRK, INV indicators
+    // Lower-right block: SPLASH, FLR, TACAN, GEAR/FLAP/HOOK/BRK indicators
     const rx = frame.right - frame.width * (isCockpit ? 0.05 : 0.04);
     ctx.textAlign = 'right';
     let cursorX = rx;
@@ -1168,6 +1352,19 @@ export class FlightHud {
       this.drawStatusTag(ctx, 'GEAR TRANS', showBlink, HUD_AMBER, cursorX, tagY, s);
     } else if (flight.gearProgress >= 0.99) {
       this.drawStatusTag(ctx, 'GEAR DN', true, HUD_GREEN, cursorX, tagY, s);
+    }
+
+    if (combat) {
+      const inf = combat.infiniteAmmo;
+      ctx.fillStyle =
+        !inf && combat.flares === 0
+          ? HUD_RED
+          : !inf && combat.flares <= 8
+            ? HUD_AMBER
+            : HUD_GREEN;
+      ctx.fillText(`FLR ${inf ? '∞' : combat.flares}`, rx, by - 40 * s);
+      ctx.fillStyle = combat.splashCount > 0 ? HUD_CYAN : HUD_GREEN_SOFT;
+      ctx.fillText(`SPLASH ${combat.splashCount}`, rx, by - 26 * s);
     }
 
     // TACAN distance summary above lower-right status strip
@@ -1328,19 +1525,47 @@ export class FlightHud {
   }
 
   /**
-   * Renders crisp phase prompts & warnings (CAT 1 READY, STALL, WIRE TRAP, BOLTER, CRASH).
+   * Renders crisp phase prompts & combat warnings (CAT 1 READY, STALL, WIRE TRAP, BOLTER,
+   * MISSILE WARNING, WAVE CLEARED, SHOT DOWN).
    */
   private drawPhaseCallouts(
     ctx: CanvasRenderingContext2D,
     flight: FlightStateSnapshot,
     frame: { top: number; bottom: number; cx: number; cy: number; scale: number },
     elapsed: number,
-    launchBlockedTimer: number
+    launchBlockedTimer: number,
+    combat?: CombatHudSnapshot
   ): void {
     const pulse = 0.7 + 0.3 * Math.sin(elapsed * 7.5);
+    const fastPulse = 0.55 + 0.45 * Math.sin(elapsed * 18.0);
     const bannerY = Math.max(46, Math.min(frame.top - 22, 118));
 
+    if (flight.phase === 'CRASHED') {
+      const title =
+        flight.crashReason === 'MISSILE'
+          ? 'SHOT DOWN — MISSILE IMPACT'
+          : flight.crashReason === 'WATER'
+            ? 'SPLASHED IN OCEAN'
+            : 'CARRIER DECK IMPACT';
+      this.drawBanner(ctx, title, 'PRESS [R] TO RESET ON CATAPULT 1', HUD_RED, this.cssH * 0.44, 1);
+      return;
+    }
+
+    if (combat?.missileWarning) {
+      this.drawBanner(
+        ctx,
+        'MISSILE WARNING — POP FLARES [C]',
+        `INBOUND THREAT  ·  ${(combat.nearestThreatDistM / 1852).toFixed(1)} NM`,
+        HUD_RED,
+        Math.max(66, bannerY),
+        fastPulse
+      );
+      return;
+    }
+
+    let drewPrimaryBanner = false;
     if (flight.phase === 'DECK_READY') {
+      drewPrimaryBanner = true;
       if (flight.throttle >= 0.85) {
         this.drawBanner(ctx, 'CAT 1 READY — PRESS [SPACE] TO LAUNCH', null, HUD_GREEN, bannerY, pulse);
       } else if (launchBlockedTimer > 0) {
@@ -1363,6 +1588,7 @@ export class FlightHud {
         );
       }
     } else if (flight.phase === 'CAT_LAUNCH') {
+      drewPrimaryBanner = true;
       this.drawBanner(
         ctx,
         `CATAPULT 1 LAUNCH // ${Math.round(flight.airspeedKts)} KTS`,
@@ -1372,6 +1598,7 @@ export class FlightHud {
         1
       );
     } else if (flight.phase === 'TRAPPED' && flight.trappedWire !== null) {
+      drewPrimaryBanner = true;
       const grade =
         flight.trappedWire === 3
           ? 'OK 3-WIRE! PERFECT TRAP'
@@ -1386,15 +1613,557 @@ export class FlightHud {
         bannerY,
         1
       );
-    } else if (flight.phase === 'CRASHED') {
-      const title =
-        flight.crashReason === 'WATER' ? 'SPLASHED IN OCEAN' : 'CARRIER DECK IMPACT';
-      this.drawBanner(ctx, title, 'PRESS [R] TO RESET ON CATAPULT 1', HUD_RED, this.cssH * 0.44, 1);
     } else if (flight.bolterTimer > 0) {
+      drewPrimaryBanner = true;
       this.drawBanner(ctx, 'BOLTER! BOLTER! — APPLY FULL POWER', null, HUD_AMBER, bannerY, pulse);
     } else if (flight.stallWarning) {
+      drewPrimaryBanner = true;
       this.drawBanner(ctx, 'STALL WARNING — LOWER NOSE / ADD POWER', null, HUD_RED, bannerY, pulse);
     }
+
+    if (combat && combat.waveBannerTimer > 0 && combat.waveBannerText) {
+      const waveCol = combat.waveBannerText.startsWith('COMBAT MODE')
+        ? HUD_AIM9X
+        : HUD_AIM120;
+      this.drawBanner(
+        ctx,
+        combat.waveBannerText,
+        null,
+        waveCol,
+        drewPrimaryBanner ? bannerY + 54 : bannerY,
+        Math.min(1, combat.waveBannerTimer)
+      );
+    }
+  }
+
+  private drawDamageVignette(ctx: CanvasRenderingContext2D, timer: number): void {
+    const a = THREE.MathUtils.clamp((timer / 0.75) * 0.42, 0, 0.45);
+    const cx = this.cssW * 0.5;
+    const cy = this.cssH * 0.5;
+    const outerR = Math.hypot(cx, cy);
+    const grad = ctx.createRadialGradient(cx, cy, outerR * 0.35, cx, cy, outerR);
+    grad.addColorStop(0, 'rgba(255, 20, 20, 0)');
+    grad.addColorStop(1, `rgba(255, 24, 24, ${a.toFixed(3)})`);
+    ctx.save();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, this.cssW, this.cssH);
+    ctx.restore();
+  }
+
+  /**
+   * Draws active weapon reticle:
+   * - GUN: boresight cross + dynamic EEGS lead-computing pipper (<= 1.8 km)
+   * - AIM-9X: true-angle IR seeker circle (JHMCS off-boresight & HUD) + lock state
+   * - AIM-120: forward radar ASE circle + steering cue dot
+   */
+  private drawWeaponReticle(
+    ctx: CanvasRenderingContext2D,
+    camera: THREE.PerspectiveCamera,
+    combat: CombatHudSnapshot,
+    frame: { left: number; top: number; right: number; bottom: number; cx: number; cy: number; scale: number },
+    boreX: number,
+    boreY: number,
+    isJhmcs: boolean,
+    elapsed: number
+  ): void {
+    const s = frame.scale;
+    const fovRad = THREE.MathUtils.degToRad(camera.fov);
+    const pxPerRad = (this.cssH * 0.5) / Math.tan(fovRad * 0.5);
+
+    ctx.save();
+    if (combat.weaponMode === 'GUN') {
+      // Small fixed gun boresight cross on forward HUD
+      if (!isJhmcs) {
+        ctx.strokeStyle = HUD_GREEN_SOFT;
+        ctx.lineWidth = 1.2 * s;
+        ctx.beginPath();
+        ctx.moveTo(boreX - 6 * s, boreY);
+        ctx.lineTo(boreX + 6 * s, boreY);
+        ctx.moveTo(boreX, boreY - 6 * s);
+        ctx.lineTo(boreX, boreY + 6 * s);
+        ctx.stroke();
+      }
+
+      // Dynamic EEGS lead-computing gun pipper when bandit locked <= 1.8 km
+      if (combat.eegsValid) {
+        this.tmpWorldPt.set(combat.eegsLeadPos.x, combat.eegsLeadPos.y, combat.eegsLeadPos.z);
+        this.tmpInvCamQuat.copy(camera.quaternion).invert();
+        this.tmpCamLocal.copy(this.tmpWorldPt).sub(camera.position).applyQuaternion(this.tmpInvCamQuat);
+        if (this.tmpCamLocal.z < -1.0) {
+          this.tmpProj.copy(this.tmpWorldPt).project(camera);
+          const lx = (this.tmpProj.x * 0.5 + 0.5) * this.cssW;
+          const ly = (-this.tmpProj.y * 0.5 + 0.5) * this.cssH;
+
+          // Subtle dashed line connecting pipper to target
+          this.tmpWorldPt.set(combat.lockedPos.x, combat.lockedPos.y, combat.lockedPos.z);
+          this.tmpProj.copy(this.tmpWorldPt).project(camera);
+          const tx = (this.tmpProj.x * 0.5 + 0.5) * this.cssW;
+          const ty = (-this.tmpProj.y * 0.5 + 0.5) * this.cssH;
+
+          const pipR = 14 * s;
+          const rngFrac = THREE.MathUtils.clamp((combat.lockedDistanceM - 200) / 1600, 0, 1);
+          const col = combat.shootCue ? HUD_GREEN : HUD_AMBER;
+
+          ctx.strokeStyle = col;
+          ctx.fillStyle = col;
+          ctx.lineWidth = 1.4 * s;
+          ctx.setLineDash([3 * s, 3 * s]);
+          ctx.beginPath();
+          ctx.moveTo(lx, ly);
+          ctx.lineTo(tx, ty);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Pipper circle & shrinking range closure arc
+          ctx.beginPath();
+          ctx.arc(lx, ly, pipR, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * rngFrac);
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(lx, ly, 2.3 * s, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (combat.shootCue) {
+            ctx.font = this.getFont(700, Math.max(8, Math.round(9 * s)));
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'bottom';
+            ctx.fillText('IN RNG', lx, ly - pipR - 3 * s);
+          }
+        }
+      }
+    } else if (combat.weaponMode === 'AIM-9X') {
+      const sx = isJhmcs ? this.cssW * 0.5 : boreX;
+      const sy = isJhmcs ? this.cssH * 0.5 : boreY;
+      const locked = combat.irSeekerLocked && combat.lockedBanditId !== null;
+
+      if (locked) {
+        // Snap tight solid bright amber seeker circle directly onto the locked bandit diamond
+        let lx = sx;
+        let ly = sy;
+        this.tmpWorldPt.set(combat.lockedPos.x, combat.lockedPos.y, combat.lockedPos.z);
+        this.tmpInvCamQuat.copy(camera.quaternion).invert();
+        this.tmpCamLocal.copy(this.tmpWorldPt).sub(camera.position).applyQuaternion(this.tmpInvCamQuat);
+        if (this.tmpCamLocal.z < -1.0) {
+          this.tmpProj.copy(this.tmpWorldPt).project(camera);
+          lx = (this.tmpProj.x * 0.5 + 0.5) * this.cssW;
+          ly = (-this.tmpProj.y * 0.5 + 0.5) * this.cssH;
+        }
+        const lockR = 17 * s;
+        ctx.strokeStyle = HUD_AMBER;
+        ctx.fillStyle = HUD_AMBER;
+        ctx.shadowColor = 'rgba(255, 190, 59, 0.72)';
+        ctx.shadowBlur = 7;
+        ctx.lineWidth = 2.2 * s;
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.arc(lx, ly, lockR, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // 4 short inward clamping ticks on the locked IR circle
+        const tickLen = 4.5 * s;
+        ctx.beginPath();
+        ctx.moveTo(lx - lockR, ly);
+        ctx.lineTo(lx - lockR + tickLen, ly);
+        ctx.moveTo(lx + lockR, ly);
+        ctx.lineTo(lx + lockR - tickLen, ly);
+        ctx.moveTo(lx, ly - lockR);
+        ctx.lineTo(lx, ly - lockR + tickLen);
+        ctx.moveTo(lx, ly + lockR);
+        ctx.lineTo(lx, ly + lockR - tickLen);
+        ctx.stroke();
+      } else {
+        // Compact dashed IR seeker circle (follows JHMCS head-look when off-boresight)
+        const maxFrameR = Math.max(22 * s, (frame.bottom - frame.top) * 0.16);
+        const seekerR = THREE.MathUtils.clamp(
+          Math.tan(THREE.MathUtils.degToRad(6.5)) * pxPerRad,
+          22 * s,
+          Math.min(54 * s, maxFrameR)
+        );
+        const col = combat.irGimbalLimited ? HUD_AMBER : HUD_AIM9X;
+        ctx.strokeStyle = col;
+        ctx.fillStyle = col;
+        ctx.shadowColor = 'rgba(217, 255, 77, 0.58)';
+        ctx.shadowBlur = 5;
+        ctx.lineWidth = 1.65 * s;
+        ctx.setLineDash([5 * s, 4 * s]);
+        ctx.beginPath();
+        ctx.arc(sx, sy, seekerR, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Center IR aiming dot
+        ctx.beginPath();
+        ctx.arc(sx, sy, 1.8 * s, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Small IR tag underneath seeker circle
+        ctx.font = this.getFont(700, Math.max(8, Math.round(9.5 * s)));
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText('IR', sx, sy + seekerR + 4 * s);
+
+        if (combat.irGimbalLimited && isJhmcs) {
+          ctx.textBaseline = 'bottom';
+          ctx.fillText('GIMBAL >70°', sx, sy - seekerR - 5 * s);
+        }
+      }
+    } else if (combat.weaponMode === 'AIM-120') {
+      if (isJhmcs) {
+        // Clear cue in helmet sight that AIM-120 uses forward nose boresight radar
+        ctx.fillStyle = HUD_AIM120;
+        ctx.shadowColor = 'rgba(56, 232, 255, 0.55)';
+        ctx.shadowBlur = 5;
+        ctx.font = this.getFont(700, Math.max(8.5, Math.round(10 * s)));
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText('120 RDR BVR · LOOK FWD', this.cssW * 0.5, this.cssH * 0.5 + 108);
+      } else {
+        // Large solid cyan BVR radar ASE circle centered on nose boresight
+        const maxFrameR = Math.min(
+          (frame.right - frame.left) * 0.235,
+          (frame.bottom - frame.top) * 0.31
+        );
+        const aseR = THREE.MathUtils.clamp(
+          Math.tan(THREE.MathUtils.degToRad(16.5)) * pxPerRad,
+          48 * s,
+          Math.min(138 * s, maxFrameR)
+        );
+        ctx.strokeStyle = HUD_AIM120;
+        ctx.fillStyle = HUD_AIM120;
+        ctx.shadowColor = 'rgba(56, 232, 255, 0.55)';
+        ctx.shadowBlur = 6;
+        ctx.lineWidth = (combat.lockedInRange ? 2.1 : 1.5) * s;
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.arc(boreX, boreY, aseR, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Subtle cardinal ticks around the ASE circle rim
+        ctx.lineWidth = 1.3 * s;
+        ctx.beginPath();
+        ctx.moveTo(boreX - aseR - 4 * s, boreY);
+        ctx.lineTo(boreX - aseR + 3 * s, boreY);
+        ctx.moveTo(boreX, boreY - aseR - 4 * s);
+        ctx.lineTo(boreX, boreY - aseR + 3 * s);
+        ctx.moveTo(boreX, boreY + aseR - 3 * s);
+        ctx.lineTo(boreX, boreY + aseR + 4 * s);
+        ctx.stroke();
+
+        // RDR BVR tag below ASE circle
+        ctx.font = this.getFont(700, Math.max(8, Math.round(9.5 * s)));
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText('RDR BVR', boreX, boreY + aseR + 5 * s);
+
+        // Vertical max/min range bar (18 KM) on right edge of ASE circle
+        const barX = boreX + aseR + 8 * s;
+        const barHalfH = aseR * 0.72;
+        const barTop = boreY - barHalfH;
+        const barBot = boreY + barHalfH;
+        const barH = barBot - barTop;
+
+        ctx.strokeStyle = HUD_AIM120;
+        ctx.lineWidth = 1.3 * s;
+        ctx.beginPath();
+        ctx.moveTo(barX, barTop);
+        ctx.lineTo(barX, barBot);
+        // Top Rmax (18 KM) tick
+        ctx.moveTo(barX - 3 * s, barTop);
+        ctx.lineTo(barX + 6 * s, barTop);
+        // Rne (~10 KM) tick
+        const rneY = barBot - barH * (10 / 18);
+        ctx.moveTo(barX, rneY);
+        ctx.lineTo(barX + 5 * s, rneY);
+        // Rmin (~1.5 KM) tick
+        const rminY = barBot - barH * (1.5 / 18);
+        ctx.moveTo(barX - 2 * s, rminY);
+        ctx.lineTo(barX + 5 * s, rminY);
+        ctx.stroke();
+
+        // 18 KM scale label
+        ctx.font = this.getFont(700, Math.max(7.5, Math.round(8.5 * s)));
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText('18 KM', barX + 2 * s, barTop - 3 * s);
+
+        if (combat.lockedBanditId !== null) {
+          // Live target range caret along the 0-18 KM scale
+          const rngFrac = THREE.MathUtils.clamp(combat.lockedDistanceM / 18000, 0, 1);
+          const caretY = THREE.MathUtils.lerp(barBot, barTop, rngFrac);
+          ctx.fillStyle = combat.lockedInRange ? HUD_AIM120 : HUD_AMBER;
+          ctx.beginPath();
+          ctx.moveTo(barX + 1 * s, caretY);
+          ctx.lineTo(barX + 7 * s, caretY - 3.5 * s);
+          ctx.lineTo(barX + 7 * s, caretY + 3.5 * s);
+          ctx.closePath();
+          ctx.fill();
+
+          // Steering cue dot inside ASE circle when locked in front of camera
+          if (combat.lockedInRange) {
+            this.tmpWorldPt.set(combat.lockedPos.x, combat.lockedPos.y, combat.lockedPos.z);
+            this.tmpInvCamQuat.copy(camera.quaternion).invert();
+            this.tmpCamLocal.copy(this.tmpWorldPt).sub(camera.position).applyQuaternion(this.tmpInvCamQuat);
+            if (this.tmpCamLocal.z < -1.0) {
+              this.tmpProj.copy(this.tmpWorldPt).project(camera);
+              const tx = (this.tmpProj.x * 0.5 + 0.5) * this.cssW;
+              const ty = (-this.tmpProj.y * 0.5 + 0.5) * this.cssH;
+              const dx = tx - boreX;
+              const dy = ty - boreY;
+              const d = Math.hypot(dx, dy);
+              const clampD = Math.min(d, aseR * 0.9);
+              const dotX = d > 1 ? boreX + (dx / d) * clampD : boreX;
+              const dotY = d > 1 ? boreY + (dy / d) * clampD : boreY;
+              ctx.fillStyle = combat.shootCue ? HUD_AIM120 : HUD_AMBER;
+              ctx.beginPath();
+              ctx.arc(dotX, dotY, 4.0 * s, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+        }
+      }
+    }
+    ctx.restore();
+    void elapsed;
+  }
+
+  /**
+   * Projects live hostile bandits (diamond/locked target box with NM, Vc closure, SHOOT cue)
+   * and incoming enemy missiles (flashing red threat triangle), clamping off-screen targets
+   * to the HUD/JHMCS perimeter with a directional arrow.
+   */
+  private drawCombatTargets(
+    ctx: CanvasRenderingContext2D,
+    camera: THREE.PerspectiveCamera,
+    combat: CombatHudSnapshot,
+    frame: { left: number; top: number; right: number; bottom: number; cx: number; cy: number; scale: number },
+    elapsed: number
+  ): void {
+    const s = frame.scale;
+    const margin = 20 * s;
+    const minX = frame.left + margin;
+    const maxX = frame.right - margin;
+    const minY = frame.top + margin + 16 * s;
+    const maxY = frame.bottom - margin - 20 * s;
+    const halfW = (maxX - minX) * 0.5;
+    const halfH = (maxY - minY) * 0.5;
+    const fcx = (minX + maxX) * 0.5;
+    const fcy = (minY + maxY) * 0.5;
+
+    this.tmpInvCamQuat.copy(camera.quaternion).invert();
+
+    const p = this.tmpTargetProj;
+    ctx.save();
+    // 1. Hostile Bandits
+    for (let i = 0; i < combat.bandits.length; i++) {
+      const b = combat.bandits[i];
+      if (!b.active) continue;
+      this.projectTargetPoint(b.x, b.y, b.z, camera, frame, minX, maxX, minY, maxY, halfW, halfH, fcx, fcy);
+      const distNm = camera.position.distanceTo(this.tmpWorldPt) / 1852;
+      const isLocked = combat.lockedBanditId === b.id;
+
+      if (isLocked) {
+        const isAim9xLock = combat.weaponMode === 'AIM-9X' && combat.irSeekerLocked;
+        const isAim120Lock = combat.weaponMode === 'AIM-120';
+        const boxCol = isAim9xLock
+          ? HUD_AMBER
+          : isAim120Lock
+            ? HUD_AIM120
+            : combat.shootCue
+              ? HUD_GREEN
+              : HUD_AMBER;
+        const r = isAim9xLock ? 10 * s : 12 * s;
+        const labelPad = isAim9xLock ? 18 * s : r;
+        ctx.strokeStyle = boxCol;
+        ctx.fillStyle = boxCol;
+        ctx.shadowColor = boxCol;
+        ctx.shadowBlur = isAim9xLock || isAim120Lock ? 6 : 4;
+        ctx.lineWidth = (isAim9xLock || isAim120Lock ? 2.1 : 1.9) * s;
+
+        if (isAim9xLock) {
+          // Target diamond centered neatly inside the snapped amber IR seeker circle
+          ctx.beginPath();
+          ctx.moveTo(p.drawX, p.drawY - r);
+          ctx.lineTo(p.drawX + r, p.drawY);
+          ctx.lineTo(p.drawX, p.drawY + r);
+          ctx.lineTo(p.drawX - r, p.drawY);
+          ctx.closePath();
+          ctx.stroke();
+        } else {
+          ctx.strokeRect(p.drawX - r, p.drawY - r, r * 2, r * 2);
+          if (isAim120Lock) {
+            // Subtle corner reinforcement ticks for BVR radar lock box
+            const tick = 4.5 * s;
+            ctx.beginPath();
+            ctx.moveTo(p.drawX - r - 2 * s, p.drawY - r + tick);
+            ctx.lineTo(p.drawX - r - 2 * s, p.drawY - r - 2 * s);
+            ctx.lineTo(p.drawX - r + tick, p.drawY - r - 2 * s);
+            ctx.moveTo(p.drawX + r + 2 * s, p.drawY - r + tick);
+            ctx.lineTo(p.drawX + r + 2 * s, p.drawY - r - 2 * s);
+            ctx.lineTo(p.drawX + r - tick, p.drawY - r - 2 * s);
+            ctx.moveTo(p.drawX - r - 2 * s, p.drawY + r - tick);
+            ctx.lineTo(p.drawX - r - 2 * s, p.drawY + r + 2 * s);
+            ctx.lineTo(p.drawX - r + tick, p.drawY + r + 2 * s);
+            ctx.moveTo(p.drawX + r + 2 * s, p.drawY + r - tick);
+            ctx.lineTo(p.drawX + r + 2 * s, p.drawY + r + 2 * s);
+            ctx.lineTo(p.drawX + r - tick, p.drawY + r + 2 * s);
+            ctx.stroke();
+          }
+        }
+
+        if (p.offFrame) {
+          const ang = Math.atan2(p.sy - frame.cy, p.sx - frame.cx);
+          ctx.save();
+          ctx.translate(p.drawX + Math.cos(ang) * (labelPad + 6 * s), p.drawY + Math.sin(ang) * (labelPad + 6 * s));
+          ctx.rotate(ang);
+          ctx.beginPath();
+          ctx.moveTo(6 * s, 0);
+          ctx.lineTo(-3 * s, -4 * s);
+          ctx.lineTo(-3 * s, 4 * s);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
+
+        ctx.font = this.getFont(700, Math.max(8, Math.round(9.5 * s)));
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        const vcSign = combat.lockedClosureKts >= 0 ? '+' : '';
+        ctx.fillText(
+          `${combat.lockedDistanceNm.toFixed(1)}NM`,
+          p.drawX,
+          p.drawY + labelPad + 3 * s
+        );
+        if (!p.offFrame) {
+          ctx.fillText(
+            `Vc ${vcSign}${Math.round(combat.lockedClosureKts)}`,
+            p.drawX,
+            p.drawY + labelPad + 14 * s
+          );
+        }
+
+        ctx.textBaseline = 'bottom';
+        const lockLabel = isAim9xLock ? 'IR LOCK' : isAim120Lock ? 'RDR LOCK' : null;
+        if (lockLabel) {
+          ctx.fillText(lockLabel, p.drawX, p.drawY - labelPad - 3 * s);
+          if (combat.shootCue && Math.sin(elapsed * 16) > -0.3) {
+            ctx.fillText('SHOOT', p.drawX, p.drawY - labelPad - 15 * s);
+          }
+        } else if (combat.shootCue && Math.sin(elapsed * 16) > -0.3) {
+          ctx.fillText('SHOOT', p.drawX, p.drawY - labelPad - 3 * s);
+        }
+      } else {
+        // Untracked / tracked amber diamond
+        const r = 7 * s;
+        ctx.strokeStyle = HUD_AMBER;
+        ctx.fillStyle = HUD_AMBER;
+        ctx.lineWidth = 1.45 * s;
+        ctx.beginPath();
+        ctx.moveTo(p.drawX, p.drawY - r);
+        ctx.lineTo(p.drawX + r, p.drawY);
+        ctx.lineTo(p.drawX, p.drawY + r);
+        ctx.lineTo(p.drawX - r, p.drawY);
+        ctx.closePath();
+        ctx.stroke();
+
+        if (p.offFrame) {
+          const ang = Math.atan2(p.sy - frame.cy, p.sx - frame.cx);
+          ctx.save();
+          ctx.translate(p.drawX + Math.cos(ang) * (r + 5 * s), p.drawY + Math.sin(ang) * (r + 5 * s));
+          ctx.rotate(ang);
+          ctx.beginPath();
+          ctx.moveTo(5 * s, 0);
+          ctx.lineTo(-3 * s, -3 * s);
+          ctx.lineTo(-3 * s, 3 * s);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        } else {
+          ctx.font = this.getFont(600, Math.max(7.5, Math.round(8.5 * s)));
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'top';
+          ctx.fillText(`${distNm.toFixed(1)}`, p.drawX, p.drawY + r + 2 * s);
+        }
+      }
+    }
+
+    // 2. Incoming Enemy Missiles (flashing red warning triangles)
+    const mBlink = Math.sin(elapsed * 22) > -0.2;
+    if (mBlink) {
+      for (let i = 0; i < combat.missiles.length; i++) {
+        const m = combat.missiles[i];
+        if (!m.active || m.friendly) continue;
+        this.projectTargetPoint(m.x, m.y, m.z, camera, frame, minX, maxX, minY, maxY, halfW, halfH, fcx, fcy);
+        const r = 8.5 * s;
+        ctx.strokeStyle = HUD_RED;
+        ctx.fillStyle = HUD_RED;
+        ctx.lineWidth = 2.0 * s;
+        ctx.beginPath();
+        ctx.moveTo(p.drawX, p.drawY - r);
+        ctx.lineTo(p.drawX + r, p.drawY + r * 0.7);
+        ctx.lineTo(p.drawX - r, p.drawY + r * 0.7);
+        ctx.closePath();
+        ctx.stroke();
+
+        ctx.font = this.getFont(700, Math.max(8, Math.round(9 * s)));
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText('MSL', p.drawX, p.drawY - r - 2 * s);
+      }
+    }
+
+    ctx.restore();
+  }
+
+  private projectTargetPoint(
+    wx: number,
+    wy: number,
+    wz: number,
+    camera: THREE.PerspectiveCamera,
+    frame: { cx: number; cy: number },
+    minX: number,
+    maxX: number,
+    minY: number,
+    maxY: number,
+    halfW: number,
+    halfH: number,
+    fcx: number,
+    fcy: number
+  ): void {
+    this.tmpWorldPt.set(wx, wy, wz);
+    this.tmpCamLocal.copy(this.tmpWorldPt).sub(camera.position).applyQuaternion(this.tmpInvCamQuat);
+    const inFront = this.tmpCamLocal.z < -1.0;
+    let sx: number;
+    let sy: number;
+    if (inFront) {
+      this.tmpProj.copy(this.tmpWorldPt).project(camera);
+      sx = (this.tmpProj.x * 0.5 + 0.5) * this.cssW;
+      sy = (-this.tmpProj.y * 0.5 + 0.5) * this.cssH;
+    } else {
+      const dirX = this.tmpCamLocal.x;
+      const dirY = -this.tmpCamLocal.y;
+      const len = Math.hypot(dirX, dirY) || 1;
+      sx = frame.cx + (dirX / len) * 2000;
+      sy = frame.cy + (dirY / len) * 2000;
+    }
+    const offFrame = !inFront || sx < minX || sx > maxX || sy < minY || sy > maxY;
+    let drawX = sx;
+    let drawY = sy;
+    if (offFrame) {
+      const dx = sx - frame.cx;
+      const dy = sy - frame.cy;
+      const tX = Math.abs(dx) > 1e-4 ? halfW / Math.abs(dx) : Infinity;
+      const tY = Math.abs(dy) > 1e-4 ? halfH / Math.abs(dy) : Infinity;
+      const t = Math.min(tX, tY);
+      drawX = fcx + dx * t;
+      drawY = fcy + dy * t;
+    }
+    const out = this.tmpTargetProj;
+    out.drawX = drawX;
+    out.drawY = drawY;
+    out.sx = sx;
+    out.sy = sy;
+    out.offFrame = offFrame;
   }
 
   /**
@@ -1404,7 +2173,8 @@ export class FlightHud {
     ctx: CanvasRenderingContext2D,
     flight: FlightStateSnapshot,
     elapsed: number,
-    launchBlockedTimer: number
+    launchBlockedTimer: number,
+    combat?: CombatHudSnapshot
   ): void {
     const fakeFrame = this.fallbackCalloutFrame;
     fakeFrame.top = 76;
@@ -1412,7 +2182,7 @@ export class FlightHud {
     fakeFrame.cx = this.cssW * 0.5;
     fakeFrame.cy = this.cssH * 0.45;
     fakeFrame.scale = 1;
-    this.drawPhaseCallouts(ctx, flight, fakeFrame, elapsed, launchBlockedTimer);
+    this.drawPhaseCallouts(ctx, flight, fakeFrame, elapsed, launchBlockedTimer, combat);
 
     const thrPct = Math.round(flight.throttle * 100);
     const thrTag = flight.afterburner
@@ -1427,16 +2197,24 @@ export class FlightHud {
       : flight.gearProgress >= 0.99
         ? 'GEAR DN'
         : 'GEAR UP';
-
-    // Compact live flight telemetry ribbon along top-center
     const machTag =
       flight.machNumber >= 0.65 ? `  ·  MACH ${flight.machNumber.toFixed(2)}` : '';
+    const combatTag = combat
+      ? `  ·  ${
+          combat.weaponMode === 'GUN'
+            ? `GUN ${combat.infiniteAmmo ? '∞' : combat.gunAmmo}`
+            : combat.weaponMode === 'AIM-9X'
+              ? `9X IR ${combat.infiniteAmmo ? '∞' : combat.aim9xAmmo}`
+              : `120 BVR ${combat.infiniteAmmo ? '∞' : combat.aim120Ammo}`
+        }  ·  FLR ${combat.infiniteAmmo ? '∞' : combat.flares}  ·  SPL ${combat.splashCount}`
+      : '';
+
     const text = `IAS ${Math.round(flight.airspeedKts)} KTS${machTag}  ·  ALT ${Math.round(
       flight.altitudeFt
     )} FT  ·  HDG ${String(Math.round(flight.headingDeg) % 360).padStart(
       3,
       '0'
-    )}°  ·  THR ${thrTag}  ·  ${gearTag}  ·  CVN ${flight.carrierDistanceNm.toFixed(1)} NM`;
+    )}°  ·  THR ${thrTag}  ·  ${gearTag}  ·  CVN ${flight.carrierDistanceNm.toFixed(1)} NM${combatTag}`;
     ctx.save();
     ctx.font = this.getFont(700, 11.5);
     const w = ctx.measureText(text).width + 24;
@@ -1445,10 +2223,12 @@ export class FlightHud {
     ctx.shadowBlur = 4;
     ctx.fillStyle = 'rgba(7, 15, 22, 0.72)';
     ctx.fillRect(x, y, w, 24);
-    ctx.strokeStyle = 'rgba(43, 255, 110, 0.42)';
-    ctx.lineWidth = 1;
+    ctx.strokeStyle = combat?.missileWarning
+      ? HUD_RED
+      : 'rgba(43, 255, 110, 0.42)';
+    ctx.lineWidth = combat?.missileWarning ? 1.8 : 1;
     ctx.strokeRect(x, y, w, 24);
-    ctx.fillStyle = HUD_GREEN;
+    ctx.fillStyle = combat?.missileWarning ? HUD_RED : HUD_GREEN;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(text, this.cssW * 0.5, y + 12.5);

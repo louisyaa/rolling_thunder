@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { FlightStateSnapshot } from '../types';
+import type { CombatHudSnapshot, FlightStateSnapshot } from '../types';
 
 export interface HudGlassScreenRect {
   left: number;
@@ -195,6 +195,21 @@ export class Cockpit {
   }
 
   /**
+   * Synchronizes the 3D cockpit origin & orientation to the player aircraft.
+   * Must be called BEFORE Engine.updateActiveCamera() each frame so the pilot camera
+   * and 3D cockpit / HUD combiner glass are strictly locked on the same frame.
+   */
+  public syncTransform(
+    aircraftPos: THREE.Vector3,
+    aircraftQuat: THREE.Quaternion
+  ): void {
+    this.tmpOffset.copy(PILOT_EYE_LOCAL).applyQuaternion(aircraftQuat);
+    this.group.position.copy(aircraftPos).add(this.tmpOffset);
+    this.group.quaternion.copy(aircraftQuat);
+    this.group.updateMatrixWorld(true);
+  }
+
+  /**
    * Syncs the 3D cockpit to the player aircraft's world transform, animates HOTAS & AoA indexer,
    * and redraws the two live Canvas MFDs at ~18 Hz.
    */
@@ -204,13 +219,25 @@ export class Cockpit {
     aircraftPos: THREE.Vector3,
     aircraftQuat: THREE.Quaternion,
     flight: FlightStateSnapshot,
-    darkFactor: number
+    darkFactor: number,
+    combat?: CombatHudSnapshot
   ): void {
-    // Position cockpit origin at pilot eye inside the F/A-18E airframe
-    this.tmpOffset.copy(PILOT_EYE_LOCAL).applyQuaternion(aircraftQuat);
-    this.group.position.copy(aircraftPos).add(this.tmpOffset);
-    this.group.quaternion.copy(aircraftQuat);
+    this.syncTransform(aircraftPos, aircraftQuat);
+    this.updateAvionics(delta, elapsed, aircraftPos, flight, darkFactor, combat);
+  }
 
+  /**
+   * Animates HOTAS stick/throttle, AoA indexer, Master Caution blink, and alternating ~18 Hz MFD
+   * canvases without modifying cockpit.group transform.
+   */
+  public updateAvionics(
+    delta: number,
+    elapsed: number,
+    aircraftPos: THREE.Vector3,
+    flight: FlightStateSnapshot,
+    darkFactor: number,
+    combat?: CombatHudSnapshot
+  ): void {
     if (!this.group.visible) return;
 
     // Subtle interior emerald instrument floodlight & backlit console accents intensify at night/storm
@@ -234,15 +261,19 @@ export class Cockpit {
     this.aoaOnSpeedMat.color.setHex(onSpeed ? 0xffb830 : 0x261c0a);
     this.aoaSlowMat.color.setHex(slow ? 0xff3b3b : 0x260c0c);
 
-    // Master Caution blink on stall warning or crash
-    const cautionBlink =
-      (flight.stallWarning || flight.phase === 'CRASHED') && Math.sin(elapsed * 16) > 0;
-    this.masterCautionMat.color.setHex(cautionBlink ? 0xffa61a : 0x2a1d08);
+    // Master Caution blink: bright red on incoming missile warning, amber on stall/crash
+    if (combat?.missileWarning && Math.sin(elapsed * 20) > -0.1) {
+      this.masterCautionMat.color.setHex(0xff3838);
+    } else {
+      const cautionBlink =
+        (flight.stallWarning || flight.phase === 'CRASHED') && Math.sin(elapsed * 16) > 0;
+      this.masterCautionMat.color.setHex(cautionBlink ? 0xffa61a : 0x2a1d08);
+    }
 
     // Redraw Left & Right live Canvas MFDs on an alternating ~17.8 Hz per-screen cadence
     // (one 512x512 upload every ~28ms max, never both on the same frame)
     if (!this.mfdInitialized) {
-      this.drawLeftEngineMfd(flight);
+      this.drawLeftEngineMfd(flight, combat);
       this.leftMfdTex.needsUpdate = true;
       this.mfdInitialized = true;
       this.mfdNextLeft = false;
@@ -252,10 +283,10 @@ export class Cockpit {
       if (this.mfdUpdateAccum >= 0.028) {
         this.mfdUpdateAccum = 0;
         if (this.mfdNextLeft) {
-          this.drawLeftEngineMfd(flight);
+          this.drawLeftEngineMfd(flight, combat);
           this.leftMfdTex.needsUpdate = true;
         } else {
-          this.drawRightTacanMfd(flight, aircraftPos);
+          this.drawRightTacanMfd(flight, aircraftPos, combat);
           this.rightMfdTex.needsUpdate = true;
         }
         this.mfdNextLeft = !this.mfdNextLeft;
@@ -363,7 +394,7 @@ export class Cockpit {
     out.cy = cy;
     out.width = width;
     out.height = height;
-    out.valid = allInFront && centerInFront && onScreen && width > 40 && height > 40;
+    out.valid = allInFront && centerInFront && onScreen && width > 28 && height > 28;
     return out;
   }
 
@@ -515,12 +546,12 @@ export class Cockpit {
     rearShelf.rotation.x = -0.06;
     this.group.add(rearShelf);
 
-    // Exterior Haze-Gray dorsal turtledeck transition collar sealing clipped real fa18.glb spine at cz=+1.05
-    const turtledeckGeo = new THREE.CylinderGeometry(0.55, 0.56, 0.42, 18, 1, false, -Math.PI * 0.5, Math.PI);
+    // Exterior Haze-Gray dorsal turtledeck transition collar sealing clipped real fa18.glb spine at hz=-2.60 (cz=+1.75)
+    const turtledeckGeo = new THREE.CylinderGeometry(0.55, 0.56, 0.96, 18, 1, false, -Math.PI * 0.5, Math.PI);
     turtledeckGeo.rotateX(Math.PI / 2);
     const turtledeck = new THREE.Mesh(turtledeckGeo, turtledeckGrayMat);
     turtledeck.scale.set(1.03, 0.36, 1.0);
-    turtledeck.position.set(0, -0.04, 1.02);
+    turtledeck.position.set(0, -0.04, 1.3);
     this.group.add(turtledeck);
 
     // Extended cockpit floor pan sealing underside from nose bulkhead to rear bulkhead
@@ -1227,25 +1258,56 @@ export class Cockpit {
     warn: boolean
   ): void {
     const bx = 28 + idx * 116;
-    const by = 386;
+    const by = 388;
     const col = warn ? '#ffb830' : active ? '#2bff6e' : '#1f5430';
     ctx.fillStyle = active ? 'rgba(43, 255, 110, 0.14)' : 'rgba(10, 26, 15, 0.5)';
-    ctx.fillRect(bx, by, 108, 66);
+    ctx.fillRect(bx, by, 108, 62);
     ctx.strokeStyle = col;
     ctx.lineWidth = 2;
-    ctx.strokeRect(bx, by, 108, 66);
+    ctx.strokeRect(bx, by, 108, 62);
 
     ctx.fillStyle = '#7dffab';
     ctx.font = MFD_FONTS.b15;
     ctx.textAlign = 'center';
-    ctx.fillText(label, bx + 54, by + 10);
+    ctx.fillText(label, bx + 54, by + 9);
 
     ctx.fillStyle = col;
     ctx.font = MFD_FONTS.b21;
-    ctx.fillText(state, bx + 54, by + 35);
+    ctx.fillText(state, bx + 54, by + 33);
   }
 
-  private drawLeftEngineMfd(flight: FlightStateSnapshot): void {
+  private drawStoreCell(
+    ctx: CanvasRenderingContext2D,
+    idx: number,
+    label: string,
+    color: string,
+    selected: boolean,
+    empty: boolean
+  ): void {
+    const bx = 28 + idx * 116;
+    const by = 350;
+    const strokeCol = empty ? '#ff4d4d' : selected ? color : '#214d31';
+    ctx.fillStyle = selected
+      ? color === '#d9ff4d'
+        ? 'rgba(217, 255, 77, 0.16)'
+        : color === '#38e8ff'
+          ? 'rgba(56, 232, 255, 0.16)'
+          : 'rgba(43, 255, 110, 0.16)'
+      : 'rgba(10, 26, 15, 0.55)';
+    ctx.fillRect(bx, by, 108, 30);
+    ctx.strokeStyle = strokeCol;
+    ctx.lineWidth = selected ? 2.5 : 1.5;
+    ctx.strokeRect(bx, by, 108, 30);
+
+    ctx.fillStyle = empty ? '#ff4d4d' : selected ? color : '#9ddbb2';
+    ctx.font = MFD_FONTS.b15;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, bx + 54, by + 16);
+    ctx.textBaseline = 'top';
+  }
+
+  private drawLeftEngineMfd(flight: FlightStateSnapshot, combat?: CombatHudSnapshot): void {
     const ctx = this.leftMfdCtx;
     if (!ctx) return;
     const W = 512;
@@ -1325,11 +1387,23 @@ export class Cockpit {
     ctx.textAlign = 'left';
     ctx.fillStyle = '#2bff6e';
     ctx.font = MFD_FONTS.b18;
-    ctx.fillText(`FUEL  ${String(fuelLbs).padStart(5, ' ')} LBS (${flight.fuelPct.toFixed(0)}%)`, 28, 318);
+    ctx.fillText(`FUEL  ${String(fuelLbs).padStart(5, ' ')} LBS (${flight.fuelPct.toFixed(0)}%)`, 28, 302);
     ctx.strokeStyle = '#24753f';
-    ctx.strokeRect(28, 344, 456, 22);
+    ctx.strokeRect(28, 324, 456, 18);
     ctx.fillStyle = flight.fuelPct < 20 ? '#ff4d4d' : '#2bff6e';
-    ctx.fillRect(31, 347, Math.round(450 * (flight.fuelPct / 100)), 16);
+    ctx.fillRect(31, 327, Math.round(450 * (flight.fuelPct / 100)), 12);
+
+    // Live Ordnance / Stores Strip (shows ∞ when Combat Mode active)
+    const inf = Boolean(combat?.infiniteAmmo);
+    const wMode = combat?.weaponMode ?? 'GUN';
+    const gunCount = inf ? '∞' : String(combat?.gunAmmo ?? 578);
+    const a9Count = inf ? '∞' : String(combat?.aim9xAmmo ?? 4);
+    const a120Count = inf ? '∞' : String(combat?.aim120Ammo ?? 4);
+    const flrCount = inf ? '∞' : String(combat?.flares ?? 36);
+    this.drawStoreCell(ctx, 0, `GUN ${gunCount}`, '#2bff6e', wMode === 'GUN', !inf && (combat?.gunAmmo ?? 1) === 0);
+    this.drawStoreCell(ctx, 1, `9X ${a9Count}`, '#d9ff4d', wMode === 'AIM-9X', !inf && (combat?.aim9xAmmo ?? 1) === 0);
+    this.drawStoreCell(ctx, 2, `120 ${a120Count}`, '#38e8ff', wMode === 'AIM-120', !inf && (combat?.aim120Ammo ?? 1) === 0);
+    this.drawStoreCell(ctx, 3, `FLR ${flrCount}`, '#ffbe3b', inf, !inf && (combat?.flares ?? 1) === 0);
 
     // Configuration Status Blocks (GEAR TRANS/DN/UP, FLAPS, HOOK, SPDBRK)
     const gearState = flight.gearTransit
@@ -1343,7 +1417,8 @@ export class Cockpit {
     this.drawConfigBlock(ctx, 3, 'SPDBRK', flight.airbrake ? 'OUT' : 'IN', flight.airbrake, flight.airbrake);
 
     // Footer status line
-    ctx.fillStyle = flight.stallWarning ? '#ff4d4d' : '#2bff6e';
+    const combatFooter = Boolean(!flight.stallWarning && !flight.trappedWire && !(flight.phase === 'DECK_READY' && flight.throttle >= 0.85) && combat?.combatEnabled);
+    ctx.fillStyle = flight.stallWarning ? '#ff4d4d' : combatFooter ? '#d9ff4d' : '#2bff6e';
     ctx.font = MFD_FONTS.b17;
     ctx.textAlign = 'center';
     const footerMsg = flight.stallWarning
@@ -1352,15 +1427,21 @@ export class Cockpit {
         ? `ARRESTED — WIRE ${flight.trappedWire} // PRESS [R] CAT 1`
         : flight.phase === 'DECK_READY' && flight.throttle >= 0.85
           ? 'CAT 1 ARMED — PRESS [SPACE] TO LAUNCH'
-          : `PITCH: ${flight.invertPitch ? 'INVERTED [I]' : 'NORMAL [I]'}   |   [R] RESET CAT 1`;
-    ctx.fillText(footerMsg, W * 0.5, 470);
+          : combat?.combatEnabled
+            ? `COMBAT MODE (∞ AMMO)   |   SPLASH ${combat.splashCount}`
+            : `PITCH: ${flight.invertPitch ? 'INVERTED [I]' : 'NORMAL [I]'}   |   [R] RESET CAT 1`;
+    ctx.fillText(footerMsg, W * 0.5, 466);
   }
 
   /**
    * Renders Right Live MFD (DDI): Top-down Heading-Up TACAN Radar showing CVN-76 carrier
    * heading (000°), distance in NM, and 9.1° angled landing deck alignment corridor (BRC 351°)!
    */
-  private drawRightTacanMfd(flight: FlightStateSnapshot, aircraftPos: THREE.Vector3): void {
+  private drawRightTacanMfd(
+    flight: FlightStateSnapshot,
+    aircraftPos: THREE.Vector3,
+    combat?: CombatHudSnapshot
+  ): void {
     const ctx = this.rightMfdCtx;
     if (!ctx) return;
     const W = 512;
@@ -1372,20 +1453,31 @@ export class Cockpit {
     ctx.fillStyle = this.rightMfdBgGrad ?? '#040c07';
     ctx.fillRect(0, 0, W, H);
 
-    ctx.strokeStyle = '#1b5e32';
-    ctx.lineWidth = 3;
+    ctx.strokeStyle = combat?.missileWarning ? '#ff3b3b' : '#1b5e32';
+    ctx.lineWidth = combat?.missileWarning ? 4 : 3;
     ctx.strokeRect(10, 10, W - 20, H - 20);
 
-    // Choose dynamic TACAN radar scale in nautical miles based on carrier distance
+    // Dynamic radar range: keep both CVN-76 and nearby bandits comfortably on scope
     const distNm = flight.carrierDistanceNm;
-    const rangeNm = distNm < 0.65 ? 1.0 : distNm < 2.2 ? 3.0 : distNm < 6.0 ? 8.0 : 20.0;
+    let rangeNm = distNm < 0.65 ? 1.0 : distNm < 2.2 ? 3.0 : distNm < 6.0 ? 8.0 : 20.0;
+    if (combat && combat.aliveBandits > 0) {
+      let maxBanditNm = 0;
+      for (let i = 0; i < combat.bandits.length; i++) {
+        const b = combat.bandits[i];
+        if (!b.active) continue;
+        const dNm = Math.hypot(b.x - aircraftPos.x, b.z - aircraftPos.z) / 1852;
+        if (dNm > maxBanditNm) maxBanditNm = dNm;
+      }
+      rangeNm =
+        maxBanditNm < 2.6 ? 3.0 : maxBanditNm < 7.2 ? 8.0 : maxBanditNm < 13.5 ? 15.0 : 20.0;
+    }
 
     // Header telemetry
     ctx.fillStyle = '#2bff6e';
     ctx.font = MFD_FONTS.b19;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    ctx.fillText('TCN 76X  CVN-76', 24, 20);
+    ctx.fillText(combat?.combatEnabled ? 'A/A RDR · COMBAT' : 'TCN 76X  CVN-76', 24, 20);
     ctx.textAlign = 'right';
     ctx.fillText(`RNG ${rangeNm.toFixed(0)} NM`, W - 24, 20);
 
@@ -1406,6 +1498,20 @@ export class Cockpit {
       ctx.arc(cx, cy, outerR * TACAN_RING_FRACS[i], 0, Math.PI * 2);
       ctx.stroke();
     }
+
+    // Subtle ±35° forward radar scan boundary lines
+    const scanRad = THREE.MathUtils.degToRad(35);
+    ctx.save();
+    ctx.strokeStyle = 'rgba(43, 255, 110, 0.22)';
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash([6, 6]);
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx - Math.sin(scanRad) * outerR, cy - Math.cos(scanRad) * outerR);
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + Math.sin(scanRad) * outerR, cy - Math.cos(scanRad) * outerR);
+    ctx.stroke();
+    ctx.restore();
 
     // Rotating compass rose (Heading-Up!) using precomputed unit trig table
     const hdgRad = THREE.MathUtils.degToRad(flight.headingDeg);
@@ -1438,10 +1544,11 @@ export class Cockpit {
       }
     }
 
+    const pxPerNm = outerR / rangeNm;
+
     // Plot CVN-76 Carrier relative to ownship in world XZ (North = -Z = canvas -Y, East = +X = canvas +X)
     const relXNm = -aircraftPos.x / 1852;
-    const relYNm = -aircraftPos.z / 1852; // Carrier at (0,0) relative to player (x,z) -> vector (-x, -z)
-    const pxPerNm = outerR / rangeNm;
+    const relYNm = -aircraftPos.z / 1852;
     const rawCx = relXNm * pxPerNm;
     const rawCy = relYNm * pxPerNm;
     const rawDistPx = Math.hypot(rawCx, rawCy);
@@ -1455,21 +1562,19 @@ export class Cockpit {
     ctx.translate(plotX, plotY);
 
     if (!clamped) {
-      // Extended dashed final approach line along angled landing deck (heading 350.9° -> astern 170.9°)
-      const angledRad = THREE.MathUtils.degToRad(-9.1); // Port of North (-Y)
+      const angledRad = THREE.MathUtils.degToRad(-9.1);
       ctx.save();
       ctx.rotate(angledRad);
 
-      ctx.strokeStyle = 'rgba(56, 232, 255, 0.78)';
+      ctx.strokeStyle = 'rgba(56, 232, 255, 0.72)';
       ctx.lineWidth = 2;
       ctx.setLineDash([7, 5]);
       ctx.beginPath();
       ctx.moveTo(0, -18);
-      ctx.lineTo(0, 125); // Extends astern for clean carrier approach lineup!
+      ctx.lineTo(0, 115);
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Angled landing runway highlight bar
       ctx.strokeStyle = '#ffd040';
       ctx.lineWidth = 3;
       ctx.beginPath();
@@ -1478,7 +1583,6 @@ export class Cockpit {
       ctx.stroke();
       ctx.restore();
 
-      // Carrier hull icon (bow pointing North = -Y)
       ctx.fillStyle = 'rgba(43, 255, 110, 0.25)';
       ctx.strokeStyle = '#2bff6e';
       ctx.lineWidth = 2;
@@ -1491,7 +1595,6 @@ export class Cockpit {
       ctx.fill();
       ctx.stroke();
     } else {
-      // Off-scale carrier TACAN diamond clamped to outer ring
       ctx.strokeStyle = '#38e8ff';
       ctx.lineWidth = 2.5;
       ctx.beginPath();
@@ -1510,6 +1613,93 @@ export class Cockpit {
     ctx.beginPath();
     ctx.arc(Math.cos(brgRad) * (outerR - 3), Math.sin(brgRad) * (outerR - 3), 5.5, 0, Math.PI * 2);
     ctx.fill();
+
+    // Plot live hostile bandits (heading chevron + altitude in thousands of feet + locked box)
+    if (combat) {
+      for (let i = 0; i < combat.bandits.length; i++) {
+        const b = combat.bandits[i];
+        if (!b.active) continue;
+
+        const bxNm = (b.x - aircraftPos.x) / 1852;
+        const byNm = (b.z - aircraftPos.z) / 1852;
+        const rx = bxNm * pxPerNm;
+        const ry = byNm * pxPerNm;
+        const rLen = Math.hypot(rx, ry);
+        const clampB = rLen > outerR - 14;
+        const px = clampB ? (rx / rLen) * (outerR - 14) : rx;
+        const py = clampB ? (ry / rLen) * (outerR - 14) : ry;
+
+        const col = b.locked || b.isFiring ? '#ff4d4d' : '#ffbe3b';
+        ctx.save();
+        ctx.translate(px, py);
+
+        if (b.locked) {
+          ctx.save();
+          ctx.rotate(hdgRad);
+          ctx.strokeStyle = '#ff4d4d';
+          ctx.lineWidth = 2.2;
+          ctx.strokeRect(-12, -12, 24, 24);
+          ctx.restore();
+        }
+
+        // Heading-oriented hostile chevron
+        ctx.save();
+        ctx.rotate(THREE.MathUtils.degToRad(b.headingDeg));
+        ctx.fillStyle = col;
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(0, -9);
+        ctx.lineTo(7, 6);
+        ctx.lineTo(0, 2);
+        ctx.lineTo(-7, 6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+
+        // Upright altitude readout in thousands of feet (e.g. 4.2)
+        ctx.rotate(hdgRad);
+        ctx.fillStyle = col;
+        ctx.font = MFD_FONTS.b14;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText((b.altitudeFt / 1000).toFixed(1), 15, 0);
+
+        ctx.restore();
+      }
+
+      // Plot active missiles in flight (cyan friendly darts, red enemy diamonds)
+      for (let i = 0; i < combat.missiles.length; i++) {
+        const m = combat.missiles[i];
+        if (!m.active) continue;
+        const mx = ((m.x - aircraftPos.x) / 1852) * pxPerNm;
+        const my = ((m.z - aircraftPos.z) / 1852) * pxPerNm;
+        if (Math.hypot(mx, my) > outerR - 4) continue;
+
+        ctx.save();
+        ctx.translate(mx, my);
+        if (m.friendly) {
+          const mAng = Math.atan2(m.vx, -m.vz);
+          ctx.rotate(mAng);
+          ctx.strokeStyle = '#47f0ff';
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ctx.moveTo(0, -6);
+          ctx.lineTo(0, 6);
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = '#ff3b3b';
+          ctx.beginPath();
+          ctx.moveTo(0, -6);
+          ctx.lineTo(6, 0);
+          ctx.lineTo(0, 6);
+          ctx.lineTo(-6, 0);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+    }
 
     ctx.restore();
 
@@ -1534,7 +1724,7 @@ export class Cockpit {
     ctx.closePath();
     ctx.fill();
 
-    // Bottom corner TACAN readouts
+    // Bottom corner readouts
     ctx.textBaseline = 'bottom';
     ctx.font = MFD_FONTS.b18;
     ctx.fillStyle = '#38e8ff';
@@ -1544,9 +1734,27 @@ export class Cockpit {
     ctx.fillText(`BRG  ${String(Math.round(flight.carrierBearingDeg) % 360).padStart(3, '0')}°`, 24, H - 18);
 
     ctx.textAlign = 'right';
-    ctx.fillStyle = '#ffd040';
-    ctx.fillText('DECK 351°', W - 24, H - 42);
-    ctx.fillStyle = '#2bff6e';
-    ctx.fillText('BRC  000°', W - 24, H - 18);
+    if (combat && !(flight.gearDown || flight.hookDown)) {
+      const wLabel =
+        combat.weaponMode === 'GUN'
+          ? `GUN ${combat.infiniteAmmo ? '∞' : combat.gunAmmo}`
+          : combat.weaponMode === 'AIM-9X'
+            ? `9X ${combat.infiniteAmmo ? '∞' : combat.aim9xAmmo}`
+            : `120 ${combat.infiniteAmmo ? '∞' : combat.aim120Ammo}`;
+      ctx.fillStyle =
+        combat.weaponMode === 'AIM-9X'
+          ? '#d9ff4d'
+          : combat.weaponMode === 'AIM-120'
+            ? '#38e8ff'
+            : '#2bff6e';
+      ctx.fillText(wLabel, W - 24, H - 42);
+      ctx.fillStyle = '#47f0ff';
+      ctx.fillText(`SPLASH ${combat.splashCount}`, W - 24, H - 18);
+    } else {
+      ctx.fillStyle = '#ffd040';
+      ctx.fillText('DECK 351°', W - 24, H - 42);
+      ctx.fillStyle = '#2bff6e';
+      ctx.fillText('BRC  000°', W - 24, H - 18);
+    }
   }
 }

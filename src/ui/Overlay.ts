@@ -46,7 +46,9 @@ export class Overlay {
   private readonly assetBadgeEls = new Map<DropInAssetKey, HTMLElement>();
 
   private hudEl!: HTMLElement;
+  private phaseEl!: HTMLElement;
   private audioButton!: HTMLButtonElement;
+  private banditsButton!: HTMLButtonElement;
   private f3ToggleButton!: HTMLButtonElement;
   private telemetryPanel!: HTMLElement;
 
@@ -94,8 +96,9 @@ export class Overlay {
         <span class="rt-dot"></span>
         <span class="rt-title">ROLLING THUNDER</span>
       </div>
-      <span class="rt-phase">CVN-76 // FLIGHT OPS</span>
+      <span class="rt-phase">CVN-76 // FREE FLIGHT</span>
     `;
+    this.phaseEl = header.querySelector('.rt-phase') as HTMLElement;
     topLeft.appendChild(header);
 
     // Weather preset row
@@ -123,7 +126,7 @@ export class Overlay {
     weatherRow.appendChild(weatherGroup);
     topLeft.appendChild(weatherRow);
 
-    // Sea state + audio + F3 row
+    // Sea state + audio + bandits + F3 row
     const seaRow = document.createElement('div');
     seaRow.className = 'rt-row';
     const seaLabel = document.createElement('span');
@@ -157,6 +160,18 @@ export class Overlay {
       this.engine.handleAudioButtonClick();
     });
     seaGroup.appendChild(this.audioButton);
+
+    this.banditsButton = document.createElement('button');
+    this.banditsButton.type = 'button';
+    this.banditsButton.className = 'rt-btn rt-btn-bandits rt-btn-bandits-off';
+    this.banditsButton.textContent = '[K] BANDITS: OFF';
+    this.banditsButton.title =
+      'Free Flight — Click or press [K] to spawn Bandits (∞ Ammo)';
+    this.banditsButton.addEventListener('click', () => {
+      this.banditsButton.blur();
+      this.engine.toggleBandits();
+    });
+    seaGroup.appendChild(this.banditsButton);
 
     this.f3ToggleButton = document.createElement('button');
     this.f3ToggleButton.type = 'button';
@@ -330,6 +345,21 @@ export class Overlay {
       this.audioButton.textContent = '[M] AUDIO ON';
       this.audioButton.title = 'Jet & Storm Audio Active — Click or press [M] to mute';
       this.audioButton.classList.add('rt-btn-audio-on');
+    }
+
+    const banditsOn = Boolean(snap.combat?.combatEnabled);
+    this.phaseEl.textContent = banditsOn ? 'CVN-76 // COMBAT OPS' : 'CVN-76 // FREE FLIGHT';
+    this.banditsButton.classList.remove('rt-btn-bandits-off', 'rt-btn-bandits-on');
+    if (banditsOn) {
+      this.banditsButton.textContent = '[K] BANDITS: ON';
+      this.banditsButton.title =
+        'Combat Mode Active (∞ Ammo) — Click or press [K] for Free Flight';
+      this.banditsButton.classList.add('rt-btn-bandits-on');
+    } else {
+      this.banditsButton.textContent = '[K] BANDITS: OFF';
+      this.banditsButton.title =
+        'Free Flight — Click or press [K] to spawn Bandits (∞ Ammo)';
+      this.banditsButton.classList.add('rt-btn-bandits-off');
     }
 
     this.f3ToggleButton.classList.toggle('is-active', this.telemetryVisible);

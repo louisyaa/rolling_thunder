@@ -17,7 +17,7 @@ export interface FlightEventCallbacks {
   onMechanicalToggle?: (kind: 'gear' | 'flaps' | 'hook' | 'brake', active: boolean) => void;
   onWireTrap?: (wireNumber: number) => void;
   onBolter?: () => void;
-  onCrash?: (reason: 'WATER' | 'DECK') => void;
+  onCrash?: (reason: 'WATER' | 'DECK' | 'MISSILE') => void;
   onReset?: () => void;
 }
 
@@ -100,7 +100,7 @@ export class FlightPhysics {
   private trapLocalPos = new THREE.Vector3();
   private trapLocalYaw = 0;
   private trapElapsed = 0;
-  private crashReason: 'WATER' | 'DECK' | null = null;
+  private crashReason: 'WATER' | 'DECK' | 'MISSILE' | null = null;
   private bolterTimer = 0;
   private prevAngledHookZ: number | null = null;
 
@@ -126,6 +126,7 @@ export class FlightPhysics {
   // Camera feedback signals
   private cameraGOffset = 0;
   private cameraShakeIntensity = 0;
+  private externalShake = 0;
 
   // Particle pools (1 draw call each: catapult steam + ocean splash)
   private readonly steamPool: PuffParticle[] = [];
@@ -277,6 +278,14 @@ export class FlightPhysics {
     return this.launchBlockedTimer;
   }
 
+  public applyExternalShake(amount: number): void {
+    this.externalShake = Math.min(1.6, Math.max(this.externalShake, amount));
+  }
+
+  public triggerCombatCrash(): void {
+    this.triggerCrash('MISSILE');
+  }
+
   public getForwardVector(out: THREE.Vector3): THREE.Vector3 {
     return out.copy(LOCAL_FWD).applyQuaternion(this.quaternion).normalize();
   }
@@ -391,6 +400,7 @@ export class FlightPhysics {
     this.machBreakCooldown = 0;
     this.cameraGOffset = 0;
     this.cameraShakeIntensity = 0;
+    this.externalShake = 0;
     this.carrier.setCat1ShuttleZ(CAT1_SHUTTLE_START_Z);
     this.clearParticles(this.splashPool, this.splashAlphas, this.splashGeo);
     this.callbacks.onReset?.();
@@ -477,6 +487,9 @@ export class FlightPhysics {
     }
     if (this.machBreakCooldown > 0) {
       this.machBreakCooldown = Math.max(0, this.machBreakCooldown - dt);
+    }
+    if (this.externalShake > 0) {
+      this.externalShake = Math.max(0, this.externalShake - dt * 2.8);
     }
 
     // State machine step
@@ -886,8 +899,12 @@ export class FlightPhysics {
       !this.onDeck && curMach > 0.96 && curMach < 1.04
         ? Math.exp(-Math.pow((curMach - 1.0) / 0.022, 2)) * 0.46
         : 0.0;
-    const targetShake = Math.max(abShake, stallShake, deckRollShake, transonicBuffet);
-    this.cameraShakeIntensity += (targetShake - this.cameraShakeIntensity) * Math.min(1, dt * 8);
+    const targetShake = Math.max(abShake, stallShake, deckRollShake, transonicBuffet, this.externalShake);
+    if (this.externalShake > this.cameraShakeIntensity) {
+      this.cameraShakeIntensity = this.externalShake;
+    } else {
+      this.cameraShakeIntensity += (targetShake - this.cameraShakeIntensity) * Math.min(1, dt * 8);
+    }
 
     // --- Carrier Deck Collision, Arresting Wires & Ocean Splashdown ---
     this.checkCarrierAndOceanCollision(dt, carrierMatrix, deckY);
@@ -1065,14 +1082,20 @@ export class FlightPhysics {
     this.velocity.copy(this.tmpFwd).multiplyScalar(this.trapSpeedMps);
   }
 
-  private triggerCrash(reason: 'WATER' | 'DECK'): void {
+  private triggerCrash(reason: 'WATER' | 'DECK' | 'MISSILE'): void {
     if (this.phase === 'CRASHED') return;
     this.phase = 'CRASHED';
     this.crashReason = reason;
     this.throttle = 0;
     this.stallWarning = false;
-    this.velocity.multiplyScalar(0.15);
-    this.cameraShakeIntensity = 1.2;
+    if (reason === 'MISSILE') {
+      this.velocity.multiplyScalar(0.35);
+      this.cameraShakeIntensity = 1.45;
+      this.externalShake = 1.45;
+    } else {
+      this.velocity.multiplyScalar(0.15);
+      this.cameraShakeIntensity = 1.2;
+    }
 
     if (reason === 'WATER') {
       this.spawnOceanSplash(this.position.x, this.position.z);

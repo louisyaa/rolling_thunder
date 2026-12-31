@@ -4,6 +4,8 @@ import { AssetRegistry } from '../assets/AssetProbe';
 import { AudioCore } from '../audio/AudioCore';
 import { JetAudio } from '../audio/JetAudio';
 import { StormAudio } from '../audio/StormAudio';
+import { EnemyManager } from '../combat/EnemyManager';
+import { WeaponsSystem } from '../combat/WeaponsSystem';
 import { Cockpit } from '../flight/Cockpit';
 import { FlightPhysics } from '../flight/FlightPhysics';
 import { Atmosphere } from '../scene/Atmosphere';
@@ -56,6 +58,8 @@ export class Engine {
   private readonly flightPhysics: FlightPhysics;
   private readonly cockpit: Cockpit;
   private readonly flightHud: FlightHud;
+  private readonly enemyManager: EnemyManager;
+  private readonly weaponsSystem: WeaponsSystem;
 
   private readonly unsubRegistry: () => void;
   private readonly unsubStormAudio: () => void;
@@ -202,18 +206,25 @@ export class Engine {
     this.flightPhysics = new FlightPhysics(this.carrier, {
       onCatapultLaunch: () => {
         this.jetAudio.playCatapultLaunch();
+        this.weaponsSystem.disarmTriggerUntilRelease();
+        this.enemyManager.notifyPlayerLaunched();
       },
       onMechanicalToggle: (kind) => {
         this.jetAudio.playMechanicalClunk(kind);
       },
       onWireTrap: () => {
         this.jetAudio.playWireTrap();
+        this.weaponsSystem.replenishAll();
       },
       onCrash: (reason) => {
-        this.jetAudio.playCrash(reason === 'WATER');
+        if (reason !== 'MISSILE') {
+          this.jetAudio.playCrash(reason === 'WATER');
+        }
       },
       onReset: () => {
         this.jetAudio?.reset();
+        this.weaponsSystem.resetOnCat1();
+        this.enemyManager.clearThreatLocks();
         this.chaseInitialized = false;
         this.hasPrevPlayerPos = false;
         this.prevChaseAheadOfMachCone = false;
@@ -227,8 +238,66 @@ export class Engine {
     });
     this.scene.add(this.flightPhysics.effectsGroup);
 
+    // Phase 3 Air-to-Air Combat: Supersonic AI Bandits & GC-Pooled Weapons/VFX
+    this.enemyManager = new EnemyManager({
+      onSonicBoom: (banditPos, listenerPos, intensity) => {
+        this.jetAudio.triggerSonicBoom(banditPos, listenerPos, intensity);
+      },
+      onLaunchEnemyMissile: (origin, vel, dir) => {
+        this.weaponsSystem.spawnEnemyMissile(origin, vel, dir);
+      },
+      onBanditDamaged: (hitPos, vel) => {
+        this.weaponsSystem.spawnHitSparks(hitPos, vel);
+      },
+      onBanditDestroyed: (pos) => {
+        this.weaponsSystem.spawnExplosion(pos, 1.0);
+        this.jetAudio.playExplosion(pos, this.camera.position, 1.0);
+      },
+      onEmitSmoke: (pos, vel, dark) => {
+        this.weaponsSystem.emitSmokePuff(pos, vel, dark);
+      },
+    });
+    this.scene.add(this.enemyManager.group);
+
+    this.weaponsSystem = new WeaponsSystem({
+      onGunShake: (amt) => {
+        this.flightPhysics.applyExternalShake(amt);
+      },
+      onMissileLaunch: (kind) => {
+        this.jetAudio.playMissileLaunch(kind);
+        this.flightPhysics.applyExternalShake(0.32);
+      },
+      onFlarePop: () => {
+        this.jetAudio.playFlarePop();
+      },
+      onWeaponSwitch: () => {
+        this.jetAudio.playWeaponSelectClick();
+      },
+      onPlayerDamaged: (_dmg, fatal, impactPos) => {
+        this.weaponsSystem.spawnExplosion(impactPos, fatal ? 1.1 : 0.55);
+        this.jetAudio.playExplosion(impactPos, this.camera.position, 1.25);
+        if (fatal) {
+          this.flightPhysics.triggerCombatCrash();
+        } else {
+          this.flightPhysics.applyExternalShake(1.15);
+        }
+      },
+      onToggleOrSpawnWave: () => {
+        this.toggleBandits();
+      },
+    });
+    this.scene.add(this.weaponsSystem.group);
+
     this.cockpit = new Cockpit();
     this.scene.add(this.cockpit.group);
+
+    // Exclude heavy combat VFX, rain curtains, 3D cockpit & deck steam from the 256px Water reflection pass
+    this.ocean.setReflectionExcludedObjects([
+      this.weaponsSystem.group,
+      this.atmosphere.getRainGroup(),
+      this.cockpit.group,
+      this.flightPhysics.effectsGroup,
+    ]);
 
     this.flightHud = new FlightHud(hudRoot, {
       onToggleInvertPitch: () => this.toggleInvertPitch(),
@@ -241,12 +310,16 @@ export class Engine {
     this.setWeather('NOON');
     this.setSeaState('MOD');
 
-    // Sync initial aircraft placement on Catapult 1 before setting initial camera
+    // Sync initial aircraft & cockpit placement on Catapult 1 before setting initial camera
     this.flightPhysics.update(0.016, this.carrierMotionGroup);
     this.syncPlayerTransform();
+    this.cockpit.syncTransform(this.flightPhysics.position, this.flightPhysics.quaternion);
     this.setCameraMode('COCKPIT');
 
-    // Pre-warm Mach vapor cone, afterburner plumes, rain curtains & night sky shaders once
+    // Boot in peaceful FREE FLIGHT mode (0 bandits; toggle via [K] or top-left UI button)
+    this.tmpCarrierPos.set(0, this.carrier.getDeckHeight() + 2, 0);
+
+    // Pre-warm Mach vapor cone, afterburner plumes, rain curtains, combat VFX & night sky shaders once
     this.prewarmShaders();
 
     // Bind 360° mouse free-look, pointer-lock, double-click recenter & wheel throttle
@@ -268,6 +341,7 @@ export class Engine {
   }
 
   public getTelemetrySnapshot(): TelemetrySnapshot {
+    const c = this.weaponsSystem.getSnapshot();
     return {
       fps: this.currentFps,
       frameTimeMs: this.currentFrameMs,
@@ -282,6 +356,13 @@ export class Engine {
       assetErrors: this.registry.getErrors(),
       audio: this.stormAudio.getSnapshot(),
       flight: this.flightPhysics.getSnapshot(),
+      combat: {
+        weaponMode: c.weaponMode,
+        splashCount: c.splashCount,
+        waveNumber: c.waveNumber,
+        aliveBandits: c.aliveBandits,
+        combatEnabled: c.combatEnabled,
+      },
     };
   }
 
@@ -431,6 +512,16 @@ export class Engine {
     this.emitTelemetryNow();
   }
 
+  public toggleBandits(): boolean {
+    this.tmpCarrierPos
+      .set(0, this.carrier.getDeckHeight() + 2, 0)
+      .applyMatrix4(this.carrierMotionGroup.matrixWorld);
+    const enabled = this.enemyManager.toggleCombat(this.tmpCarrierPos);
+    this.weaponsSystem.setCombatMode(enabled);
+    this.emitTelemetryNow();
+    return enabled;
+  }
+
   public triggerLightningTest(): void {
     if (this.atmosphere.isStormy()) {
       this.atmosphere.triggerLightningStrike();
@@ -445,6 +536,8 @@ export class Engine {
     this.resizeObserver?.disconnect();
     this.controls.dispose();
     this.flightPhysics.dispose();
+    this.weaponsSystem.dispose();
+    this.enemyManager.dispose();
     this.cockpit.dispose();
     this.flightHud.dispose();
     this.atmosphere.dispose();
@@ -601,8 +694,12 @@ export class Engine {
     this.cockpit.setVisible(true);
     this.hornetFleet.setPrewarmState(true);
     this.atmosphere.setPrewarmState(true);
+    this.enemyManager.setPrewarmState(true);
+    this.weaponsSystem.setPrewarmState(true);
     this.scene.updateMatrixWorld(true);
     this.renderer.compile(this.scene, this.camera);
+    this.weaponsSystem.setPrewarmState(false);
+    this.enemyManager.setPrewarmState(false);
     this.atmosphere.setPrewarmState(false);
     this.hornetFleet.setPrewarmState(false);
     this.cockpit.setVisible(prevCockpitVis);
@@ -844,18 +941,11 @@ export class Engine {
                   ? 0.35
                   : 0.0;
 
-      // 3. Update carrier radar, deck crew, parked Hornet lights, & 3D Cockpit before camera
+      // 3. Update carrier radar, deck crew, parked Hornet lights & lock cockpit transform BEFORE camera
       this.carrier.update(delta, this.elapsed);
       this.hornetFleet.update(this.elapsed, darkFactor, weather);
       this.deckCrew.update(delta, this.elapsed, darkFactor);
-      this.cockpit.update(
-        delta,
-        this.elapsed,
-        this.flightPhysics.position,
-        this.flightPhysics.quaternion,
-        flight,
-        darkFactor
-      );
+      this.cockpit.syncTransform(this.flightPhysics.position, this.flightPhysics.quaternion);
 
       // 4. Update active camera mode (Cockpit / Chase / Orbit / Pri-Fly Tower)
       this.updateActiveCamera(delta, flight);
@@ -880,13 +970,54 @@ export class Engine {
         lightningFlash
       );
 
-      // 7. Compute aiming-ready world ray & off-boresight angle for JHMCS / Phase 3 weapons
+      // 7. Compute aiming-ready world ray & off-boresight angle for JHMCS / AIM-9X
       this.camera.getWorldDirection(this.aimDirectionWorld).normalize();
       this.flightPhysics.getForwardVector(this.tmpFwd);
       this.offBoresightDeg =
         Math.acos(THREE.MathUtils.clamp(this.aimDirectionWorld.dot(this.tmpFwd), -1, 1)) *
         RAD_TO_DEG;
       this.isOffBoresight = this.cameraMode === 'COCKPIT' && this.offBoresightDeg > 14.0;
+
+      // 7b. Carrier world center + Phase 3 Supersonic AI Bandits & Weapons/VFX update
+      this.tmpCarrierPos
+        .set(0, this.carrier.getDeckHeight() + 2, 0)
+        .applyMatrix4(this.carrierMotionGroup.matrixWorld);
+
+      this.enemyManager.update(
+        delta,
+        this.elapsed,
+        this.flightPhysics.position,
+        flight.phase,
+        flight.onDeck,
+        this.tmpCarrierPos,
+        this.camera.position,
+        this.weaponsSystem.getActiveEnemyMissileCount(),
+        darkFactor,
+        this.weaponsSystem.getLockedBanditId()
+      );
+      this.weaponsSystem.update(
+        delta,
+        this.elapsed,
+        flight.phase,
+        this.flightPhysics.position,
+        this.flightPhysics.quaternion,
+        this.tmpFwd,
+        this.flightPhysics.velocity,
+        this.aimDirectionWorld,
+        this.camera.position,
+        this.enemyManager
+      );
+      const combat = this.weaponsSystem.getSnapshot();
+
+      // 7c. Update 3D Cockpit avionics/HOTAS/MFDs with latest combat snapshot (transform already locked!)
+      this.cockpit.updateAvionics(
+        delta,
+        this.elapsed,
+        this.flightPhysics.position,
+        flight,
+        darkFactor,
+        combat
+      );
 
       // 8. Physical Supersonic Mach-Cone Acoustics (Cockpit silence, Chase 360° cone crossing, Pri-Fly flyby boom)
       if (this.machConeBoomCooldown > 0) {
@@ -897,12 +1028,10 @@ export class Engine {
       let aheadOfMachCone = false;
 
       if (flight.phase !== 'CRASHED' && flight.machNumber >= 1.0) {
-        // Cockpit [1]: muffled internal airframe shock thump when punching past Mach 1.0
         if (this.cameraMode === 'COCKPIT' && flight.justBrokeMach1) {
           this.jetAudio.playCockpitTransonicThump();
         }
 
-        // Physical Mach cone half-angle μ = arcsin(1 / M) trailing behind the nose radome
         const speedSq = this.flightPhysics.velocity.lengthSq();
         if (speedSq > 2500) {
           this.tmpVelDir.copy(this.flightPhysics.velocity).normalize();
@@ -922,7 +1051,6 @@ export class Engine {
         }
 
         if (this.cameraMode === 'CHASE') {
-          // Orbiting Chase camera back across the Mach cone into the wake triggers a crisp sonic boom!
           if (
             this.prevChaseAheadOfMachCone &&
             !aheadOfMachCone &&
@@ -934,7 +1062,6 @@ export class Engine {
           this.prevChaseAheadOfMachCone = aheadOfMachCone;
           this.prevTowerAheadOfMachCone = false;
         } else if (this.cameraMode === 'TOWER') {
-          // Supersonic carrier flyby: Mach cone sweeping across Pri-Fly tower triggers medium-low boom
           if (
             this.prevTowerAheadOfMachCone &&
             !aheadOfMachCone &&
@@ -956,18 +1083,16 @@ export class Engine {
       }
 
       this.jetAudio.update(delta, flight, this.cameraMode, camDistToJet, aheadOfMachCone);
+      this.jetAudio.updateCombatAudio(delta, combat, flight);
 
       // 9. Direct Three.js render pass — zero post-processing or bloom blowouts
       this.renderer.render(this.scene, this.camera);
 
-      // 10. Render crisp 2D Phosphor-Green Collimated HUD + Off-Boresight JHMCS + Canopy Storm Rain
+      // 10. Render crisp 2D Phosphor-Green Collimated HUD + Off-Boresight JHMCS + Combat Symbology
       const glassRect =
         this.cameraMode === 'COCKPIT'
           ? this.cockpit.projectHudGlassRect(this.camera, this.viewportW, this.viewportH)
           : null;
-      this.tmpCarrierPos
-        .set(0, this.carrier.getDeckHeight() + 2, 0)
-        .applyMatrix4(this.carrierMotionGroup.matrixWorld);
 
       const lookHeadingDeg =
         (((Math.atan2(this.aimDirectionWorld.x, -this.aimDirectionWorld.z) * RAD_TO_DEG) % 360) +
@@ -994,7 +1119,8 @@ export class Engine {
         glassRect,
         this.elapsed,
         this.flightPhysics.getLaunchBlockedTimer(),
-        this.hudLookCtx
+        this.hudLookCtx,
+        combat
       );
 
       // 11. Track smoothed FPS & emit telemetry ~4 times per second

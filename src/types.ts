@@ -41,13 +41,94 @@ export interface FlightStateSnapshot {
   onDeck: boolean;
   catProgress: number;
   trappedWire: number | null;
-  crashReason: 'WATER' | 'DECK' | null;
+  crashReason: 'WATER' | 'DECK' | 'MISSILE' | null;
   bolterTimer: number;
   carrierDistanceNm: number;
   carrierBearingDeg: number;
   pitchInput: number;
   rollInput: number;
   yawInput: number;
+}
+
+export type WeaponMode = 'GUN' | 'AIM-9X' | 'AIM-120';
+
+export interface Vec3Like {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface RadarBanditBlip {
+  id: number;
+  active: boolean;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  headingDeg: number;
+  altitudeFt: number;
+  speedMps: number;
+  hp: number;
+  maxHp: number;
+  locked: boolean;
+  isFiring: boolean;
+}
+
+export interface RadarMissileBlip {
+  active: boolean;
+  friendly: boolean;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+}
+
+export interface CombatHudSnapshot {
+  weaponMode: WeaponMode;
+  gunAmmo: number;
+  maxGunAmmo: number;
+  aim9xAmmo: number;
+  maxAim9xAmmo: number;
+  aim120Ammo: number;
+  maxAim120Ammo: number;
+  flares: number;
+  maxFlares: number;
+  flareCooldown: number;
+  splashCount: number;
+  waveNumber: number;
+  aliveBandits: number;
+  combatEnabled: boolean;
+  infiniteAmmo: boolean;
+  waveBannerText: string | null;
+  waveBannerTimer: number;
+  playerHp: number;
+  damageFlashTimer: number;
+  vulcanFiring: boolean;
+  lockedBanditId: number | null;
+  lockedPos: Vec3Like;
+  lockedVel: Vec3Like;
+  lockedDistanceM: number;
+  lockedDistanceNm: number;
+  lockedClosureKts: number;
+  lockedOffBoresightDeg: number;
+  lockedInRange: boolean;
+  shootCue: boolean;
+  irSeekerActive: boolean;
+  irSeekerLocked: boolean;
+  irGimbalLimited: boolean;
+  irSeekerWorldDir: Vec3Like;
+  eegsValid: boolean;
+  eegsLeadPos: Vec3Like;
+  missileWarning: boolean;
+  nearestThreatDistM: number;
+  nearestThreatPos: Vec3Like;
+  rwrLockedByEnemy: boolean;
+  bandits: readonly RadarBanditBlip[];
+  missiles: readonly RadarMissileBlip[];
 }
 
 export type DropInAssetKey =
@@ -85,6 +166,13 @@ export interface TelemetrySnapshot {
   assetErrors: DropInAssetErrorMap;
   audio: AudioStateSnapshot;
   flight: FlightStateSnapshot;
+  combat?: {
+    weaponMode: WeaponMode;
+    splashCount: number;
+    waveNumber: number;
+    aliveBandits: number;
+    combatEnabled: boolean;
+  };
 }
 
 export const STORAGE_KEYS = {

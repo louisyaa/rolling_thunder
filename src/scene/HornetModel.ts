@@ -143,13 +143,9 @@ export class HornetFleet {
 
   // Cockpit clipping plane & player-only material/visibility tracking
   private inCockpitView = false;
-  private readonly cockpitClipPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 3.3);
-  private readonly cockpitClipLocalNormal = new THREE.Vector3(0, 0, 1);
-  private readonly cockpitClipCutPoint = new THREE.Vector3(0, 0, -3.3);
-  private readonly cockpitClipOpenPoint = new THREE.Vector3(0, 0, -25.0);
-  private readonly tmpClipNormal = new THREE.Vector3();
-  private readonly tmpClipPoint = new THREE.Vector3();
-  private readonly tmpClipQuat = new THREE.Quaternion();
+  private readonly cockpitClipPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 2.6);
+  private readonly cockpitClipLocalPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 2.6);
+  private readonly cockpitOpenLocalPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 25.0);
   private readonly playerCockpitHiddenMeshes: THREE.Object3D[] = [];
   private readonly playerClonedMaterials: THREE.Material[] = [];
   private readonly prewarmSavedVisibility: Array<{ obj: THREE.Object3D; visible: boolean }> = [];
@@ -262,15 +258,11 @@ export class HornetFleet {
    * Updates the player-only world-space clipping plane (zero heap allocations).
    */
   public updateCockpitClipPlane(): void {
-    this.playerFlipPivot.updateWorldMatrix(true, false);
-    this.playerFlipPivot.getWorldQuaternion(this.tmpClipQuat);
-    this.tmpClipNormal
-      .copy(this.cockpitClipLocalNormal)
-      .applyQuaternion(this.tmpClipQuat)
-      .normalize();
-    const refPt = this.inCockpitView ? this.cockpitClipCutPoint : this.cockpitClipOpenPoint;
-    this.tmpClipPoint.copy(refPt).applyMatrix4(this.playerFlipPivot.matrixWorld);
-    this.cockpitClipPlane.setFromNormalAndCoplanarPoint(this.tmpClipNormal, this.tmpClipPoint);
+    this.playerGroup.updateMatrixWorld(true);
+    const localPlane = this.inCockpitView
+      ? this.cockpitClipLocalPlane
+      : this.cockpitOpenLocalPlane;
+    this.cockpitClipPlane.copy(localPlane).applyMatrix4(this.playerGroup.matrixWorld);
   }
 
   /**

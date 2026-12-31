@@ -66,7 +66,7 @@ body,
   position: fixed;
   top: var(--hud-pad);
   left: var(--hud-pad);
-  max-width: min(476px, calc(100vw - 24px));
+  max-width: min(585px, calc(100vw - 24px));
   padding: 9px 11px;
   display: flex;
   flex-direction: column;
@@ -200,6 +200,30 @@ body,
   border-color: rgba(148, 179, 209, 0.22);
   background: rgba(15, 23, 34, 0.65);
   color: var(--text-muted);
+}
+
+.rt-btn-bandits-off {
+  border-color: rgba(148, 179, 209, 0.28);
+  background: rgba(20, 31, 46, 0.76);
+  color: #9fb4ca;
+}
+
+.rt-btn-bandits-off:hover {
+  border-color: rgba(245, 158, 11, 0.65);
+  color: #fde68a;
+}
+
+.rt-btn-bandits-on {
+  border-color: rgba(251, 113, 133, 0.88);
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.26), rgba(239, 68, 68, 0.28));
+  color: #fde68a;
+  box-shadow: 0 0 12px rgba(245, 158, 11, 0.36), inset 0 0 8px rgba(239, 68, 68, 0.25);
+}
+
+.rt-btn-bandits-on:hover {
+  border-color: #fb7185;
+  color: #fef3c7;
+  box-shadow: 0 0 16px rgba(245, 158, 11, 0.5), inset 0 0 10px rgba(239, 68, 68, 0.32);
 }
 
 /* Top-right [F3] Telemetry & Drop-In Assets panel */
@@ -408,6 +432,8 @@ body,
   gap: 7px;
   padding-top: 4px;
   border-top: 1px solid rgba(43, 255, 110, 0.18);
+  max-height: calc(100vh - 76px);
+  overflow-y: auto;
 }
 
 .rt-controls-body.is-collapsed {
