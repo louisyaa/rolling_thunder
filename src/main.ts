@@ -49,21 +49,43 @@ function showFatalErrorOverlay(title: string, err: unknown): void {
   }
 }
 
-window.addEventListener('error', (event) => {
+const handleWindowError = (event: ErrorEvent): void => {
   console.error('[RollingThunder] Uncaught window error:', event.error ?? event.message);
   showFatalErrorOverlay(
     'RUNTIME ERROR',
     event.error ?? `${event.message} (${event.filename}:${event.lineno}:${event.colno})`
   );
-});
+};
 
-window.addEventListener('unhandledrejection', (event) => {
+const handleUnhandledRejection = (event: PromiseRejectionEvent): void => {
   console.error('[RollingThunder] Unhandled promise rejection:', event.reason);
   showFatalErrorOverlay('UNHANDLED PROMISE REJECTION', event.reason);
-});
+};
+
+window.addEventListener('error', handleWindowError);
+window.addEventListener('unhandledrejection', handleUnhandledRejection);
 
 let engine: Engine | null = null;
 let overlay: Overlay | null = null;
+let tornDown = false;
+
+function teardownApp(): void {
+  if (tornDown) return;
+  tornDown = true;
+  window.removeEventListener('error', handleWindowError);
+  window.removeEventListener('unhandledrejection', handleUnhandledRejection);
+  window.removeEventListener('pagehide', handlePageHide);
+  overlay?.dispose();
+  engine?.dispose();
+  overlay = null;
+  engine = null;
+}
+
+const handlePageHide = (): void => {
+  teardownApp();
+};
+
+window.addEventListener('pagehide', handlePageHide);
 
 try {
   const canvas = document.getElementById('scene-canvas') as HTMLCanvasElement | null;
@@ -73,7 +95,7 @@ try {
     throw new Error('Rolling Thunder failed to mount: missing #scene-canvas or #hud-root');
   }
 
-  engine = new Engine(canvas);
+  engine = new Engine(canvas, hudRoot);
   overlay = new Overlay(hudRoot, engine);
 } catch (err) {
   console.error('[RollingThunder] Fatal initialization error:', err);
@@ -82,7 +104,6 @@ try {
 
 if (import.meta.hot) {
   import.meta.hot.dispose(() => {
-    overlay?.dispose();
-    engine?.dispose();
+    teardownApp();
   });
 }

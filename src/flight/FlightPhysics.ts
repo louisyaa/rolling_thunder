@@ -1,0 +1,1451 @@
+import * as THREE from 'three';
+import {
+  ANGLED_DECK_ORIGIN_X,
+  ANGLED_DECK_ORIGIN_Z,
+  ANGLED_DECK_YAW_RAD,
+  ARRESTING_WIRE_LOCAL_Z,
+  CARRIER_DECK_HEIGHT,
+  CAT1_SHUTTLE_START_Z,
+  CAT1_START_Z,
+  CAT1_X,
+  type Carrier,
+} from '../scene/Carrier';
+import type { FlightPhase, FlightStateSnapshot } from '../types';
+
+export interface FlightEventCallbacks {
+  onCatapultLaunch?: () => void;
+  onMechanicalToggle?: (kind: 'gear' | 'flaps' | 'hook' | 'brake', active: boolean) => void;
+  onWireTrap?: (wireNumber: number) => void;
+  onBolter?: () => void;
+  onCrash?: (reason: 'WATER' | 'DECK') => void;
+  onReset?: () => void;
+}
+
+interface PuffParticle {
+  active: boolean;
+  age: number;
+  life: number;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  sizeStart: number;
+  sizeEnd: number;
+}
+
+// Physical constants — F/A-18E Super Hornet
+const MASS_KG = 21300;
+const WING_AREA_M2 = 46.45;
+const GRAVITY = 9.81;
+const ASPECT_RATIO = 4.0;
+const OSWALD_E = 0.8;
+const THRUST_IDLE_N = 8500;
+const THRUST_MIL_N = 116000; // Twin F414 MIL
+const THRUST_AB_N = 198000; // Twin F414 Full Afterburner
+
+const CAT_DURATION_SEC = 2.3;
+const CAT_STROKE_M = 64.5; // Cat 1 start (-103.5) -> bow edge (-168.0)
+
+const MPS_TO_KTS = 1.943844;
+const M_TO_FT = 3.28084;
+const M_TO_NM = 1 / 1852;
+const MPS_TO_FPM = 196.8504;
+const RAD_TO_DEG = 180 / Math.PI;
+const DEG_TO_RAD = Math.PI / 180;
+
+const LOCAL_FWD = new THREE.Vector3(0, 0, -1);
+const LOCAL_UP = new THREE.Vector3(0, 1, 0);
+const LOCAL_RIGHT = new THREE.Vector3(1, 0, 0);
+const WORLD_UP = new THREE.Vector3(0, 1, 0);
+
+/**
+ * Complete F/A-18E Super Hornet flight dynamics, Catapult 1 steam launch state machine,
+ * deck collision, 4-wire arresting hook recovery, steam trail particles, and water splash.
+ */
+export class FlightPhysics {
+  public readonly position = new THREE.Vector3(CAT1_X, CARRIER_DECK_HEIGHT, CAT1_START_Z);
+  public readonly velocity = new THREE.Vector3();
+  public readonly quaternion = new THREE.Quaternion();
+  public readonly effectsGroup = new THREE.Group();
+
+  private readonly carrier: Carrier;
+  private readonly callbacks: FlightEventCallbacks;
+
+  // Input state
+  private readonly heldKeys = new Set<string>();
+  private invertPitch = false;
+  private smoothPitchInput = 0;
+  private smoothRollInput = 0;
+  private smoothYawInput = 0;
+
+  // Flight state machine
+  private phase: FlightPhase = 'DECK_READY';
+  private throttle = 0.0;
+  private milDetentHold = 0;
+  private milDetentCleared = false;
+  private rpm = 0.16; // Idle N2 core speed
+  private fuelPct = 86.0;
+  private gearDown = true;
+  private gearProgress = 1.0; // 0 = retracted, 1 = down & locked (1.8s hydraulic transit)
+  private flapsDown = true;
+  private hookDown = false;
+  private airbrake = false;
+  private onDeck = true;
+  private stallWarning = false;
+
+  // Catapult / Trap / Crash sub-state
+  private catTimer = 0;
+  private catProgress = 0;
+  private launchBlockedTimer = 0;
+  private trappedWire: number | null = null;
+  private trapSpeedMps = 0;
+  private trapLocalPos = new THREE.Vector3();
+  private trapLocalYaw = 0;
+  private trapElapsed = 0;
+  private crashReason: 'WATER' | 'DECK' | null = null;
+  private bolterTimer = 0;
+  private prevAngledHookZ: number | null = null;
+
+  // Smoothed aerodynamic telemetry
+  private aoaDeg = 0;
+  private gLoad = 1.0;
+  private pitchDeg = 0;
+  private rollDeg = 0;
+  private headingDeg = 0;
+  private airspeedKts = 0;
+  private mach = 0;
+  private prevMach = 0;
+  private transonicFactor = 0;
+  private justBrokeMach1 = false;
+  private machBreakCooldown = 0;
+  private altitudeFt = CARRIER_DECK_HEIGHT * M_TO_FT;
+  private radarAltFt = 0;
+  private verticalSpeedFpm = 0;
+  private carrierDistanceNm = 0;
+  private carrierBearingDeg = 0;
+  private deckClearanceM = 0;
+
+  // Camera feedback signals
+  private cameraGOffset = 0;
+  private cameraShakeIntensity = 0;
+
+  // Particle pools (1 draw call each: catapult steam + ocean splash)
+  private readonly steamPool: PuffParticle[] = [];
+  private readonly steamPositions: Float32Array;
+  private readonly steamAlphas: Float32Array;
+  private readonly steamSizes: Float32Array;
+  private readonly steamGeo: THREE.BufferGeometry;
+  private steamEmitAccum = 0;
+
+  private readonly splashPool: PuffParticle[] = [];
+  private readonly splashPositions: Float32Array;
+  private readonly splashAlphas: Float32Array;
+  private readonly splashSizes: Float32Array;
+  private readonly splashGeo: THREE.BufferGeometry;
+
+  // Scratch math objects (zero per-frame heap allocations)
+  private readonly tmpInvMat4 = new THREE.Matrix4();
+  private readonly tmpQuat = new THREE.Quaternion();
+  private readonly tmpQuat2 = new THREE.Quaternion();
+  private readonly tmpVecA = new THREE.Vector3();
+  private readonly tmpVecB = new THREE.Vector3();
+  private readonly tmpVecC = new THREE.Vector3();
+  private readonly tmpFwd = new THREE.Vector3();
+  private readonly tmpUp = new THREE.Vector3();
+  private readonly tmpRight = new THREE.Vector3();
+  private readonly tmpPuffPos = new THREE.Vector3();
+  private readonly tmpPuffVel = new THREE.Vector3();
+  private readonly liveSnapshot: FlightStateSnapshot = {
+    phase: 'DECK_READY',
+    airspeedKts: 0,
+    mach: 0,
+    machNumber: 0,
+    transonicFactor: 0,
+    justBrokeMach1: false,
+    altitudeFt: CARRIER_DECK_HEIGHT * M_TO_FT,
+    radarAltFt: 0,
+    headingDeg: 0,
+    pitchDeg: 0,
+    rollDeg: 0,
+    aoaDeg: 0,
+    gLoad: 1.0,
+    verticalSpeedFpm: 0,
+    throttle: 0,
+    rpm: 0.16,
+    afterburner: false,
+    fuelPct: 86.0,
+    gearDown: true,
+    gearProgress: 1.0,
+    gearTransit: false,
+    flapsDown: true,
+    hookDown: false,
+    airbrake: false,
+    invertPitch: false,
+    stallWarning: false,
+    onDeck: true,
+    catProgress: 0,
+    trappedWire: null,
+    crashReason: null,
+    bolterTimer: 0,
+    carrierDistanceNm: 0,
+    carrierBearingDeg: 0,
+    pitchInput: 0,
+    rollInput: 0,
+    yawInput: 0,
+  };
+
+  constructor(carrier: Carrier, callbacks: FlightEventCallbacks = {}) {
+    this.carrier = carrier;
+    this.callbacks = callbacks;
+
+    // Initialize steam particle pool (180 soft billowing puffs, 1 draw call)
+    const steamCount = 180;
+    this.steamPositions = new Float32Array(steamCount * 3);
+    this.steamAlphas = new Float32Array(steamCount);
+    this.steamSizes = new Float32Array(steamCount);
+    for (let i = 0; i < steamCount; i++) {
+      this.steamPool.push({
+        active: false,
+        age: 0,
+        life: 1,
+        pos: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        sizeStart: 2,
+        sizeEnd: 10,
+      });
+    }
+    this.steamGeo = this.createParticlePoints(
+      this.steamPositions,
+      this.steamAlphas,
+      this.steamSizes,
+      0xedf4fc,
+      0.52
+    );
+
+    // Initialize ocean splash pool (120 water spray plumes, 1 draw call)
+    const splashCount = 120;
+    this.splashPositions = new Float32Array(splashCount * 3);
+    this.splashAlphas = new Float32Array(splashCount);
+    this.splashSizes = new Float32Array(splashCount);
+    for (let i = 0; i < splashCount; i++) {
+      this.splashPool.push({
+        active: false,
+        age: 0,
+        life: 1,
+        pos: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        sizeStart: 4,
+        sizeEnd: 18,
+      });
+    }
+    this.splashGeo = this.createParticlePoints(
+      this.splashPositions,
+      this.splashAlphas,
+      this.splashSizes,
+      0xf2f8ff,
+      0.78
+    );
+
+    this.bindInput();
+  }
+
+  public dispose(): void {
+    window.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keyup', this.handleKeyUp);
+    window.removeEventListener('blur', this.handleWindowBlur);
+    window.removeEventListener('pointerdown', this.handlePointerSync);
+    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    this.steamGeo.dispose();
+    this.splashGeo.dispose();
+  }
+
+  public getPhase(): FlightPhase {
+    return this.phase;
+  }
+
+  public getDeckClearanceMeters(): number {
+    return this.deckClearanceM;
+  }
+
+  public getCameraGOffset(): number {
+    return this.cameraGOffset;
+  }
+
+  public getCameraShakeIntensity(): number {
+    return this.cameraShakeIntensity;
+  }
+
+  public getLaunchBlockedTimer(): number {
+    return this.launchBlockedTimer;
+  }
+
+  public getForwardVector(out: THREE.Vector3): THREE.Vector3 {
+    return out.copy(LOCAL_FWD).applyQuaternion(this.quaternion).normalize();
+  }
+
+  public getUpVector(out: THREE.Vector3): THREE.Vector3 {
+    return out.copy(LOCAL_UP).applyQuaternion(this.quaternion).normalize();
+  }
+
+  public getRightVector(out: THREE.Vector3): THREE.Vector3 {
+    return out.copy(LOCAL_RIGHT).applyQuaternion(this.quaternion).normalize();
+  }
+
+  public isInvertPitch(): boolean {
+    return this.invertPitch;
+  }
+
+  public toggleInvertPitch(): boolean {
+    this.invertPitch = !this.invertPitch;
+    return this.invertPitch;
+  }
+
+  public toggleGear(): void {
+    if (this.phase === 'DECK_READY' || this.phase === 'CAT_LAUNCH' || this.phase === 'TRAPPED') {
+      return; // Safety weight-on-wheels interlock on deck/catapult
+    }
+    if (this.onDeck) return;
+    this.gearDown = !this.gearDown;
+    this.callbacks.onMechanicalToggle?.('gear', this.gearDown);
+  }
+
+  public toggleFlaps(): void {
+    this.flapsDown = !this.flapsDown;
+    this.callbacks.onMechanicalToggle?.('flaps', this.flapsDown);
+  }
+
+  public toggleHook(): void {
+    if (this.phase === 'TRAPPED') return;
+    this.hookDown = !this.hookDown;
+    this.callbacks.onMechanicalToggle?.('hook', this.hookDown);
+  }
+
+  public toggleAirbrake(): void {
+    this.airbrake = !this.airbrake;
+    this.callbacks.onMechanicalToggle?.('brake', this.airbrake);
+  }
+
+  public setThrottlePreset(level: 'IDLE' | 'MIL' | 'AB'): void {
+    if (this.phase === 'CRASHED') return;
+    this.throttle = level === 'IDLE' ? 0.0 : level === 'MIL' ? 0.84 : 1.0;
+    this.milDetentHold = 0;
+    this.milDetentCleared = this.throttle > 0.84;
+  }
+
+  /**
+   * Adjusts throttle smoothly by a fixed fractional step (e.g. ±0.05 for mouse wheel).
+   */
+  public adjustThrottleByStep(deltaStep: number): void {
+    if (this.phase === 'CRASHED' || this.phase === 'CAT_LAUNCH' || this.phase === 'TRAPPED') {
+      return;
+    }
+    const next = Math.round((this.throttle + deltaStep) * 100) / 100;
+    this.throttle = THREE.MathUtils.clamp(next, 0, 1);
+    this.milDetentHold = 0;
+    this.milDetentCleared = this.throttle > 0.84;
+  }
+
+  public triggerLaunch(): boolean {
+    if (this.phase !== 'DECK_READY') return false;
+    if (this.throttle < 0.85) {
+      this.launchBlockedTimer = 2.2;
+      return false;
+    }
+    this.phase = 'CAT_LAUNCH';
+    this.catTimer = 0;
+    this.catProgress = 0;
+    this.launchBlockedTimer = 0;
+    this.airbrake = false;
+    this.callbacks.onCatapultLaunch?.();
+    return true;
+  }
+
+  public resetToCat1(): void {
+    this.phase = 'DECK_READY';
+    this.throttle = 0.0;
+    this.milDetentHold = 0;
+    this.milDetentCleared = false;
+    this.rpm = 0.16;
+    this.fuelPct = 86.0;
+    this.gearDown = true;
+    this.gearProgress = 1.0;
+    this.flapsDown = true;
+    this.hookDown = false;
+    this.airbrake = false;
+    this.onDeck = true;
+    this.stallWarning = false;
+    this.catTimer = 0;
+    this.catProgress = 0;
+    this.launchBlockedTimer = 0;
+    this.trappedWire = null;
+    this.trapSpeedMps = 0;
+    this.trapElapsed = 0;
+    this.crashReason = null;
+    this.bolterTimer = 0;
+    this.prevAngledHookZ = null;
+    this.velocity.set(0, 0, 0);
+    this.aoaDeg = 0;
+    this.gLoad = 1.0;
+    this.mach = 0;
+    this.prevMach = 0;
+    this.transonicFactor = 0;
+    this.justBrokeMach1 = false;
+    this.machBreakCooldown = 0;
+    this.cameraGOffset = 0;
+    this.cameraShakeIntensity = 0;
+    this.carrier.setCat1ShuttleZ(CAT1_SHUTTLE_START_Z);
+    this.clearParticles(this.splashPool, this.splashAlphas, this.splashGeo);
+    this.callbacks.onReset?.();
+  }
+
+  public getSnapshot(): FlightStateSnapshot {
+    const s = this.liveSnapshot;
+    s.phase = this.phase;
+    s.airspeedKts = this.airspeedKts;
+    s.mach = this.mach;
+    s.machNumber = this.mach;
+    s.transonicFactor = this.transonicFactor;
+    s.justBrokeMach1 = this.justBrokeMach1;
+    s.altitudeFt = this.altitudeFt;
+    s.radarAltFt = this.radarAltFt;
+    s.headingDeg = this.headingDeg;
+    s.pitchDeg = this.pitchDeg;
+    s.rollDeg = this.rollDeg;
+    s.aoaDeg = this.aoaDeg;
+    s.gLoad = this.gLoad;
+    s.verticalSpeedFpm = this.verticalSpeedFpm;
+    s.throttle = this.throttle;
+    s.rpm = this.rpm;
+    s.afterburner = this.throttle >= 0.85 && this.phase !== 'CRASHED';
+    s.fuelPct = this.fuelPct;
+    s.gearDown = this.gearDown;
+    s.gearProgress = this.gearProgress;
+    s.gearTransit = this.gearProgress > 0.01 && this.gearProgress < 0.99;
+    s.flapsDown = this.flapsDown;
+    s.hookDown = this.hookDown;
+    s.airbrake = this.airbrake;
+    s.invertPitch = this.invertPitch;
+    s.stallWarning = this.stallWarning;
+    s.onDeck = this.onDeck;
+    s.catProgress = this.catProgress;
+    s.trappedWire = this.trappedWire;
+    s.crashReason = this.crashReason;
+    s.bolterTimer = this.bolterTimer;
+    s.carrierDistanceNm = this.carrierDistanceNm;
+    s.carrierBearingDeg = this.carrierBearingDeg;
+    s.pitchInput = this.smoothPitchInput;
+    s.rollInput = this.smoothRollInput;
+    s.yawInput = this.smoothYawInput;
+    return s;
+  }
+
+  /**
+   * Advances catapult launch / F/A-18E flight physics / deck landing / particle trails.
+   */
+  public update(delta: number, carrierMotionGroup: THREE.Group): void {
+    const dt = Math.min(Math.max(delta, 0.001), 0.05);
+    carrierMotionGroup.updateMatrixWorld(true);
+    const carrierMatrix = carrierMotionGroup.matrixWorld;
+    this.tmpInvMat4.copy(carrierMatrix).invert();
+
+    // Update throttle & stick filtering from held keys
+    this.updateContinuousInputs(dt);
+
+    // Smooth 1.8s hydraulic landing gear retraction / extension
+    const gearTarget = this.gearDown ? 1.0 : 0.0;
+    const gearStep = dt / 1.8;
+    if (this.gearProgress < gearTarget) {
+      this.gearProgress = Math.min(gearTarget, this.gearProgress + gearStep);
+    } else if (this.gearProgress > gearTarget) {
+      this.gearProgress = Math.max(gearTarget, this.gearProgress - gearStep);
+    }
+
+    // Smooth turbine spool response
+    const targetRpm = this.phase === 'CRASHED' ? 0 : 0.16 + this.throttle * 0.84;
+    const spoolRate = this.throttle >= 0.85 ? 2.4 : 1.5;
+    this.rpm += (targetRpm - this.rpm) * Math.min(1, dt * spoolRate);
+
+    // Fuel consumption (burn slightly faster in AB)
+    if (this.phase !== 'CRASHED') {
+      const burnPerSec = this.throttle >= 0.85 ? 0.085 : 0.012 + this.throttle * 0.025;
+      this.fuelPct = Math.max(5.0, this.fuelPct - burnPerSec * dt);
+    }
+
+    if (this.launchBlockedTimer > 0) {
+      this.launchBlockedTimer = Math.max(0, this.launchBlockedTimer - dt);
+    }
+    if (this.bolterTimer > 0) {
+      this.bolterTimer = Math.max(0, this.bolterTimer - dt);
+    }
+    if (this.machBreakCooldown > 0) {
+      this.machBreakCooldown = Math.max(0, this.machBreakCooldown - dt);
+    }
+
+    // State machine step
+    if (this.phase === 'DECK_READY') {
+      this.stepDeckReady(dt, carrierMatrix);
+    } else if (this.phase === 'CAT_LAUNCH') {
+      this.stepCatLaunch(dt, carrierMatrix);
+    } else if (this.phase === 'AIRBORNE') {
+      this.stepAirborne(dt, carrierMatrix);
+    } else if (this.phase === 'TRAPPED') {
+      this.stepTrapped(dt, carrierMatrix);
+    } else if (this.phase === 'CRASHED') {
+      this.stepCrashed(dt);
+    }
+
+    // Update telemetry & camera shake/G feedback
+    this.computeTelemetry(carrierMatrix);
+    this.updateParticlePool(dt, this.steamPool, this.steamPositions, this.steamAlphas, this.steamSizes, this.steamGeo, false);
+    this.updateParticlePool(dt, this.splashPool, this.splashPositions, this.splashAlphas, this.splashSizes, this.splashGeo, true);
+  }
+
+  private updateContinuousInputs(dt: number): void {
+    const throttleUp =
+      this.heldKeys.has('ShiftLeft') ||
+      this.heldKeys.has('ShiftRight') ||
+      this.heldKeys.has('Equal') ||
+      this.heldKeys.has('NumpadAdd');
+    const throttleDown =
+      this.heldKeys.has('ControlLeft') ||
+      this.heldKeys.has('ControlRight') ||
+      this.heldKeys.has('Minus') ||
+      this.heldKeys.has('NumpadSubtract');
+
+    const THROTTLE_RATE = 0.42; // Smooth ~2.4s 0% -> 100% proportional ramp
+    const MIL_DETENT = 0.84;
+    const MIL_PAUSE_SEC = 0.25;
+
+    if (this.phase !== 'CRASHED' && this.phase !== 'CAT_LAUNCH' && this.phase !== 'TRAPPED') {
+      if (throttleUp && !throttleDown) {
+        if (this.throttle < MIL_DETENT) {
+          const next = this.throttle + dt * THROTTLE_RATE;
+          if (next >= MIL_DETENT) {
+            // Land cleanly on 84% MIL detent first
+            this.throttle = MIL_DETENT;
+            this.milDetentHold = 0;
+            this.milDetentCleared = false;
+          } else {
+            this.throttle = next;
+          }
+        } else if (this.throttle <= MIL_DETENT + 1e-4 && !this.milDetentCleared) {
+          // Subtle 0.25s MIL Power detent pause before lighting Afterburner (85-100%)
+          this.throttle = MIL_DETENT;
+          this.milDetentHold += dt;
+          if (this.milDetentHold >= MIL_PAUSE_SEC) {
+            this.milDetentCleared = true;
+          }
+        } else {
+          this.throttle = Math.min(1.0, this.throttle + dt * THROTTLE_RATE);
+        }
+      } else if (throttleDown && !throttleUp) {
+        this.throttle = Math.max(0.0, this.throttle - dt * THROTTLE_RATE);
+        if (this.throttle <= MIL_DETENT) {
+          this.milDetentHold = 0;
+          this.milDetentCleared = false;
+        }
+      } else if (this.throttle <= MIL_DETENT + 1e-4) {
+        // Re-arm MIL detent whenever throttle-up key is released at or below MIL
+        this.milDetentHold = 0;
+        this.milDetentCleared = false;
+      }
+    }
+
+    const pullKey = this.heldKeys.has('KeyS') || this.heldKeys.has('ArrowDown');
+    const pushKey = this.heldKeys.has('KeyW') || this.heldKeys.has('ArrowUp');
+    const rawPitch = (pullKey ? 1 : 0) - (pushKey ? 1 : 0);
+    const pitchCmd = this.invertPitch ? -rawPitch : rawPitch;
+
+    const rollLeft = this.heldKeys.has('KeyA') || this.heldKeys.has('ArrowLeft');
+    const rollRight = this.heldKeys.has('KeyD') || this.heldKeys.has('ArrowRight');
+    const rollCmd = (rollRight ? 1 : 0) - (rollLeft ? 1 : 0);
+
+    const yawLeft = this.heldKeys.has('KeyQ');
+    const yawRight = this.heldKeys.has('KeyE');
+    const yawCmd = (yawRight ? 1 : 0) - (yawLeft ? 1 : 0);
+
+    const filterRate = Math.min(1, dt * 11.0);
+    this.smoothPitchInput += (pitchCmd - this.smoothPitchInput) * filterRate;
+    this.smoothRollInput += (rollCmd - this.smoothRollInput) * filterRate;
+    this.smoothYawInput += (yawCmd - this.smoothYawInput) * filterRate;
+  }
+
+  private stepDeckReady(dt: number, carrierMatrix: THREE.Matrix4): void {
+    const deckY = this.carrier.getDeckHeight();
+    this.tmpVecA.set(CAT1_X, deckY, CAT1_START_Z).applyMatrix4(carrierMatrix);
+    this.position.copy(this.tmpVecA);
+    this.quaternion.setFromRotationMatrix(carrierMatrix);
+    this.velocity.set(0, 0, 0);
+    this.onDeck = true;
+    this.stallWarning = false;
+    this.aoaDeg = 0;
+    this.gLoad = 1.0;
+    this.carrier.setCat1ShuttleZ(CAT1_SHUTTLE_START_Z);
+
+    // Subtle cockpit engine rumble when spooled up on Cat 1 (stronger in full afterburner)
+    const abBoost = this.throttle >= 0.85 ? 0.52 : this.throttle * 0.14;
+    this.cameraShakeIntensity += (abBoost - this.cameraShakeIntensity) * Math.min(1, dt * 8);
+    this.cameraGOffset += (0 - this.cameraGOffset) * Math.min(1, dt * 6);
+
+    // Subtle steam wisps rising from the Cat 1 slot as the jet spools up
+    this.steamEmitAccum += dt * (this.throttle >= 0.7 ? 16 : 6);
+    while (this.steamEmitAccum >= 1) {
+      this.steamEmitAccum -= 1;
+      const zSlot = CAT1_SHUTTLE_START_Z - Math.random() * 12;
+      this.tmpVecB.set(CAT1_X + (Math.random() - 0.5) * 1.1, deckY + 0.25, zSlot).applyMatrix4(carrierMatrix);
+      this.tmpPuffVel.set(
+        (Math.random() - 0.5) * 1.8,
+        1.4 + Math.random() * 1.4,
+        3.5 + this.throttle * 5.0
+      );
+      this.spawnPuff(
+        this.steamPool,
+        this.tmpVecB,
+        this.tmpPuffVel,
+        1.1,
+        5.5,
+        1.1 + Math.random() * 0.8
+      );
+    }
+  }
+
+  private stepCatLaunch(dt: number, carrierMatrix: THREE.Matrix4): void {
+    const deckY = this.carrier.getDeckHeight();
+    this.catTimer += dt;
+    const u = Math.min(1.0, this.catTimer / CAT_DURATION_SEC);
+    this.catProgress = u;
+
+    // Realistic 2.3s steam catapult stroke: 0 -> 155 KTS (80 m/s) over 64.5m bow track
+    const dist = CAT_STROKE_M * (0.28 * u * u + 0.72 * Math.pow(u, 3.2));
+    const speedMps = (CAT_STROKE_M / CAT_DURATION_SEC) * (0.56 * u + 2.304 * Math.pow(u, 2.2));
+    const accelMps2 =
+      (CAT_STROKE_M / (CAT_DURATION_SEC * CAT_DURATION_SEC)) * (0.56 + 5.0688 * Math.pow(u, 1.2));
+
+    const localZ = CAT1_START_Z - dist;
+    this.tmpVecA.set(CAT1_X, deckY, localZ).applyMatrix4(carrierMatrix);
+    this.position.copy(this.tmpVecA);
+
+    // Move Cat 1 shuttle right under the Hornet's nose gear down the track
+    this.carrier.setCat1ShuttleZ(CAT1_SHUTTLE_START_Z - dist);
+
+    // Carrier-aligned orientation with smooth automatic catapult nose-up trim rotation at bow edge
+    this.quaternion.setFromRotationMatrix(carrierMatrix);
+    if (u > 0.86) {
+      const rotT = (u - 0.86) / 0.14;
+      this.tmpQuat.setFromAxisAngle(LOCAL_RIGHT, rotT * 5.5 * DEG_TO_RAD);
+      this.quaternion.multiply(this.tmpQuat);
+    }
+
+    // World velocity along carrier bow (-Z)
+    this.tmpFwd.copy(LOCAL_FWD).applyQuaternion(this.quaternion).normalize();
+    this.velocity.copy(this.tmpFwd).multiplyScalar(speedMps);
+
+    this.onDeck = true;
+    this.stallWarning = false;
+    this.aoaDeg = u > 0.86 ? ((u - 0.86) / 0.14) * 5.5 : 0;
+    this.gLoad = Math.hypot(1.0, accelMps2 / GRAVITY);
+
+    // Visceral catapult G-pushback + deck-track rumble vibration
+    const targetGOffset = Math.min(0.14, (accelMps2 / GRAVITY) * 0.03);
+    this.cameraGOffset += (targetGOffset - this.cameraGOffset) * Math.min(1, dt * 10);
+    this.cameraShakeIntensity = 0.72 + u * 0.45;
+
+    // Dense white catapult steam trail particles erupting along the Cat 1 track
+    this.steamEmitAccum += dt * 78;
+    while (this.steamEmitAccum >= 1) {
+      this.steamEmitAccum -= 1;
+      const trailZ = Math.min(CAT1_SHUTTLE_START_Z, localZ - 4.0 + Math.random() * 14.0);
+      this.tmpVecB
+        .set(CAT1_X + (Math.random() - 0.5) * 1.8, deckY + 0.3, trailZ)
+        .applyMatrix4(carrierMatrix);
+      this.tmpPuffVel.set(
+        (Math.random() - 0.5) * 3.8,
+        1.8 + Math.random() * 2.8,
+        6.0 + Math.random() * 8.0
+      );
+      this.spawnPuff(
+        this.steamPool,
+        this.tmpVecB,
+        this.tmpPuffVel,
+        1.8,
+        9.5,
+        1.4 + Math.random() * 1.1
+      );
+    }
+
+    // Liftoff cleanly over the bow at 2.3s (~155 KTS)
+    if (u >= 1.0) {
+      this.phase = 'AIRBORNE';
+      this.onDeck = false;
+      this.catProgress = 1.0;
+
+      // Clean positive bow-exit velocity vector (155 KTS + gentle positive climb)
+      this.tmpFwd.copy(LOCAL_FWD).applyQuaternion(this.quaternion).normalize();
+      this.tmpUp.copy(LOCAL_UP).applyQuaternion(this.quaternion).normalize();
+      this.velocity
+        .copy(this.tmpFwd)
+        .multiplyScalar(79.8)
+        .addScaledVector(this.tmpUp, 4.2);
+    }
+  }
+
+  private stepAirborne(dt: number, carrierMatrix: THREE.Matrix4): void {
+    const deckY = this.carrier.getDeckHeight();
+    const speed = this.velocity.length();
+    const altitudeM = Math.max(0, this.position.y);
+    const airDensity = 1.225 * Math.exp(-altitudeM / 8500);
+    const qDyn = 0.5 * airDensity * speed * speed;
+
+    // Aircraft basis vectors
+    this.tmpFwd.copy(LOCAL_FWD).applyQuaternion(this.quaternion).normalize();
+    this.tmpUp.copy(LOCAL_UP).applyQuaternion(this.quaternion).normalize();
+    this.tmpRight.copy(LOCAL_RIGHT).applyQuaternion(this.quaternion).normalize();
+
+    // Local airflow velocity
+    this.tmpQuat.copy(this.quaternion).invert();
+    this.tmpVecA.copy(this.velocity).applyQuaternion(this.tmpQuat);
+    const vFwd = -this.tmpVecA.z;
+    const vUp = this.tmpVecA.y;
+    const vSide = this.tmpVecA.x;
+
+    // Angle of attack (positive when nose is above velocity vector)
+    const aoaRad = speed > 4.0 ? Math.atan2(-vUp, Math.max(Math.abs(vFwd), 2.0)) : 0;
+    const aoaDegRaw = THREE.MathUtils.clamp(aoaRad * RAD_TO_DEG, -35, 45);
+    this.aoaDeg += (aoaDegRaw - this.aoaDeg) * Math.min(1, dt * 12);
+
+    // Control surface authority scales smoothly with speed (DFCS fly-by-wire feel)
+    const speedKts = speed * MPS_TO_KTS;
+    const authority = THREE.MathUtils.clamp((speedKts - 45) / 105, 0.12, 1.0);
+    // High-speed G-limiter tapers raw pitch rate gently at > 420 KTS
+    const highSpeedDamp = speedKts > 380 ? THREE.MathUtils.clamp(380 / speedKts, 0.52, 1.0) : 1.0;
+
+    if (this.onDeck) {
+      // Rolling on carrier deck (bolter rollout / takeoff roll / braking)
+      const yawRate = -this.smoothYawInput * 0.45 * THREE.MathUtils.clamp(speed / 25, 0, 1);
+      if (Math.abs(yawRate) > 1e-4) {
+        this.tmpQuat.setFromAxisAngle(LOCAL_UP, yawRate * dt);
+        this.quaternion.multiply(this.tmpQuat);
+      }
+
+      // Allow liftoff rotation when pulling back above 112 KTS
+      if (this.smoothPitchInput > 0.15 && speedKts > 112) {
+        this.tmpQuat.setFromAxisAngle(LOCAL_RIGHT, this.smoothPitchInput * 0.75 * dt);
+        this.quaternion.multiply(this.tmpQuat);
+        this.velocity.y = Math.max(this.velocity.y, 4.5);
+        this.onDeck = false;
+      }
+    } else {
+      // Crisp F/A-18E DFCS pitch, roll, and yaw angular rates
+      const pitchRate = this.smoothPitchInput * 1.18 * authority * highSpeedDamp;
+      const rollRate = this.smoothRollInput * 2.45 * authority;
+      const yawRate = this.smoothYawInput * 0.62 * authority;
+
+      // Natural stall nose-drop + subtle weathercock stabilization when stick neutral
+      const stallSpeedKts = this.flapsDown ? 104 : 116;
+      const isStalling = speedKts < stallSpeedKts || aoaDegRaw > 24.5;
+      this.stallWarning = isStalling;
+
+      let autoPitchRate = 0;
+      if (isStalling && speedKts < stallSpeedKts - 6) {
+        // Gentle aerodynamic nose-drop recovery toward airflow
+        autoPitchRate -= 0.28 * THREE.MathUtils.clamp((stallSpeedKts - speedKts) / 40, 0, 1);
+      } else if (Math.abs(this.smoothPitchInput) < 0.05 && speed > 45) {
+        // F/A-18E 1G auto-trim: softly trims AoA toward level 1G flight when stick centered
+        const targetAoARad = THREE.MathUtils.clamp(
+          (MASS_KG * GRAVITY) / Math.max(qDyn * WING_AREA_M2 * 4.5, 45000) - (this.flapsDown ? 0.075 : 0.025),
+          -0.02,
+          0.18
+        );
+        const bankCos = Math.max(0.15, this.tmpUp.y);
+        autoPitchRate += THREE.MathUtils.clamp((targetAoARad * bankCos - aoaRad) * 1.4, -0.35, 0.35);
+      }
+
+      // Weathercock yaw alignment damps sideslip automatically
+      const sideslipRate = speed > 15 ? THREE.MathUtils.clamp((vSide / speed) * 1.6, -0.5, 0.5) : 0;
+
+      // Apply local rotations (quaternion-based — zero gimbal lock!)
+      this.tmpQuat.setFromAxisAngle(LOCAL_RIGHT, (pitchRate + autoPitchRate) * dt);
+      this.quaternion.multiply(this.tmpQuat);
+
+      this.tmpQuat.setFromAxisAngle(LOCAL_FWD, rollRate * dt);
+      this.quaternion.multiply(this.tmpQuat);
+
+      this.tmpQuat.setFromAxisAngle(LOCAL_UP, (-yawRate - sideslipRate) * dt);
+      this.quaternion.multiply(this.tmpQuat);
+
+      this.quaternion.normalize();
+    }
+
+    // Recompute basis after rotation
+    this.tmpFwd.copy(LOCAL_FWD).applyQuaternion(this.quaternion).normalize();
+    this.tmpUp.copy(LOCAL_UP).applyQuaternion(this.quaternion).normalize();
+    this.tmpRight.copy(LOCAL_RIGHT).applyQuaternion(this.quaternion).normalize();
+
+    // Twin F414-GE-400 Thrust (MIL up to 0.84, Afterburner 0.85..1.0)
+    let thrustN: number;
+    if (this.throttle >= 0.85) {
+      const abFrac = (this.throttle - 0.85) / 0.15;
+      thrustN = THREE.MathUtils.lerp(THRUST_MIL_N, THRUST_AB_N, abFrac);
+    } else {
+      const milFrac = this.throttle / 0.85;
+      thrustN = THREE.MathUtils.lerp(THRUST_IDLE_N, THRUST_MIL_N, milFrac);
+    }
+    // High-altitude air-breathing thrust lapse
+    thrustN *= Math.pow(airDensity / 1.225, 0.65);
+
+    // Lift curve vs AoA (with flaps camber & smooth high-AoA stall rolloff)
+    const cl0 = 0.14 + (this.flapsDown ? 0.36 : 0.0);
+    const clMax = this.flapsDown ? 1.88 : 1.48;
+    const stallRad = 22.5 * DEG_TO_RAD;
+    let cl: number;
+    if (Math.abs(aoaRad) <= stallRad) {
+      cl = cl0 + 4.55 * aoaRad;
+    } else {
+      const sign = Math.sign(aoaRad);
+      const excess = Math.abs(aoaRad) - stallRad;
+      const peak = cl0 + sign * 4.55 * stallRad;
+      cl = peak * Math.max(0.32, Math.cos(Math.min(excess * 1.8, Math.PI * 0.45)));
+    }
+    cl = THREE.MathUtils.clamp(cl, -1.1, clMax);
+
+    // Lift direction perpendicular to velocity in the aircraft's vertical lift plane
+    const liftMag = qDyn * WING_AREA_M2 * cl;
+    if (speed > 2.0) {
+      this.tmpVecB.copy(this.velocity).divideScalar(speed); // velDir
+      this.tmpVecC.crossVectors(this.tmpRight, this.tmpVecB);
+      if (this.tmpVecC.lengthSq() > 1e-6) {
+        this.tmpVecC.normalize();
+      } else {
+        this.tmpVecC.copy(this.tmpUp);
+      }
+    } else {
+      this.tmpVecB.copy(this.tmpFwd);
+      this.tmpVecC.copy(this.tmpUp);
+    }
+
+    // Parasitic + Induced + Transonic Wave Drag
+    const speedOfSound = Math.max(295, 340.29 - 0.004 * altitudeM);
+    const curMach = speed / speedOfSound;
+    const transonicWaveDrag =
+      curMach > 0.88 ? 0.022 * Math.exp(-Math.pow((curMach - 1.01) / 0.13, 2)) : 0;
+    const supersonicWaveDrag =
+      curMach > 1.0 ? 0.011 * Math.min(1.0, (curMach - 1.0) / 0.18) : 0;
+    const cd0 =
+      0.0185 +
+      0.032 * this.gearProgress +
+      (this.flapsDown ? 0.045 : 0) +
+      (this.airbrake ? 0.095 : 0) +
+      transonicWaveDrag +
+      supersonicWaveDrag;
+    const cdi = (cl * cl) / (Math.PI * ASPECT_RATIO * OSWALD_E);
+    const dragMag = qDyn * WING_AREA_M2 * (cd0 + cdi);
+
+    // Side-force keel damping (prevents sideways skidding)
+    const sideForceMag = -0.5 * airDensity * speed * WING_AREA_M2 * 0.95 * vSide;
+
+    // Sum total forces
+    const force = this.tmpVecA;
+    force.set(0, -MASS_KG * GRAVITY, 0); // Gravity
+    force.addScaledVector(this.tmpFwd, thrustN); // Thrust
+    force.addScaledVector(this.tmpVecC, liftMag); // Lift
+    force.addScaledVector(this.tmpVecB, -dragMag); // Drag
+    force.addScaledVector(this.tmpRight, sideForceMag); // Keel side force
+
+    // Wheel friction & braking while rolling on deck
+    if (this.onDeck) {
+      const brakingDecel = this.airbrake || this.throttle < 0.06 ? 11.5 : 2.2;
+      if (speed > 0.2) {
+        force.addScaledVector(this.tmpVecB, -MASS_KG * brakingDecel);
+      }
+    }
+
+    // Compute realistic normal G-load (aero forces projected onto aircraft Up)
+    const aeroUpForce =
+      liftMag * this.tmpVecC.dot(this.tmpUp) +
+      thrustN * this.tmpFwd.dot(this.tmpUp) -
+      dragMag * this.tmpVecB.dot(this.tmpUp);
+    const rawG = this.onDeck ? 1.0 : aeroUpForce / (MASS_KG * GRAVITY);
+    this.gLoad += (THREE.MathUtils.clamp(rawG, -3.5, 9.0) - this.gLoad) * Math.min(1, dt * 8);
+
+    // Semi-implicit Euler integration
+    this.velocity.addScaledVector(force, dt / MASS_KG);
+
+    // Realistic top-speed ceiling (~Mach 1.35 clean at sea level, ~Mach 1.72 at high altitude)
+    const maxSpeedMps = speedOfSound * (1.35 + Math.min(0.37, altitudeM / 15000));
+    if (this.velocity.lengthSq() > maxSpeedMps * maxSpeedMps) {
+      this.velocity.setLength(maxSpeedMps);
+    }
+
+    this.position.addScaledVector(this.velocity, dt);
+
+    // Camera feedback: subtle afterburner rumble + stall buffet + transonic Mach 0.98–1.02 buffet
+    const targetGOffset = this.throttle >= 0.85 ? 0.045 : 0.0;
+    this.cameraGOffset += (targetGOffset - this.cameraGOffset) * Math.min(1, dt * 4.5);
+    const abShake = this.throttle >= 0.85 ? 0.22 : 0.0;
+    const stallShake = this.stallWarning && !this.onDeck ? 0.65 : 0.0;
+    const deckRollShake = this.onDeck && speed > 5 ? 0.28 : 0.0;
+    const transonicBuffet =
+      !this.onDeck && curMach > 0.96 && curMach < 1.04
+        ? Math.exp(-Math.pow((curMach - 1.0) / 0.022, 2)) * 0.46
+        : 0.0;
+    const targetShake = Math.max(abShake, stallShake, deckRollShake, transonicBuffet);
+    this.cameraShakeIntensity += (targetShake - this.cameraShakeIntensity) * Math.min(1, dt * 8);
+
+    // --- Carrier Deck Collision, Arresting Wires & Ocean Splashdown ---
+    this.checkCarrierAndOceanCollision(dt, carrierMatrix, deckY);
+  }
+
+  private checkCarrierAndOceanCollision(
+    dt: number,
+    carrierMatrix: THREE.Matrix4,
+    deckY: number
+  ): void {
+    // Transform aircraft position into carrier-local coordinates
+    const localPos = this.tmpVecA.copy(this.position).applyMatrix4(this.tmpInvMat4);
+    const overDeck = this.carrier.isPointOnDeck(localPos.x, localPos.z);
+
+    // Island superstructure collision
+    if (this.carrier.isInsideIsland(localPos.x, localPos.y, localPos.z)) {
+      this.triggerCrash('DECK');
+      return;
+    }
+
+    if (overDeck && localPos.y <= deckY + 0.32 && localPos.y >= deckY - 5.2) {
+      const sinkRate = -this.velocity.y;
+      if (!this.onDeck) {
+        // Evaluate carrier touchdown safety envelope (require gear locked down >= 85%)
+        const safeAttitude =
+          Math.abs(this.rollDeg) < 26 && this.pitchDeg > -8 && this.pitchDeg < 25;
+        if (this.gearProgress < 0.85 || !safeAttitude || sinkRate > 15.0) {
+          this.triggerCrash('DECK');
+          return;
+        }
+        this.onDeck = true;
+        this.stallWarning = false;
+        this.prevAngledHookZ = null;
+      }
+
+      // Snap tires flush onto the carrier deck surface (following carrier heave/pitch/roll!)
+      localPos.y = deckY;
+      this.position.copy(localPos).applyMatrix4(carrierMatrix);
+      if (this.velocity.y < 0) {
+        this.velocity.y = 0;
+      }
+
+      // Level wings & pitch gently to carrier deck plane while rolling on deck
+      this.tmpFwd.copy(LOCAL_FWD).applyQuaternion(this.quaternion);
+      this.tmpFwd.y = 0;
+      if (this.tmpFwd.lengthSq() > 1e-5) {
+        this.tmpFwd.normalize();
+        const headingYaw = Math.atan2(-this.tmpFwd.x, -this.tmpFwd.z);
+        this.tmpQuat.setFromRotationMatrix(carrierMatrix);
+        this.tmpQuat2.setFromAxisAngle(LOCAL_UP, headingYaw);
+        this.tmpQuat.multiply(this.tmpQuat2);
+        this.quaternion.slerp(this.tmpQuat, Math.min(1, dt * 10));
+      }
+
+      // Arresting Wire Catch Check on the angled landing strip
+      if (this.hookDown && this.velocity.length() > 10.0) {
+        const caughtWire = this.checkArrestingWireCatch(localPos);
+        if (caughtWire !== null) {
+          this.enterTrappedState(caughtWire, localPos);
+          return;
+        }
+      }
+      return;
+    }
+
+    // Left the carrier deck while rolling (bolter / takeoff off angled deck!)
+    if (this.onDeck && (!overDeck || localPos.y > deckY + 0.5)) {
+      this.onDeck = false;
+      this.prevAngledHookZ = null;
+      if (this.hookDown && this.velocity.length() > 38) {
+        this.bolterTimer = 3.0;
+        this.callbacks.onBolter?.();
+      }
+    }
+
+    // Ocean impact check
+    if (this.position.y <= 0.75) {
+      this.position.y = 0.75;
+      this.triggerCrash('WATER');
+    }
+  }
+
+  /**
+   * Projects the aircraft's tailhook into the CVN-76 angled landing strip frame
+   * (centered at (-14.5, 66), canted +9.1° port) and detects snagging wires 1–4.
+   */
+  private checkArrestingWireCatch(carrierLocalPos: THREE.Vector3): number | null {
+    // Tailhook tip trails ~6.2m behind CG along aircraft +Z
+    this.tmpFwd.copy(LOCAL_FWD).applyQuaternion(this.quaternion);
+    const hookLocalX = carrierLocalPos.x - this.tmpFwd.x * 6.2;
+    const hookLocalZ = carrierLocalPos.z - this.tmpFwd.z * 6.2;
+
+    const dx = hookLocalX - ANGLED_DECK_ORIGIN_X;
+    const dz = hookLocalZ - ANGLED_DECK_ORIGIN_Z;
+    const cosA = Math.cos(ANGLED_DECK_YAW_RAD);
+    const sinA = Math.sin(ANGLED_DECK_YAW_RAD);
+
+    // Inverse of carrier angledGroup rotation.y(+ANGLED_DECK_YAW_RAD)
+    const angledX = dx * cosA - dz * sinA;
+    const angledZ = dx * sinA + dz * cosA;
+
+    const prevZ = this.prevAngledHookZ;
+    this.prevAngledHookZ = angledZ;
+
+    // Must be inside the 28.5m wire span across the angled landing runway
+    if (Math.abs(angledX) > 15.2) return null;
+
+    // Check crossing or direct touchdown on Wire 1 (50), Wire 2 (38), Wire 3 (26), Wire 4 (14)
+    for (let i = 0; i < ARRESTING_WIRE_LOCAL_Z.length; i++) {
+      const wz = ARRESTING_WIRE_LOCAL_Z[i];
+      const crossed =
+        prevZ !== null && ((prevZ >= wz && angledZ <= wz) || (prevZ <= wz && angledZ >= wz));
+      const directHit = Math.abs(angledZ - wz) <= 5.5;
+      if (crossed || directHit) {
+        return i + 1;
+      }
+    }
+    return null;
+  }
+
+  private enterTrappedState(wireNumber: number, carrierLocalPos: THREE.Vector3): void {
+    this.phase = 'TRAPPED';
+    this.trappedWire = wireNumber;
+    this.trapSpeedMps = Math.max(this.velocity.length(), 48);
+    this.trapLocalPos.copy(carrierLocalPos);
+    this.trapLocalPos.y = this.carrier.getDeckHeight();
+    this.trapElapsed = 0;
+    this.onDeck = true;
+    this.stallWarning = false;
+    this.throttle = 0.0;
+
+    // Store carrier-local yaw along the jet's landing track
+    this.tmpFwd.copy(LOCAL_FWD).applyQuaternion(this.quaternion);
+    this.trapLocalYaw = Math.atan2(-this.tmpFwd.x, -this.tmpFwd.z);
+
+    this.callbacks.onWireTrap?.(wireNumber);
+  }
+
+  private stepTrapped(dt: number, carrierMatrix: THREE.Matrix4): void {
+    this.trapElapsed += dt;
+    const deckY = this.carrier.getDeckHeight();
+
+    // Realistic high-G arresting wire cable runout (~2.1s to full dead stop)
+    const decelRate = 34.0; // ~3.5G arrest deceleration
+    if (this.trapSpeedMps > 0.05) {
+      const prevSpeed = this.trapSpeedMps;
+      this.trapSpeedMps = Math.max(0, this.trapSpeedMps - decelRate * dt);
+      const stepDist = ((prevSpeed + this.trapSpeedMps) * 0.5) * dt;
+      const fwdX = -Math.sin(this.trapLocalYaw);
+      const fwdZ = -Math.cos(this.trapLocalYaw);
+      this.trapLocalPos.x += fwdX * stepDist;
+      this.trapLocalPos.z += fwdZ * stepDist;
+
+      // Keep safely within angled deck polygon during runout
+      this.trapLocalPos.z = Math.max(this.trapLocalPos.z, -38);
+      this.gLoad = 1.0 + (decelRate / GRAVITY) * 0.6;
+      this.cameraGOffset = -0.09; // Forward harness tug during wire arrest!
+      this.cameraShakeIntensity = 0.55;
+    } else {
+      // Gentle elastic cable settle after full stop
+      this.trapSpeedMps = 0;
+      this.gLoad = 1.0;
+      this.cameraGOffset += (0 - this.cameraGOffset) * Math.min(1, dt * 6);
+      this.cameraShakeIntensity += (0 - this.cameraShakeIntensity) * Math.min(1, dt * 8);
+    }
+
+    this.trapLocalPos.y = deckY;
+    this.position.copy(this.trapLocalPos).applyMatrix4(carrierMatrix);
+
+    this.quaternion.setFromRotationMatrix(carrierMatrix);
+    this.tmpQuat.setFromAxisAngle(LOCAL_UP, this.trapLocalYaw);
+    this.quaternion.multiply(this.tmpQuat);
+
+    this.tmpFwd.copy(LOCAL_FWD).applyQuaternion(this.quaternion).normalize();
+    this.velocity.copy(this.tmpFwd).multiplyScalar(this.trapSpeedMps);
+  }
+
+  private triggerCrash(reason: 'WATER' | 'DECK'): void {
+    if (this.phase === 'CRASHED') return;
+    this.phase = 'CRASHED';
+    this.crashReason = reason;
+    this.throttle = 0;
+    this.stallWarning = false;
+    this.velocity.multiplyScalar(0.15);
+    this.cameraShakeIntensity = 1.2;
+
+    if (reason === 'WATER') {
+      this.spawnOceanSplash(this.position.x, this.position.z);
+    }
+    this.callbacks.onCrash?.(reason);
+  }
+
+  private stepCrashed(dt: number): void {
+    this.velocity.multiplyScalar(Math.exp(-dt * 4.0));
+    this.cameraShakeIntensity *= Math.exp(-dt * 4.5);
+    this.cameraGOffset *= Math.exp(-dt * 5.0);
+    this.gLoad = 1.0;
+  }
+
+  private computeTelemetry(carrierMatrix: THREE.Matrix4): void {
+    const deckY = this.carrier.getDeckHeight();
+    this.tmpFwd.copy(LOCAL_FWD).applyQuaternion(this.quaternion).normalize();
+    this.tmpUp.copy(LOCAL_UP).applyQuaternion(this.quaternion).normalize();
+    this.tmpRight.copy(LOCAL_RIGHT).applyQuaternion(this.quaternion).normalize();
+
+    const speedMps = this.velocity.length();
+    this.airspeedKts = speedMps * MPS_TO_KTS;
+    const speedOfSound = Math.max(295, 340.29 - 0.004 * Math.max(0, this.position.y));
+    this.prevMach = this.mach;
+    this.mach = speedMps / speedOfSound;
+
+    // Rising-edge Mach 1 break event (with 2.0s hysteresis cooldown)
+    if (
+      this.phase === 'AIRBORNE' &&
+      this.prevMach < 1.0 &&
+      this.mach >= 1.0 &&
+      this.machBreakCooldown <= 0
+    ) {
+      this.justBrokeMach1 = true;
+      this.machBreakCooldown = 2.0;
+    } else {
+      this.justBrokeMach1 = false;
+    }
+
+    // Smooth Prandtl-Glauert transonic condensation factor peaking sharply at Mach 0.98–1.01
+    if (this.phase === 'AIRBORNE' && this.mach > 0.935 && this.mach < 1.068) {
+      if (this.mach <= 0.995) {
+        const t = (this.mach - 0.935) / 0.06;
+        this.transonicFactor = t * t * (3 - 2 * t);
+      } else {
+        const t = (1.068 - this.mach) / 0.073;
+        this.transonicFactor = t * t * (3 - 2 * t);
+      }
+    } else {
+      this.transonicFactor = 0;
+    }
+
+    this.altitudeFt = Math.max(0, this.position.y * M_TO_FT);
+    this.verticalSpeedFpm = this.velocity.y * MPS_TO_FPM;
+
+    // Deck clearance & radar altitude
+    const localPos = this.tmpVecA.copy(this.position).applyMatrix4(this.tmpInvMat4);
+    const overDeck = this.carrier.isPointOnDeck(localPos.x, localPos.z);
+    this.deckClearanceM = overDeck ? localPos.y - deckY : 999;
+    const aglMeters = overDeck ? Math.max(0, localPos.y - deckY) : Math.max(0, this.position.y);
+    this.radarAltFt = aglMeters * M_TO_FT;
+
+    // Compass heading (000° = -Z bow, 090° = +X starboard, 180° = +Z stern, 270° = -X port)
+    this.headingDeg = (((Math.atan2(this.tmpFwd.x, -this.tmpFwd.z) * RAD_TO_DEG) % 360) + 360) % 360;
+
+    // Pitch (-90°..+90°)
+    this.pitchDeg = Math.asin(THREE.MathUtils.clamp(this.tmpFwd.y, -1, 1)) * RAD_TO_DEG;
+
+    // True bank/roll angle (-180°..+180°, right bank positive)
+    const horizRight = this.tmpVecB.crossVectors(this.tmpFwd, WORLD_UP);
+    if (horizRight.lengthSq() > 1e-5) {
+      horizRight.normalize();
+      const horizUp = this.tmpVecC.crossVectors(horizRight, this.tmpFwd).normalize();
+      this.rollDeg =
+        Math.atan2(-this.tmpRight.dot(horizUp), this.tmpRight.dot(horizRight)) * RAD_TO_DEG;
+    }
+
+    // Carrier TACAN range (NM) & true magnetic bearing from player to CVN-76
+    const carrierOrigin = this.tmpVecB.set(0, deckY, 0).applyMatrix4(carrierMatrix);
+    const toCarrierX = carrierOrigin.x - this.position.x;
+    const toCarrierZ = carrierOrigin.z - this.position.z;
+    const distMeters = Math.hypot(toCarrierX, toCarrierZ);
+    this.carrierDistanceNm = distMeters * M_TO_NM;
+    this.carrierBearingDeg =
+      (((Math.atan2(toCarrierX, -toCarrierZ) * RAD_TO_DEG) % 360) + 360) % 360;
+  }
+
+  private spawnOceanSplash(worldX: number, worldZ: number): void {
+    for (let i = 0; i < 95; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const radialSpeed = 5 + Math.random() * 28;
+      const upSpeed = 12 + Math.random() * 34;
+      this.tmpPuffPos.set(
+        worldX + (Math.random() - 0.5) * 8,
+        0.6 + Math.random() * 1.5,
+        worldZ + (Math.random() - 0.5) * 8
+      );
+      this.tmpPuffVel.set(
+        Math.cos(angle) * radialSpeed,
+        upSpeed,
+        Math.sin(angle) * radialSpeed
+      );
+      this.spawnPuff(
+        this.splashPool,
+        this.tmpPuffPos,
+        this.tmpPuffVel,
+        3.5 + Math.random() * 3.0,
+        16 + Math.random() * 14,
+        1.6 + Math.random() * 1.6
+      );
+    }
+  }
+
+  private spawnPuff(
+    pool: PuffParticle[],
+    pos: THREE.Vector3,
+    vel: THREE.Vector3,
+    sizeStart: number,
+    sizeEnd: number,
+    life: number
+  ): void {
+    // Pick first inactive particle or oldest active particle
+    let chosen: PuffParticle | null = null;
+    let oldestAge = -1;
+    for (const p of pool) {
+      if (!p.active) {
+        chosen = p;
+        break;
+      }
+      if (p.age > oldestAge) {
+        oldestAge = p.age;
+        chosen = p;
+      }
+    }
+    if (!chosen) return;
+
+    chosen.active = true;
+    chosen.age = 0;
+    chosen.life = life;
+    chosen.pos.copy(pos);
+    chosen.vel.copy(vel);
+    chosen.sizeStart = sizeStart;
+    chosen.sizeEnd = sizeEnd;
+  }
+
+  private updateParticlePool(
+    dt: number,
+    pool: PuffParticle[],
+    positions: Float32Array,
+    alphas: Float32Array,
+    sizes: Float32Array,
+    geo: THREE.BufferGeometry,
+    applyGravity: boolean
+  ): void {
+    let dirty = false;
+    for (let i = 0; i < pool.length; i++) {
+      const p = pool[i];
+      if (!p.active) {
+        if (alphas[i] !== 0) {
+          alphas[i] = 0;
+          sizes[i] = 0;
+          dirty = true;
+        }
+        continue;
+      }
+      dirty = true;
+      p.age += dt;
+      if (p.age >= p.life) {
+        p.active = false;
+        alphas[i] = 0;
+        sizes[i] = 0;
+        continue;
+      }
+      if (applyGravity) {
+        p.vel.y -= 18.0 * dt;
+      } else {
+        // Billowing steam slows gently and drifts upward
+        p.vel.multiplyScalar(Math.exp(-dt * 1.2));
+        p.vel.y += 0.45 * dt;
+      }
+      p.pos.addScaledVector(p.vel, dt);
+      if (applyGravity && p.pos.y < 0.2) {
+        p.pos.y = 0.2;
+        p.vel.y = 0;
+      }
+
+      const t = p.age / p.life;
+      positions[i * 3 + 0] = p.pos.x;
+      positions[i * 3 + 1] = p.pos.y;
+      positions[i * 3 + 2] = p.pos.z;
+      sizes[i] = THREE.MathUtils.lerp(p.sizeStart, p.sizeEnd, Math.sqrt(t));
+      alphas[i] = Math.sin(Math.min(1, t * 5.0) * (Math.PI * 0.5)) * (1.0 - t) * (1.0 - t);
+    }
+
+    if (dirty) {
+      (geo.attributes['position'] as THREE.BufferAttribute).needsUpdate = true;
+      (geo.attributes['aAlpha'] as THREE.BufferAttribute).needsUpdate = true;
+      (geo.attributes['aSize'] as THREE.BufferAttribute).needsUpdate = true;
+    }
+  }
+
+  private clearParticles(
+    pool: PuffParticle[],
+    alphas: Float32Array,
+    geo: THREE.BufferGeometry
+  ): void {
+    for (let i = 0; i < pool.length; i++) {
+      pool[i].active = false;
+      alphas[i] = 0;
+    }
+    (geo.attributes['aAlpha'] as THREE.BufferAttribute).needsUpdate = true;
+  }
+
+  private createParticlePoints(
+    positions: Float32Array,
+    alphas: Float32Array,
+    sizes: Float32Array,
+    colorHex: number,
+    opacity: number
+  ): THREE.BufferGeometry {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('aAlpha', new THREE.BufferAttribute(alphas, 1));
+    geo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+
+    const mat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      uniforms: {
+        uColor: { value: new THREE.Color(colorHex) },
+        uOpacity: { value: opacity },
+      },
+      vertexShader: /* glsl */ `
+        attribute float aAlpha;
+        attribute float aSize;
+        varying float vAlpha;
+        void main() {
+          vAlpha = aAlpha;
+          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = clamp(aSize * (340.0 / max(-mvPos.z, 2.0)), 0.0, 220.0);
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform vec3 uColor;
+        uniform float uOpacity;
+        varying float vAlpha;
+        void main() {
+          if (vAlpha <= 0.005) discard;
+          vec2 c = gl_PointCoord - vec2(0.5);
+          float d = length(c) * 2.0;
+          if (d > 1.0) discard;
+          float soft = pow(1.0 - d, 1.85);
+          gl_FragColor = vec4(uColor, soft * vAlpha * uOpacity);
+        }
+      `,
+    });
+
+    const pts = new THREE.Points(geo, mat);
+    pts.frustumCulled = false;
+    pts.renderOrder = 15;
+    this.effectsGroup.add(pts);
+    return geo;
+  }
+
+  private bindInput(): void {
+    window.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keyup', this.handleKeyUp);
+    window.addEventListener('blur', this.handleWindowBlur);
+    window.addEventListener('pointerdown', this.handlePointerSync, { passive: true });
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
+  }
+
+  private handleWindowBlur = (): void => {
+    this.heldKeys.clear();
+  };
+
+  private handleVisibilityChange = (): void => {
+    if (document.hidden) {
+      this.heldKeys.clear();
+    }
+  };
+
+  /**
+   * Reconciles browser modifier flags (shiftKey / ctrlKey) on every keyboard & pointer event.
+   * Prevents stuck Shift/Control keys when browser/OS shortcuts swallow a keyup event.
+   */
+  private syncModifiers(shiftKey: boolean, ctrlKey: boolean, activeCode?: string): void {
+    if (!shiftKey && activeCode !== 'ShiftLeft' && activeCode !== 'ShiftRight') {
+      this.heldKeys.delete('ShiftLeft');
+      this.heldKeys.delete('ShiftRight');
+    }
+    if (!ctrlKey && activeCode !== 'ControlLeft' && activeCode !== 'ControlRight') {
+      this.heldKeys.delete('ControlLeft');
+      this.heldKeys.delete('ControlRight');
+    }
+  }
+
+  private handlePointerSync = (event: PointerEvent): void => {
+    this.syncModifiers(event.shiftKey, event.ctrlKey);
+  };
+
+  private handleKeyDown = (event: KeyboardEvent): void => {
+    const target = event.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+    ) {
+      return;
+    }
+
+    // Reconcile modifier states before updating heldKeys
+    this.syncModifiers(event.shiftKey, event.ctrlKey, event.code);
+
+    if (
+      event.code === 'Space' ||
+      event.code === 'ArrowUp' ||
+      event.code === 'ArrowDown' ||
+      event.code === 'ArrowLeft' ||
+      event.code === 'ArrowRight' ||
+      (!event.metaKey &&
+        !event.altKey &&
+        (event.code === 'Equal' ||
+          event.code === 'Minus' ||
+          event.code === 'NumpadAdd' ||
+          event.code === 'NumpadSubtract'))
+    ) {
+      event.preventDefault();
+    }
+
+    this.heldKeys.add(event.code);
+
+    if (event.repeat) return;
+
+    // Allow Shift/Ctrl throttle keys, ignore OS shortcut combos (Cmd/Alt)
+    if (event.metaKey || event.altKey) return;
+
+    switch (event.code) {
+      case 'Space':
+        this.triggerLaunch();
+        break;
+      case 'KeyX':
+        if (!event.ctrlKey) this.setThrottlePreset('MIL');
+        break;
+      case 'KeyZ':
+        if (!event.ctrlKey) this.setThrottlePreset('IDLE');
+        break;
+      case 'KeyB':
+        if (!event.ctrlKey) this.toggleAirbrake();
+        break;
+      case 'KeyG':
+        if (!event.ctrlKey) this.toggleGear();
+        break;
+      case 'KeyF':
+        if (!event.ctrlKey) this.toggleFlaps();
+        break;
+      case 'KeyH':
+        if (!event.ctrlKey) this.toggleHook();
+        break;
+      case 'KeyI':
+        if (!event.ctrlKey) this.toggleInvertPitch();
+        break;
+      case 'KeyR':
+        if (!event.ctrlKey) this.resetToCat1();
+        break;
+      default:
+        break;
+    }
+  };
+
+  private handleKeyUp = (event: KeyboardEvent): void => {
+    this.heldKeys.delete(event.code);
+    // Explicitly clear both left/right Shift/Ctrl when browser reports modifier released
+    this.syncModifiers(event.shiftKey, event.ctrlKey);
+  };
+}

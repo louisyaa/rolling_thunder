@@ -1,0 +1,1479 @@
+import * as THREE from 'three';
+import type { HudGlassScreenRect } from '../flight/Cockpit';
+import type { CameraMode, FlightStateSnapshot, WeatherPreset } from '../types';
+
+const HUD_GREEN = '#2bff6e';
+const HUD_GREEN_SOFT = 'rgba(43, 255, 110, 0.65)';
+const HUD_GREEN_DIM = 'rgba(43, 255, 110, 0.38)';
+const HUD_AMBER = '#ffbe3b';
+const HUD_RED = '#ff4d4d';
+const HUD_CYAN = '#47f0ff';
+const JHMCS_ARC_ANGLES = [0, Math.PI * 0.5, Math.PI, Math.PI * 1.5] as const;
+
+interface CanopyRainDrop {
+  angle: number;
+  baseRadius: number;
+  phase: number;
+  speedMul: number;
+  thickness: number;
+  alphaMul: number;
+}
+
+interface HudFrameRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  cx: number;
+  cy: number;
+  width: number;
+  height: number;
+  scale: number;
+}
+
+export interface FlightHudActions {
+  onToggleInvertPitch: () => boolean;
+  onResetCat1: () => void;
+}
+
+export interface FreeLookHudContext {
+  offBoresightDeg: number;
+  isOffBoresight: boolean;
+  lookHeadingDeg: number;
+  pointerLocked: boolean;
+  chaseFreeLookActive: boolean;
+  weather: WeatherPreset;
+  lightningFlash: number;
+}
+
+/**
+ * Authentic F/A-18E Phosphor-Green Collimated Military HUD + Aiming-Ready JHMCS Helmet Sight:
+ * - Camera [1] COCKPIT: projects & clips cleanly inside the 3D angled HUD Combiner glass quad
+ *   so looking sideways keeps the HUD physically locked on the glass, fades in the circular
+ *   phosphor-green JHMCS reticle whenever head-look exceeds 14° off-boresight, and renders
+ *   airspeed-scaled translucent outer-canopy rain droplets & streaks in STORM / N-STORM.
+ * - Camera [2] CHASE: sleek tactical HUD when flying centered; unobtrusive inspection mode when
+ *   orbiting 360° around the F/A-18E.
+ * - Camera [3] ORBIT / [4] PRI-FLY TOWER: minimal flight telemetry strip & phase callouts.
+ */
+export class FlightHud {
+  private readonly canvas: HTMLCanvasElement;
+  private readonly ctx: CanvasRenderingContext2D | null;
+  private readonly actions: FlightHudActions;
+  private readonly canopyDrops: CanopyRainDrop[] = [];
+  private readonly fontCache = new Map<number, string>();
+
+  private readonly cheatWrapper: HTMLElement;
+  private readonly cheatToggleBtn: HTMLButtonElement;
+  private readonly cheatBody: HTMLElement;
+  private readonly invertStatusBtn: HTMLButtonElement;
+  private cheatOpen = false;
+
+  private cssW = 1;
+  private cssH = 1;
+  private dpr = 1;
+
+  // Reusable frame rects (zero per-frame heap allocations)
+  private readonly hudFrameCache: HudFrameRect = {
+    left: 0,
+    top: 0,
+    right: 0,
+    bottom: 0,
+    cx: 0,
+    cy: 0,
+    width: 1,
+    height: 1,
+    scale: 1,
+  };
+  private readonly fallbackCalloutFrame = { top: 76, bottom: 0, cx: 0, cy: 0, scale: 1 };
+  private readonly visorFrameCache = { left: 36, top: 56, right: 0, bottom: 0, cx: 0, cy: 0, scale: 0.95 };
+
+  // Scratch vectors for 3D->2D projections
+  private readonly tmpWorldPt = new THREE.Vector3();
+  private readonly tmpCamLocal = new THREE.Vector3();
+  private readonly tmpProj = new THREE.Vector3();
+  private readonly tmpInvCamQuat = new THREE.Quaternion();
+
+  constructor(hostRoot: HTMLElement, actions: FlightHudActions) {
+    this.actions = actions;
+
+    // Deterministic outer-canopy rain drop seeds (zero per-frame allocations)
+    for (let i = 0; i < 84; i++) {
+      const s1 = Math.sin(i * 12.9898 + 4.1414) * 43758.5453;
+      const r1 = s1 - Math.floor(s1);
+      const s2 = Math.sin(i * 78.233 + 1.7321) * 28461.1234;
+      const r2 = s2 - Math.floor(s2);
+      const s3 = Math.sin(i * 39.425 + 9.2113) * 19384.6123;
+      const r3 = s3 - Math.floor(s3);
+      const s4 = Math.sin(i * 63.719 + 2.8172) * 35129.8741;
+      const r4 = s4 - Math.floor(s4);
+
+      this.canopyDrops.push({
+        angle: r1 * Math.PI * 2,
+        baseRadius: 0.34 + Math.pow(r2, 0.72) * 0.64,
+        phase: r3,
+        speedMul: 0.68 + r4 * 0.72,
+        thickness: 1.05 + r2 * 1.45,
+        alphaMul: 0.55 + r4 * 0.45,
+      });
+    }
+
+    // Dedicated full-viewport transparent 2D HUD canvas (zero pointer interference)
+    this.canvas = document.createElement('canvas');
+    this.canvas.className = 'rt-flight-hud-canvas';
+    this.ctx = this.canvas.getContext('2d');
+    hostRoot.appendChild(this.canvas);
+
+    // Compact collapsible controls cheat-sheet in bottom-right corner
+    this.cheatWrapper = document.createElement('aside');
+    this.cheatWrapper.className = 'rt-panel rt-controls-sheet';
+
+    const headerRow = document.createElement('div');
+    headerRow.className = 'rt-controls-header';
+
+    this.cheatToggleBtn = document.createElement('button');
+    this.cheatToggleBtn.type = 'button';
+    this.cheatToggleBtn.className = 'rt-btn rt-controls-toggle';
+    this.cheatToggleBtn.textContent = '[?] FLIGHT CONTROLS';
+    this.cheatToggleBtn.addEventListener('click', () => {
+      this.cheatToggleBtn.blur();
+      this.toggleCheatSheet();
+    });
+    headerRow.appendChild(this.cheatToggleBtn);
+    this.cheatWrapper.appendChild(headerRow);
+
+    this.cheatBody = document.createElement('div');
+    this.cheatBody.className = 'rt-controls-body is-collapsed';
+    this.cheatBody.innerHTML = `
+      <div class="rt-ctrl-grid">
+        <span>Throttle</span><strong>Wheel / Shift / Ctrl / &plusmn;</strong>
+        <span>MIL (84%) / IDLE</span><strong>X / Z</strong>
+        <span>Cat 1 Launch (&ge;85% AB)</span><strong>Space</strong>
+        <span>Free-Look / Ptr-Lock</span><strong>Mouse Drag / V</strong>
+        <span>Center View</span><strong>Dbl-Click / MMB / 0</strong>
+        <span>Pitch (Nose Up/Dn)</span><strong>S / W &nbsp;(&darr;/&uarr;)</strong>
+        <span>Roll / Yaw</span><strong>A / D &middot; Q / E</strong>
+        <span>Gear (1.8s) / Flaps</span><strong>G / F</strong>
+        <span>Tailhook / Airbrake</span><strong>H / B</strong>
+        <span>Invert Pitch / Reset</span><strong>I / R</strong>
+        <span>Cameras</span><strong>1&ndash;4</strong>
+      </div>
+    `;
+
+    const quickBar = document.createElement('div');
+    quickBar.className = 'rt-ctrl-quick';
+
+    this.invertStatusBtn = document.createElement('button');
+    this.invertStatusBtn.type = 'button';
+    this.invertStatusBtn.className = 'rt-btn rt-btn-compact';
+    this.invertStatusBtn.textContent = '[I] Pitch: NORM';
+    this.invertStatusBtn.addEventListener('click', () => {
+      this.invertStatusBtn.blur();
+      const inv = this.actions.onToggleInvertPitch();
+      this.syncInvertButton(inv);
+    });
+
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'rt-btn rt-btn-compact';
+    resetBtn.textContent = '[R] CAT 1';
+    resetBtn.addEventListener('click', () => {
+      resetBtn.blur();
+      this.actions.onResetCat1();
+    });
+
+    quickBar.appendChild(this.invertStatusBtn);
+    quickBar.appendChild(resetBtn);
+    this.cheatBody.appendChild(quickBar);
+    this.cheatWrapper.appendChild(this.cheatBody);
+    hostRoot.appendChild(this.cheatWrapper);
+
+    window.addEventListener('keydown', this.handleKeyDown);
+    this.resize(window.innerWidth, window.innerHeight);
+  }
+
+  public resize(width: number, height: number): void {
+    this.cssW = Math.max(1, Math.floor(width));
+    this.cssH = Math.max(1, Math.floor(height));
+    this.dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    this.canvas.width = Math.floor(this.cssW * this.dpr);
+    this.canvas.height = Math.floor(this.cssH * this.dpr);
+  }
+
+  private getFont(weight: 600 | 700, sizePx: number): string {
+    // Round to nearest 0.5px for tight cache cardinality
+    const rounded = Math.round(sizePx * 2) * 0.5;
+    const key = weight * 10000 + Math.round(rounded * 10);
+    let cached = this.fontCache.get(key);
+    if (!cached) {
+      cached = `${weight} ${rounded}px "JetBrains Mono", monospace`;
+      this.fontCache.set(key, cached);
+    }
+    return cached;
+  }
+
+  public toggleCheatSheet(): void {
+    this.cheatOpen = !this.cheatOpen;
+    this.cheatBody.classList.toggle('is-collapsed', !this.cheatOpen);
+    this.cheatToggleBtn.classList.toggle('is-active', this.cheatOpen);
+  }
+
+  public dispose(): void {
+    window.removeEventListener('keydown', this.handleKeyDown);
+    this.canvas.remove();
+    this.cheatWrapper.remove();
+  }
+
+  /**
+   * Renders the green F/A-18E HUD and off-boresight JHMCS helmet sight for the current frame.
+   */
+  public render(
+    camera: THREE.PerspectiveCamera,
+    cameraMode: CameraMode,
+    flight: FlightStateSnapshot,
+    aircraftPos: THREE.Vector3,
+    aircraftFwd: THREE.Vector3,
+    aircraftVel: THREE.Vector3,
+    carrierWorldPos: THREE.Vector3,
+    glassRect: HudGlassScreenRect | null,
+    elapsed: number,
+    launchBlockedTimer: number,
+    lookCtx: FreeLookHudContext
+  ): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    this.syncInvertButton(flight.invertPitch);
+
+    ctx.save();
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.clearRect(0, 0, this.cssW, this.cssH);
+
+    // Subtle phosphor glow for all HUD strokes & text
+    ctx.shadowColor = 'rgba(43, 255, 110, 0.52)';
+    ctx.shadowBlur = 5;
+    ctx.strokeStyle = HUD_GREEN;
+    ctx.fillStyle = HUD_GREEN;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    if (cameraMode === 'COCKPIT') {
+      // 0. Translucent canopy rain droplets & fast-streaming outer-edge streaks in STORM / N-STORM
+      if (lookCtx.weather === 'STORM' || lookCtx.weather === 'N-STORM') {
+        this.drawCanopyRainStreaks(
+          ctx,
+          flight,
+          glassRect,
+          elapsed,
+          lookCtx.weather,
+          lookCtx.lightningFlash
+        );
+      }
+
+      // Optical exit-pupil fade as pilot glances far off-boresight from the fixed HUD Combiner
+      const combinerAlpha = THREE.MathUtils.clamp(
+        1.0 - (lookCtx.offBoresightDeg - 28.0) / 22.0,
+        0,
+        1
+      );
+
+      // 1. Render fixed HUD strictly projected & clipped inside the 3D Combiner Glass quad
+      if (glassRect && glassRect.valid && combinerAlpha > 0.02) {
+        const frame = this.computeHudFrame('COCKPIT', glassRect);
+
+        // True optical collimation boresight: project distant point along aircraft nose vector
+        let boreX = frame.cx;
+        let boreY = frame.cy;
+        this.tmpWorldPt.copy(aircraftPos).addScaledVector(aircraftFwd, 12000);
+        this.tmpProj.copy(this.tmpWorldPt).project(camera);
+        if (this.tmpProj.z < 1) {
+          boreX = (this.tmpProj.x * 0.5 + 0.5) * this.cssW;
+          boreY = (-this.tmpProj.y * 0.5 + 0.5) * this.cssH;
+        }
+
+        ctx.save();
+        ctx.globalAlpha = combinerAlpha;
+
+        // Clip cleanly to the exact 4-corner perspective polygon of the angled 3D HUD glass!
+        if (glassRect.quad.length === 4) {
+          ctx.beginPath();
+          ctx.moveTo(glassRect.quad[0][0], glassRect.quad[0][1]);
+          ctx.lineTo(glassRect.quad[1][0], glassRect.quad[1][1]);
+          ctx.lineTo(glassRect.quad[2][0], glassRect.quad[2][1]);
+          ctx.lineTo(glassRect.quad[3][0], glassRect.quad[3][1]);
+          ctx.closePath();
+          ctx.clip();
+        } else {
+          ctx.beginPath();
+          ctx.rect(frame.left, frame.top, frame.width, frame.height);
+          ctx.clip();
+        }
+
+        this.drawPitchLadder(ctx, camera, flight, frame, boreX, boreY);
+        this.drawWaterline(ctx, boreX, boreY, frame.scale);
+        this.drawVelocityVector(ctx, camera, flight, aircraftPos, aircraftVel, frame, boreX, boreY);
+        this.drawAirspeedTape(ctx, flight, frame, true);
+        this.drawAltitudeTape(ctx, flight, frame, true);
+        this.drawHeadingTape(ctx, flight, frame, true);
+        this.drawFlightDataCluster(ctx, flight, frame, true, elapsed);
+        this.drawCarrierWaypoint(ctx, camera, flight, carrierWorldPos, frame);
+        ctx.restore();
+      }
+
+      // 2. Fade in Aiming-Ready JHMCS Helmet Sight whenever pilot looks > 14° off-boresight!
+      if (lookCtx.isOffBoresight) {
+        const jhmcsAlpha = THREE.MathUtils.clamp((lookCtx.offBoresightDeg - 14.0) / 8.0, 0, 1);
+        this.drawJhmcsHelmetSight(ctx, camera, flight, carrierWorldPos, lookCtx, jhmcsAlpha);
+      }
+
+      // 3. Top-center phase callouts (anchored safely above HUD/reticle)
+      let calloutFrame: { top: number; bottom: number; cx: number; cy: number; scale: number };
+      if (glassRect && glassRect.valid && !lookCtx.isOffBoresight) {
+        calloutFrame = this.computeHudFrame('COCKPIT', glassRect);
+      } else {
+        this.fallbackCalloutFrame.top = 76;
+        this.fallbackCalloutFrame.bottom = this.cssH - 70;
+        this.fallbackCalloutFrame.cx = this.cssW * 0.5;
+        this.fallbackCalloutFrame.cy = this.cssH * 0.48;
+        this.fallbackCalloutFrame.scale = 1;
+        calloutFrame = this.fallbackCalloutFrame;
+      }
+      this.drawPhaseCallouts(ctx, flight, calloutFrame, elapsed, launchBlockedTimer);
+
+      if (lookCtx.pointerLocked) {
+        this.drawFreeLookPill(ctx, 'HEAD-LOOK LOCKED · [V] / [ESC] UNLOCK · [0] CENTER');
+      }
+    } else if (cameraMode === 'CHASE') {
+      if (lookCtx.chaseFreeLookActive) {
+        // Unobtrusive 360° Chase inspection mode (lets you admire retractable gear, AB & carrier cleanly)
+        this.drawExternalViewStrip(ctx, flight, elapsed, launchBlockedTimer);
+        this.drawFreeLookPill(
+          ctx,
+          lookCtx.pointerLocked
+            ? 'CHASE FREE-LOOK LOCKED · [V] / [ESC] UNLOCK · [0] CENTER'
+            : '360° FREE-LOOK · DBL-CLICK / MMB / [0] CENTER'
+        );
+      } else {
+        const frame = this.computeHudFrame('CHASE', null);
+        let boreX = frame.cx;
+        let boreY = frame.cy;
+        this.tmpWorldPt.copy(aircraftPos).addScaledVector(aircraftFwd, 12000);
+        this.tmpProj.copy(this.tmpWorldPt).project(camera);
+        if (this.tmpProj.z < 1) {
+          const px = (this.tmpProj.x * 0.5 + 0.5) * this.cssW;
+          const py = (-this.tmpProj.y * 0.5 + 0.5) * this.cssH;
+          boreX = THREE.MathUtils.clamp(px, frame.left + 20, frame.right - 20);
+          boreY = THREE.MathUtils.clamp(py, frame.top + 20, frame.bottom - 20);
+        }
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(frame.left, frame.top, frame.width, frame.height);
+        ctx.clip();
+
+        this.drawPitchLadder(ctx, camera, flight, frame, boreX, boreY);
+        this.drawWaterline(ctx, boreX, boreY, frame.scale);
+        this.drawVelocityVector(ctx, camera, flight, aircraftPos, aircraftVel, frame, boreX, boreY);
+        this.drawAirspeedTape(ctx, flight, frame, false);
+        this.drawAltitudeTape(ctx, flight, frame, false);
+        this.drawHeadingTape(ctx, flight, frame, false);
+        this.drawFlightDataCluster(ctx, flight, frame, false, elapsed);
+        this.drawCarrierWaypoint(ctx, camera, flight, carrierWorldPos, frame);
+        ctx.restore();
+
+        this.drawPhaseCallouts(ctx, flight, frame, elapsed, launchBlockedTimer);
+        if (lookCtx.pointerLocked) {
+          this.drawFreeLookPill(ctx, 'CHASE FREE-LOOK LOCKED · [V] / [ESC] UNLOCK · [0] CENTER');
+        }
+      }
+    } else {
+      // Camera [3] ORBIT & [4] PRI-FLY TOWER: minimal unobtrusive phase callouts + compact top strip
+      this.drawExternalViewStrip(ctx, flight, elapsed, launchBlockedTimer);
+    }
+
+    ctx.restore();
+  }
+
+  /**
+   * Renders subtle translucent rain droplets & fast-streaming water streaks around the
+   * outer edges of the F/A-18E canopy in [1] COCKPIT during STORM and N-STORM,
+   * masking cleanly outside the central HUD combiner glass and scaling streak length/speed with airspeed.
+   */
+  private drawCanopyRainStreaks(
+    ctx: CanvasRenderingContext2D,
+    flight: FlightStateSnapshot,
+    glassRect: HudGlassScreenRect | null,
+    elapsed: number,
+    weather: WeatherPreset,
+    lightningFlash: number
+  ): void {
+    const w = this.cssW;
+    const h = this.cssH;
+    const cx = w * 0.5;
+    const cy = h * 0.44;
+    const halfW = w * 0.52;
+    const halfH = h * 0.56;
+
+    // Exclude the central HUD Combiner glass area so forward vision & green HUD stay crystal clear
+    const clearCx = glassRect && glassRect.valid ? glassRect.cx : cx;
+    const clearCy = glassRect && glassRect.valid ? glassRect.cy : h * 0.46;
+    const clearRx =
+      glassRect && glassRect.valid ? Math.max(glassRect.width * 0.62, w * 0.2) : w * 0.24;
+    const clearRy =
+      glassRect && glassRect.valid ? Math.max(glassRect.height * 0.62, h * 0.24) : h * 0.26;
+
+    const speedNorm = THREE.MathUtils.clamp(flight.airspeedKts / 340, 0, 1.5);
+    const flowRate = 0.22 + speedNorm * 1.65;
+    const isNightStorm = weather === 'N-STORM';
+    const flashBoost = Math.min(1.0, lightningFlash * 0.85);
+
+    const rCol = Math.round(THREE.MathUtils.lerp(isNightStorm ? 128 : 196, 232, flashBoost));
+    const gCol = Math.round(THREE.MathUtils.lerp(isNightStorm ? 168 : 224, 246, flashBoost));
+    const bCol = Math.round(THREE.MathUtils.lerp(isNightStorm ? 214 : 248, 255, flashBoost));
+    const baseOpacity = (isNightStorm ? 0.26 : 0.34) + flashBoost * 0.26;
+
+    ctx.save();
+    ctx.shadowBlur = 0;
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = `rgb(${rCol}, ${gCol}, ${bCol})`;
+    ctx.fillStyle = `rgb(${Math.min(255, rCol + 22)}, ${Math.min(255, gCol + 16)}, 255)`;
+
+    for (let i = 0; i < this.canopyDrops.length; i++) {
+      const d = this.canopyDrops[i];
+      const prog = (d.phase + elapsed * flowRate * d.speedMul) % 1.0;
+
+      // Radial streaming from mid-canopy arch outward toward side/rear canopy edges
+      const rad = d.baseRadius * 0.68 + prog * 0.64;
+      const cosA = Math.cos(d.angle);
+      const sinA = Math.sin(d.angle);
+
+      // Slow gravity drip downward when parked/slow, whipping cleanly aft/outward at flight speed
+      const gravityDrop = (1.0 - Math.min(1, speedNorm * 1.4)) * prog * 0.18;
+      const x = cx + cosA * rad * halfW;
+      const y = cy + (sinA * rad + gravityDrop) * halfH;
+
+      // Skip droplets below the glare shield / instrument console
+      if (y > h * 0.86 || x < -30 || x > w + 30 || y < -30) continue;
+
+      // Smooth fade mask outside the central HUD combiner glass
+      const normDx = (x - clearCx) / clearRx;
+      const normDy = (y - clearCy) / clearRy;
+      const ellipDist = Math.hypot(normDx, normDy);
+      if (ellipDist < 1.02) continue;
+      const centerMask = THREE.MathUtils.clamp((ellipDist - 1.02) / 0.38, 0, 1);
+
+      // Smooth fade in & out over droplet lifetime
+      const lifeAlpha = Math.sin(prog * Math.PI);
+      const alpha = baseOpacity * d.alphaMul * centerMask * lifeAlpha;
+      if (alpha < 0.015) continue;
+
+      // Streak direction blends downward gravity trickling (0 KTS) into high-speed radial slipstream
+      const dirX = cosA * (0.35 + speedNorm * 1.25);
+      const dirY = sinA * (0.35 + speedNorm * 1.25) + (1.0 - Math.min(1, speedNorm * 1.5)) * 0.95;
+      const dirLen = Math.hypot(dirX, dirY) || 1;
+      const ux = dirX / dirLen;
+      const uy = dirY / dirLen;
+      const streakLen = (6.5 + speedNorm * 44.0) * d.speedMul;
+
+      ctx.globalAlpha = Math.min(1, alpha);
+      ctx.lineWidth = d.thickness * (1.0 - Math.min(0.32, speedNorm * 0.22));
+      ctx.beginPath();
+      ctx.moveTo(x - ux * streakLen, y - uy * streakLen);
+      ctx.lineTo(x, y);
+      ctx.stroke();
+
+      // Tiny glossy water bead highlight at leading tip of each streak
+      ctx.globalAlpha = Math.min(1, alpha * 1.15);
+      ctx.beginPath();
+      ctx.arc(x, y, d.thickness * 0.72, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  /**
+   * Renders the off-boresight F/A-18E JHMCS (Joint Helmet-Mounted Cueing System) reticle
+   * in screen center whenever the pilot turns their head > 14° off-boresight in Cockpit [1].
+   */
+  private drawJhmcsHelmetSight(
+    ctx: CanvasRenderingContext2D,
+    camera: THREE.PerspectiveCamera,
+    flight: FlightStateSnapshot,
+    carrierWorldPos: THREE.Vector3,
+    lookCtx: FreeLookHudContext,
+    alpha: number
+  ): void {
+    const cx = this.cssW * 0.5;
+    const cy = this.cssH * 0.5;
+    const radius = Math.min(this.cssW, this.cssH) * 0.115;
+    const r = THREE.MathUtils.clamp(radius, 52, 84);
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = HUD_GREEN;
+    ctx.fillStyle = HUD_GREEN;
+    ctx.shadowColor = 'rgba(43, 255, 110, 0.6)';
+    ctx.shadowBlur = 7;
+
+    // Outer segmented JHMCS circular aiming ring
+    ctx.lineWidth = 1.65;
+    for (let i = 0; i < JHMCS_ARC_ANGLES.length; i++) {
+      const baseAng = JHMCS_ARC_ANGLES[i];
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, baseAng + 0.16, baseAng + Math.PI * 0.5 - 0.16);
+      ctx.stroke();
+    }
+
+    // Precision cardinal crosshair ticks & center aiming pipper (AIM-9X / gun ready)
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(cx - r - 9, cy);
+    ctx.lineTo(cx - r + 7, cy);
+    ctx.moveTo(cx + r - 7, cy);
+    ctx.lineTo(cx + r + 9, cy);
+    ctx.moveTo(cx, cy - r - 9);
+    ctx.lineTo(cx, cy - r + 7);
+    ctx.moveTo(cx, cy + r - 7);
+    ctx.lineTo(cx, cy + r + 9);
+    ctx.stroke();
+
+    // Inner center aiming dot & micro-bracket
+    ctx.beginPath();
+    ctx.arc(cx, cy, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Top Helmet Look Heading Box
+    const hdgStr = String(Math.round(lookCtx.lookHeadingDeg) % 360).padStart(3, '0');
+    ctx.fillStyle = 'rgba(4, 16, 8, 0.65)';
+    ctx.fillRect(cx - 24, cy - r - 32, 48, 20);
+    ctx.strokeRect(cx - 24, cy - r - 32, 48, 20);
+    ctx.fillStyle = HUD_GREEN;
+    ctx.font = this.getFont(700, 12);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(hdgStr, cx, cy - r - 22);
+
+    // Subtle JHMCS & off-boresight readout beneath reticle
+    ctx.font = this.getFont(700, 10);
+    ctx.fillStyle = HUD_GREEN_SOFT;
+    ctx.fillText(`JHMCS · ${Math.round(lookCtx.offBoresightDeg)}° OFF`, cx, cy + r + 20);
+
+    // Left boxed Airspeed (KTS)
+    const ktsStr = String(Math.round(flight.airspeedKts));
+    ctx.fillStyle = 'rgba(4, 16, 8, 0.62)';
+    ctx.fillRect(cx - r - 64, cy - 11, 46, 22);
+    ctx.strokeStyle = flight.stallWarning ? HUD_RED : HUD_GREEN;
+    ctx.strokeRect(cx - r - 64, cy - 11, 46, 22);
+    ctx.fillStyle = flight.stallWarning ? HUD_RED : HUD_GREEN;
+    ctx.font = this.getFont(700, 12);
+    ctx.textAlign = 'right';
+    ctx.fillText(ktsStr, cx - r - 23, cy + 0.5);
+    ctx.font = this.getFont(600, 9);
+    ctx.fillStyle = HUD_GREEN_SOFT;
+    ctx.fillText('KTS', cx - r - 23, cy - 18);
+
+    // Right boxed Altitude (ALT FT)
+    const altStr = String(Math.round(flight.altitudeFt));
+    ctx.fillStyle = 'rgba(4, 16, 8, 0.62)';
+    ctx.fillRect(cx + r + 18, cy - 11, 52, 22);
+    ctx.strokeStyle = HUD_GREEN;
+    ctx.strokeRect(cx + r + 18, cy - 11, 52, 22);
+    ctx.fillStyle = HUD_GREEN;
+    ctx.font = this.getFont(700, 12);
+    ctx.textAlign = 'left';
+    ctx.fillText(altStr, cx + r + 23, cy + 0.5);
+    ctx.font = this.getFont(600, 9);
+    ctx.fillStyle = HUD_GREEN_SOFT;
+    ctx.fillText('ALT', cx + r + 23, cy - 18);
+
+    // CVN-76 TACAN Waypoint Diamond in JHMCS visor (projected onto carrier or clamped to visor perimeter)
+    const visorFrame = this.visorFrameCache;
+    visorFrame.left = 36;
+    visorFrame.top = 56;
+    visorFrame.right = this.cssW - 36;
+    visorFrame.bottom = this.cssH - 56;
+    visorFrame.cx = cx;
+    visorFrame.cy = cy;
+    visorFrame.scale = 0.95;
+    this.drawCarrierWaypoint(ctx, camera, flight, carrierWorldPos, visorFrame);
+
+    ctx.restore();
+  }
+
+  private drawFreeLookPill(ctx: CanvasRenderingContext2D, text: string): void {
+    ctx.save();
+    ctx.font = this.getFont(700, 10.5);
+    const w = ctx.measureText(text).width + 20;
+    const x = this.cssW * 0.5 - w * 0.5;
+    const y = this.cssH - 36;
+    ctx.shadowBlur = 4;
+    ctx.fillStyle = 'rgba(5, 16, 11, 0.78)';
+    ctx.fillRect(x, y, w, 22);
+    ctx.strokeStyle = 'rgba(43, 255, 110, 0.55)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x, y, w, 22);
+    ctx.fillStyle = HUD_GREEN;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, this.cssW * 0.5, y + 11);
+    ctx.restore();
+  }
+
+  private computeHudFrame(
+    cameraMode: CameraMode,
+    glassRect: HudGlassScreenRect | null
+  ): HudFrameRect {
+    const out = this.hudFrameCache;
+    if (cameraMode === 'COCKPIT' && glassRect && glassRect.valid) {
+      // Pad slightly inside physical glass edges so tapes sit cleanly inside combiner frame
+      const padX = glassRect.width * 0.03;
+      const padY = glassRect.height * 0.03;
+      const left = glassRect.left + padX;
+      const top = glassRect.top + padY;
+      const width = Math.max(150, glassRect.width - padX * 2);
+      const height = Math.max(130, glassRect.height - padY * 2);
+      out.left = left;
+      out.top = top;
+      out.right = left + width;
+      out.bottom = top + height;
+      out.cx = glassRect.cx;
+      out.cy = glassRect.cy;
+      out.width = width;
+      out.height = height;
+      out.scale = THREE.MathUtils.clamp(height / 340, 0.58, 1.15);
+      return out;
+    }
+
+    // Sleek tactical HUD area for Chase view [2]
+    const width = Math.min(this.cssW * 0.62, 700);
+    const height = Math.min(this.cssH * 0.66, 520);
+    const cx = this.cssW * 0.5;
+    const cy = this.cssH * 0.48;
+    out.left = cx - width * 0.5;
+    out.top = cy - height * 0.5;
+    out.right = cx + width * 0.5;
+    out.bottom = cy + height * 0.5;
+    out.cx = cx;
+    out.cy = cy;
+    out.width = width;
+    out.height = height;
+    out.scale = THREE.MathUtils.clamp(height / 430, 0.78, 1.15);
+    return out;
+  }
+
+  private drawPitchLadder(
+    ctx: CanvasRenderingContext2D,
+    camera: THREE.PerspectiveCamera,
+    flight: FlightStateSnapshot,
+    frame: { cx: number; cy: number; width: number; height: number; scale: number },
+    boreX: number,
+    boreY: number
+  ): void {
+    // True optical collimation: pixels per degree matching active camera vertical FOV
+    const fovRad = THREE.MathUtils.degToRad(camera.fov);
+    const pxPerRad = (this.cssH * 0.5) / Math.tan(fovRad * 0.5);
+    const pxPerDeg = pxPerRad * (Math.PI / 180);
+
+    const rollRad = THREE.MathUtils.degToRad(flight.rollDeg);
+    const pitchDeg = flight.pitchDeg;
+
+    ctx.save();
+    // Clip pitch ladder to clean central column between airspeed & altitude tapes
+    const colHalfW = frame.width * 0.27;
+    const colTop = frame.cy - frame.height * 0.34;
+    const colHeight = frame.height * 0.68;
+    ctx.beginPath();
+    ctx.rect(frame.cx - colHalfW, colTop, colHalfW * 2, colHeight);
+    ctx.clip();
+
+    ctx.translate(boreX, boreY);
+    // Banking right (+roll) tilts artificial horizon counter-clockwise (-rollRad in canvas)
+    ctx.rotate(-rollRad);
+
+    const s = frame.scale;
+    const gapHalf = 19 * s;
+    const barLen = 36 * s;
+    const horizonLen = 88 * s;
+    const tickH = 7 * s;
+    const fontSize = Math.max(9, Math.round(11 * s));
+    ctx.font = `700 ${fontSize}px "JetBrains Mono", monospace`;
+    ctx.textBaseline = 'middle';
+
+    // Draw 5° rungs from -90° to +90° within visible vertical window
+    const minDeg = Math.max(-90, Math.floor((pitchDeg - 32) / 5) * 5);
+    const maxDeg = Math.min(90, Math.ceil((pitchDeg + 32) / 5) * 5);
+
+    for (let deg = minDeg; deg <= maxDeg; deg += 5) {
+      const y = (pitchDeg - deg) * pxPerDeg;
+      if (Math.abs(y) > frame.height * 0.65) continue;
+
+      if (deg === 0) {
+        // Wide solid Artificial Horizon line
+        ctx.strokeStyle = HUD_GREEN;
+        ctx.lineWidth = 1.6 * s;
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(-horizonLen, y);
+        ctx.lineTo(-gapHalf, y);
+        ctx.moveTo(gapHalf, y);
+        ctx.lineTo(horizonLen, y);
+        ctx.stroke();
+        continue;
+      }
+
+      const isNeg = deg < 0;
+      const tickDir = isNeg ? -1 : 1; // Positive rungs tick downward toward horizon, negative upward
+      ctx.strokeStyle = isNeg ? HUD_GREEN_SOFT : HUD_GREEN;
+      ctx.lineWidth = 1.35 * s;
+      ctx.setLineDash(isNeg ? [5 * s, 4 * s] : []);
+
+      // Left pitch bar + end tick
+      ctx.beginPath();
+      ctx.moveTo(-gapHalf - barLen, y);
+      ctx.lineTo(-gapHalf, y);
+      ctx.lineTo(-gapHalf, y + tickDir * tickH);
+      ctx.stroke();
+
+      // Right pitch bar + end tick
+      ctx.beginPath();
+      ctx.moveTo(gapHalf + barLen, y);
+      ctx.lineTo(gapHalf, y);
+      ctx.lineTo(gapHalf, y + tickDir * tickH);
+      ctx.stroke();
+
+      // Degree numerals on outer tips
+      ctx.setLineDash([]);
+      ctx.fillStyle = HUD_GREEN;
+      const label = String(Math.abs(deg)).padStart(2, '0');
+      ctx.textAlign = 'right';
+      ctx.fillText(label, -gapHalf - barLen - 4 * s, y);
+      ctx.textAlign = 'left';
+      ctx.fillText(label, gapHalf + barLen + 4 * s, y);
+    }
+
+    ctx.restore();
+  }
+
+  /**
+   * Fixed aircraft waterline / nose boresight symbol (-v-).
+   */
+  private drawWaterline(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    cy: number,
+    s: number
+  ): void {
+    ctx.strokeStyle = HUD_GREEN;
+    ctx.lineWidth = 1.7 * s;
+    ctx.beginPath();
+    ctx.moveTo(cx - 14 * s, cy);
+    ctx.lineTo(cx - 6 * s, cy);
+    ctx.lineTo(cx - 3 * s, cy + 5 * s);
+    ctx.lineTo(cx, cy);
+    ctx.lineTo(cx + 3 * s, cy + 5 * s);
+    ctx.lineTo(cx + 6 * s, cy);
+    ctx.lineTo(cx + 14 * s, cy);
+    ctx.stroke();
+  }
+
+  /**
+   * Live Flight Path Marker / Velocity Vector (-o-) projected from true 3D velocity.
+   */
+  private drawVelocityVector(
+    ctx: CanvasRenderingContext2D,
+    camera: THREE.PerspectiveCamera,
+    flight: FlightStateSnapshot,
+    aircraftPos: THREE.Vector3,
+    aircraftVel: THREE.Vector3,
+    frame: { left: number; top: number; right: number; bottom: number; cx: number; cy: number; scale: number },
+    boreX: number,
+    boreY: number
+  ): void {
+    let vx = boreX;
+    let vy = boreY;
+    let clamped = false;
+
+    const speed = aircraftVel.length();
+    if (speed > 6 && flight.phase !== 'DECK_READY') {
+      // Project distant point along aircraft velocity vector
+      this.tmpWorldPt.copy(aircraftPos).addScaledVector(aircraftVel, 1200 / speed);
+      this.tmpProj.copy(this.tmpWorldPt).project(camera);
+      if (this.tmpProj.z < 1) {
+        vx = (this.tmpProj.x * 0.5 + 0.5) * this.cssW;
+        vy = (-this.tmpProj.y * 0.5 + 0.5) * this.cssH;
+      } else {
+        clamped = true;
+      }
+
+      const pad = 26 * frame.scale;
+      const minX = frame.left + pad;
+      const maxX = frame.right - pad;
+      const minY = frame.top + pad;
+      const maxY = frame.bottom - pad;
+      if (vx < minX || vx > maxX || vy < minY || vy > maxY) {
+        clamped = true;
+        vx = THREE.MathUtils.clamp(vx, minX, maxX);
+        vy = THREE.MathUtils.clamp(vy, minY, maxY);
+      }
+    }
+
+    const s = frame.scale;
+    const r = 6.5 * s;
+    ctx.save();
+    ctx.strokeStyle = clamped ? HUD_GREEN_SOFT : HUD_GREEN;
+    ctx.lineWidth = 1.75 * s;
+    if (clamped) ctx.setLineDash([3 * s, 3 * s]);
+
+    // Circle (-o-)
+    ctx.beginPath();
+    ctx.arc(vx, vy, r, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Left & right velocity vector wings + top tail fin
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.moveTo(vx - r, vy);
+    ctx.lineTo(vx - r - 10 * s, vy);
+    ctx.moveTo(vx + r, vy);
+    ctx.lineTo(vx + r + 10 * s, vy);
+    ctx.moveTo(vx, vy - r);
+    ctx.lineTo(vx, vy - r - 7 * s);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private drawAirspeedTape(
+    ctx: CanvasRenderingContext2D,
+    flight: FlightStateSnapshot,
+    frame: { left: number; cx: number; cy: number; width: number; height: number; scale: number },
+    isCockpit: boolean
+  ): void {
+    const s = frame.scale;
+    const tapeX = frame.left + frame.width * (isCockpit ? 0.2 : 0.16);
+    const halfH = frame.height * 0.26;
+    const kts = flight.airspeedKts;
+    const pxPerKt = 1.45 * s;
+
+    // Sliding airspeed tick scale
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(tapeX - 48 * s, frame.cy - halfH, 54 * s, halfH * 2);
+    ctx.clip();
+
+    ctx.strokeStyle = HUD_GREEN_SOFT;
+    ctx.fillStyle = HUD_GREEN;
+    ctx.lineWidth = 1.2 * s;
+    const tickFont = Math.max(8, Math.round(10 * s));
+    ctx.font = `600 ${tickFont}px "JetBrains Mono", monospace`;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+
+    const minKt = Math.max(0, Math.floor((kts - 90) / 10) * 10);
+    const maxKt = Math.ceil((kts + 90) / 10) * 10;
+    for (let v = minKt; v <= maxKt; v += 10) {
+      const y = frame.cy + (kts - v) * pxPerKt;
+      const isMajor = v % 50 === 0;
+      const tickW = isMajor ? 9 * s : 5 * s;
+      ctx.beginPath();
+      ctx.moveTo(tapeX, y);
+      ctx.lineTo(tapeX - tickW, y);
+      ctx.stroke();
+      if (isMajor) {
+        ctx.fillText(String(v), tapeX - tickW - 4 * s, y);
+      }
+    }
+    ctx.restore();
+
+    // Vertical tape spine
+    ctx.strokeStyle = HUD_GREEN_DIM;
+    ctx.lineWidth = 1.2 * s;
+    ctx.beginPath();
+    ctx.moveTo(tapeX, frame.cy - halfH);
+    ctx.lineTo(tapeX, frame.cy + halfH);
+    ctx.stroke();
+
+    // Boxed Digital Airspeed Readout (KTS)
+    const boxW = 48 * s;
+    const boxH = 22 * s;
+    const bx = tapeX - boxW - 2 * s;
+    const by = frame.cy - boxH * 0.5;
+    ctx.fillStyle = 'rgba(4, 16, 8, 0.65)';
+    ctx.fillRect(bx, by, boxW, boxH);
+    ctx.strokeStyle = flight.stallWarning ? HUD_RED : HUD_GREEN;
+    ctx.lineWidth = 1.6 * s;
+    ctx.strokeRect(bx, by, boxW, boxH);
+
+    ctx.fillStyle = flight.stallWarning ? HUD_RED : HUD_GREEN;
+    const valFont = Math.max(11, Math.round(14 * s));
+    ctx.font = `700 ${valFont}px "JetBrains Mono", monospace`;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(Math.round(kts)), bx + boxW - 5 * s, frame.cy + 0.5);
+
+    // KTS label above & MACH readout below
+    const subFont = Math.max(8, Math.round(10 * s));
+    ctx.font = `700 ${subFont}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = HUD_GREEN;
+    ctx.textAlign = 'right';
+    ctx.fillText('KTS', tapeX - 4 * s, frame.cy - halfH - 8 * s);
+    const isSupersonic = flight.machNumber >= 1.0;
+    ctx.fillStyle = isSupersonic ? HUD_CYAN : HUD_GREEN;
+    ctx.fillText(
+      isSupersonic ? `MACH ${flight.machNumber.toFixed(2)}` : `M ${flight.machNumber.toFixed(2)}`,
+      tapeX - 2 * s,
+      frame.cy + halfH + 12 * s
+    );
+  }
+
+  private drawAltitudeTape(
+    ctx: CanvasRenderingContext2D,
+    flight: FlightStateSnapshot,
+    frame: { right: number; cx: number; cy: number; width: number; height: number; scale: number },
+    isCockpit: boolean
+  ): void {
+    const s = frame.scale;
+    const tapeX = frame.right - frame.width * (isCockpit ? 0.2 : 0.16);
+    const halfH = frame.height * 0.26;
+    const alt = flight.altitudeFt;
+    const pxPerFt = 0.145 * s;
+
+    // Sliding altitude scale (ticks every 100 ft, labels every 500 ft)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(tapeX - 4 * s, frame.cy - halfH, 60 * s, halfH * 2);
+    ctx.clip();
+
+    ctx.strokeStyle = HUD_GREEN_SOFT;
+    ctx.fillStyle = HUD_GREEN;
+    ctx.lineWidth = 1.2 * s;
+    const tickFont = Math.max(8, Math.round(10 * s));
+    ctx.font = `600 ${tickFont}px "JetBrains Mono", monospace`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+
+    const minAlt = Math.max(0, Math.floor((alt - 900) / 100) * 100);
+    const maxAlt = Math.ceil((alt + 900) / 100) * 100;
+    for (let a = minAlt; a <= maxAlt; a += 100) {
+      const y = frame.cy + (alt - a) * pxPerFt;
+      const isMajor = a % 500 === 0;
+      const tickW = isMajor ? 9 * s : 5 * s;
+      ctx.beginPath();
+      ctx.moveTo(tapeX, y);
+      ctx.lineTo(tapeX + tickW, y);
+      ctx.stroke();
+      if (isMajor) {
+        const label = a >= 1000 ? `${(a / 1000).toFixed(1)}K` : String(a);
+        ctx.fillText(label, tapeX + tickW + 4 * s, y);
+      }
+    }
+    ctx.restore();
+
+    // Vertical tape spine
+    ctx.strokeStyle = HUD_GREEN_DIM;
+    ctx.lineWidth = 1.2 * s;
+    ctx.beginPath();
+    ctx.moveTo(tapeX, frame.cy - halfH);
+    ctx.lineTo(tapeX, frame.cy + halfH);
+    ctx.stroke();
+
+    // Boxed Digital Altitude Readout (ALT FT)
+    const boxW = 54 * s;
+    const boxH = 22 * s;
+    const bx = tapeX + 2 * s;
+    const by = frame.cy - boxH * 0.5;
+    ctx.fillStyle = 'rgba(4, 16, 8, 0.65)';
+    ctx.fillRect(bx, by, boxW, boxH);
+    ctx.strokeStyle = HUD_GREEN;
+    ctx.lineWidth = 1.6 * s;
+    ctx.strokeRect(bx, by, boxW, boxH);
+
+    ctx.fillStyle = HUD_GREEN;
+    const valFont = Math.max(11, Math.round(13.5 * s));
+    ctx.font = `700 ${valFont}px "JetBrains Mono", monospace`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(Math.round(alt)), bx + 5 * s, frame.cy + 0.5);
+
+    // ALT FT header & Vertical Speed (VSI)
+    const subFont = Math.max(8, Math.round(10 * s));
+    ctx.font = `700 ${subFont}px "JetBrains Mono", monospace`;
+    ctx.fillText('ALT FT', tapeX + 4 * s, frame.cy - halfH - 8 * s);
+
+    // Radar Altitude (RALT) shown below 5,000 ft
+    if (flight.radarAltFt < 5000) {
+      const lowAlt = flight.radarAltFt < 160 && !flight.onDeck && flight.gearProgress < 0.85;
+      ctx.fillStyle = lowAlt ? HUD_AMBER : HUD_GREEN;
+      ctx.fillText(`R ${Math.round(flight.radarAltFt)} FT`, tapeX + 2 * s, frame.cy + halfH + 12 * s);
+    }
+
+    // Subtle VSI climb/sink indicator next to altitude box
+    const vsi = Math.round(flight.verticalSpeedFpm / 100) * 100;
+    if (Math.abs(vsi) >= 200) {
+      ctx.fillStyle = HUD_GREEN_SOFT;
+      ctx.font = `600 ${Math.max(8, Math.round(9.5 * s))}px "JetBrains Mono", monospace`;
+      ctx.fillText(`${vsi > 0 ? '+' : ''}${vsi}`, bx + 4 * s, by - 9 * s);
+    }
+  }
+
+  private drawHeadingTape(
+    ctx: CanvasRenderingContext2D,
+    flight: FlightStateSnapshot,
+    frame: { top: number; cx: number; width: number; height: number; scale: number },
+    isCockpit: boolean
+  ): void {
+    const s = frame.scale;
+    const tapeY = frame.top + frame.height * (isCockpit ? 0.14 : 0.11);
+    const halfW = frame.width * 0.25;
+    const hdg = flight.headingDeg;
+    const pxPerDeg = 3.2 * s;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(frame.cx - halfW, tapeY - 22 * s, halfW * 2, 28 * s);
+    ctx.clip();
+
+    ctx.strokeStyle = HUD_GREEN_SOFT;
+    ctx.fillStyle = HUD_GREEN;
+    ctx.lineWidth = 1.2 * s;
+    const tickFont = Math.max(8, Math.round(10 * s));
+    ctx.font = `600 ${tickFont}px "JetBrains Mono", monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+
+    const startDeg = Math.floor((hdg - 35) / 5) * 5;
+    const endDeg = Math.ceil((hdg + 35) / 5) * 5;
+    for (let d = startDeg; d <= endDeg; d += 5) {
+      const x = frame.cx + (d - hdg) * pxPerDeg;
+      const isMajor = d % 10 === 0;
+      const tickH = isMajor ? 7 * s : 4 * s;
+      ctx.beginPath();
+      ctx.moveTo(x, tapeY);
+      ctx.lineTo(x, tapeY - tickH);
+      ctx.stroke();
+
+      if (isMajor) {
+        const norm = ((d % 360) + 360) % 360;
+        const lbl = norm === 0 ? '36' : String(norm / 10).padStart(2, '0');
+        ctx.fillText(lbl, x, tapeY - tickH - 2 * s);
+      }
+    }
+
+    // Carrier TACAN heading bug caret on the compass tape
+    const brgDelta = ((flight.carrierBearingDeg - hdg + 540) % 360) - 180;
+    const bugX = frame.cx + THREE.MathUtils.clamp(brgDelta, -30, 30) * pxPerDeg;
+    ctx.fillStyle = HUD_CYAN;
+    ctx.beginPath();
+    ctx.moveTo(bugX, tapeY + 1 * s);
+    ctx.lineTo(bugX - 4 * s, tapeY + 6 * s);
+    ctx.lineTo(bugX + 4 * s, tapeY + 6 * s);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    // Tape baseline
+    ctx.strokeStyle = HUD_GREEN_DIM;
+    ctx.lineWidth = 1.1 * s;
+    ctx.beginPath();
+    ctx.moveTo(frame.cx - halfW, tapeY);
+    ctx.lineTo(frame.cx + halfW, tapeY);
+    ctx.stroke();
+
+    // Center boxed 3-digit HDG readout
+    const boxW = 38 * s;
+    const boxH = 18 * s;
+    ctx.fillStyle = 'rgba(4, 16, 8, 0.72)';
+    ctx.fillRect(frame.cx - boxW * 0.5, tapeY - 22 * s, boxW, boxH);
+    ctx.strokeStyle = HUD_GREEN;
+    ctx.lineWidth = 1.5 * s;
+    ctx.strokeRect(frame.cx - boxW * 0.5, tapeY - 22 * s, boxW, boxH);
+
+    ctx.fillStyle = HUD_GREEN;
+    ctx.font = `700 ${Math.max(10, Math.round(12 * s))}px "JetBrains Mono", monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const hdgText = String(Math.round(hdg) % 360).padStart(3, '0');
+    ctx.fillText(hdgText, frame.cx, tapeY - 13 * s);
+  }
+
+  /**
+   * Draws AoA (α), G-load, proportional Throttle bar (0%-100% + IDLE/MIL/AB),
+   * and Gear (GEAR TRANS amber / GEAR DN green / off when up), Flaps, Hook, Airbrake status.
+   */
+  private drawFlightDataCluster(
+    ctx: CanvasRenderingContext2D,
+    flight: FlightStateSnapshot,
+    frame: { left: number; right: number; bottom: number; cx: number; width: number; height: number; scale: number },
+    isCockpit: boolean,
+    elapsed: number
+  ): void {
+    const s = frame.scale;
+    const font = `700 ${Math.max(8.5, Math.round(10.5 * s))}px "JetBrains Mono", monospace`;
+    ctx.font = font;
+    ctx.textBaseline = 'middle';
+
+    // Lower-left block: α AoA, G-load, and proportional Throttle bar
+    const lx = frame.left + frame.width * (isCockpit ? 0.05 : 0.04);
+    const by = frame.bottom - frame.height * (isCockpit ? 0.14 : 0.11);
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = flight.stallWarning ? HUD_RED : HUD_GREEN;
+    ctx.fillText(`α ${flight.aoaDeg.toFixed(1)}°`, lx, by - 26 * s);
+
+    ctx.fillStyle = Math.abs(flight.gLoad) > 6.5 ? HUD_AMBER : HUD_GREEN;
+    ctx.fillText(`G ${flight.gLoad.toFixed(1)}`, lx, by - 12 * s);
+
+    // Proportional Throttle bar with 84% MIL detent tick + exact numeric percentage
+    const barW = 64 * s;
+    const barH = 8 * s;
+    const barY = by + 2 * s;
+    const ab = flight.afterburner;
+    const thrPct = Math.round(flight.throttle * 100);
+    const thrLabel = ab
+      ? `${thrPct}% AB`
+      : thrPct >= 83
+        ? `${thrPct}% MIL`
+        : thrPct <= 1
+          ? '0% IDLE'
+          : `${thrPct}%`;
+
+    ctx.strokeStyle = ab ? HUD_AMBER : HUD_GREEN;
+    ctx.lineWidth = 1.2 * s;
+    ctx.strokeRect(lx, barY, barW, barH);
+
+    // 84% MIL / 85% AB detent tick
+    ctx.beginPath();
+    ctx.moveTo(lx + barW * 0.84, barY - 2 * s);
+    ctx.lineTo(lx + barW * 0.84, barY + barH + 2 * s);
+    ctx.stroke();
+
+    ctx.fillStyle = ab ? HUD_AMBER : HUD_GREEN;
+    ctx.fillRect(lx + 1, barY + 1, Math.max(0, (barW - 2) * flight.throttle), barH - 2);
+    ctx.fillText(thrLabel, lx + barW + 5 * s, barY + barH * 0.5);
+
+    // Lower-right block: GEAR DN / GEAR TRANS (amber), FLAP, HOOK, BRK, INV indicators
+    const rx = frame.right - frame.width * (isCockpit ? 0.05 : 0.04);
+    ctx.textAlign = 'right';
+    let cursorX = rx;
+    const tagY = by + 5 * s;
+
+    if (flight.invertPitch) {
+      cursorX = this.drawStatusTag(ctx, 'INV', true, HUD_CYAN, cursorX, tagY, s);
+    }
+    cursorX = this.drawStatusTag(ctx, 'BRK', flight.airbrake, HUD_AMBER, cursorX, tagY, s);
+    cursorX = this.drawStatusTag(ctx, 'HOOK', flight.hookDown, HUD_AMBER, cursorX, tagY, s);
+    cursorX = this.drawStatusTag(ctx, 'FLAP', flight.flapsDown, HUD_GREEN, cursorX, tagY, s);
+    if (flight.gearTransit) {
+      const showBlink = Math.sin(elapsed * 12) > -0.2;
+      this.drawStatusTag(ctx, 'GEAR TRANS', showBlink, HUD_AMBER, cursorX, tagY, s);
+    } else if (flight.gearProgress >= 0.99) {
+      this.drawStatusTag(ctx, 'GEAR DN', true, HUD_GREEN, cursorX, tagY, s);
+    }
+
+    // TACAN distance summary above lower-right status strip
+    ctx.fillStyle = HUD_CYAN;
+    ctx.fillText(
+      `TCN 76X  ${flight.carrierDistanceNm.toFixed(1)} NM`,
+      rx,
+      by - 12 * s
+    );
+  }
+
+  private drawStatusTag(
+    ctx: CanvasRenderingContext2D,
+    text: string,
+    active: boolean,
+    color: string,
+    cursorX: number,
+    y: number,
+    s: number
+  ): number {
+    ctx.fillStyle = active ? color : HUD_GREEN_DIM;
+    ctx.fillText(text, cursorX, y);
+    return cursorX - (text.length * 6.7 + 7) * s;
+  }
+
+  /**
+   * Projects a crisp green TACAN Waypoint Diamond onto CVN-76 (or clamps it to the HUD
+   * frame edge with a direction arrow when off-screen) so the pilot can always fly home.
+   */
+  private drawCarrierWaypoint(
+    ctx: CanvasRenderingContext2D,
+    camera: THREE.PerspectiveCamera,
+    flight: FlightStateSnapshot,
+    carrierWorldPos: THREE.Vector3,
+    frame: { left: number; top: number; right: number; bottom: number; cx: number; cy: number; scale: number }
+  ): void {
+    // Don't clutter HUD while sitting directly on the carrier deck (< 0.12 NM)
+    if (flight.carrierDistanceNm < 0.12 && flight.onDeck) return;
+
+    const s = frame.scale;
+
+    // Transform carrier position into camera local space to reliably handle behind-camera cases
+    this.tmpInvCamQuat.copy(camera.quaternion).invert();
+    this.tmpCamLocal.copy(carrierWorldPos).sub(camera.position).applyQuaternion(this.tmpInvCamQuat);
+
+    let sx: number;
+    let sy: number;
+    const inFront = this.tmpCamLocal.z < -1.0;
+
+    if (inFront) {
+      this.tmpProj.copy(carrierWorldPos).project(camera);
+      sx = (this.tmpProj.x * 0.5 + 0.5) * this.cssW;
+      sy = (-this.tmpProj.y * 0.5 + 0.5) * this.cssH;
+    } else {
+      // Carrier is behind camera: push vector cleanly toward the nearest HUD edge
+      const dirX = this.tmpCamLocal.x;
+      const dirY = -this.tmpCamLocal.y;
+      const len = Math.hypot(dirX, dirY) || 1;
+      sx = frame.cx + (dirX / len) * 2000;
+      sy = frame.cy + (dirY / len) * 2000;
+    }
+
+    const margin = 20 * s;
+    const minX = frame.left + margin;
+    const maxX = frame.right - margin;
+    const minY = frame.top + margin + 18 * s;
+    const maxY = frame.bottom - margin - 20 * s;
+
+    const isOffFrame = !inFront || sx < minX || sx > maxX || sy < minY || sy > maxY;
+    let drawX = sx;
+    let drawY = sy;
+
+    if (isOffFrame) {
+      // Ray-clamp cleanly from HUD center onto the HUD frame perimeter
+      const dx = sx - frame.cx;
+      const dy = sy - frame.cy;
+      const halfW = (maxX - minX) * 0.5;
+      const halfH = (maxY - minY) * 0.5;
+      const cx = (minX + maxX) * 0.5;
+      const cy = (minY + maxY) * 0.5;
+      const scaleX = Math.abs(dx) > 1e-4 ? halfW / Math.abs(dx) : Infinity;
+      const scaleY = Math.abs(dy) > 1e-4 ? halfH / Math.abs(dy) : Infinity;
+      const t = Math.min(scaleX, scaleY);
+      drawX = cx + dx * t;
+      drawY = cy + dy * t;
+    }
+
+    ctx.save();
+    ctx.strokeStyle = HUD_GREEN;
+    ctx.fillStyle = HUD_GREEN;
+    ctx.lineWidth = 1.6 * s;
+
+    // Green TACAN Waypoint Diamond ◇
+    const r = 7 * s;
+    ctx.beginPath();
+    ctx.moveTo(drawX, drawY - r);
+    ctx.lineTo(drawX + r, drawY);
+    ctx.lineTo(drawX, drawY + r);
+    ctx.lineTo(drawX - r, drawY);
+    ctx.closePath();
+    ctx.stroke();
+
+    // Directional arrow pointing off-frame when clamped
+    if (isOffFrame) {
+      const ang = Math.atan2(sy - frame.cy, sx - frame.cx);
+      ctx.save();
+      ctx.translate(drawX + Math.cos(ang) * (r + 5 * s), drawY + Math.sin(ang) * (r + 5 * s));
+      ctx.rotate(ang);
+      ctx.beginPath();
+      ctx.moveTo(5 * s, 0);
+      ctx.lineTo(-3 * s, -3.5 * s);
+      ctx.lineTo(-3 * s, 3.5 * s);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Distance label (NM)
+    ctx.font = this.getFont(700, Math.max(8, Math.round(9.5 * s)));
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(`CVN ${flight.carrierDistanceNm.toFixed(1)}NM`, drawX, drawY + r + 3 * s);
+    ctx.restore();
+  }
+
+  private drawBanner(
+    ctx: CanvasRenderingContext2D,
+    text: string,
+    subText: string | null,
+    color: string,
+    y: number,
+    alpha: number
+  ): void {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.font = this.getFont(700, 14);
+    const tw = ctx.measureText(text).width;
+    const bw = Math.max(tw + 28, subText ? 300 : 210);
+    const bh = subText ? 46 : 28;
+
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 10;
+    ctx.fillStyle = 'rgba(5, 14, 10, 0.78)';
+    ctx.fillRect(this.cssW * 0.5 - bw * 0.5, y - bh * 0.5, bw, bh);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.6;
+    ctx.strokeRect(this.cssW * 0.5 - bw * 0.5, y - bh * 0.5, bw, bh);
+
+    ctx.fillStyle = color;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, this.cssW * 0.5, subText ? y - 8 : y);
+    if (subText) {
+      ctx.font = this.getFont(600, 11);
+      ctx.fillText(subText, this.cssW * 0.5, y + 11);
+    }
+    ctx.restore();
+  }
+
+  /**
+   * Renders crisp phase prompts & warnings (CAT 1 READY, STALL, WIRE TRAP, BOLTER, CRASH).
+   */
+  private drawPhaseCallouts(
+    ctx: CanvasRenderingContext2D,
+    flight: FlightStateSnapshot,
+    frame: { top: number; bottom: number; cx: number; cy: number; scale: number },
+    elapsed: number,
+    launchBlockedTimer: number
+  ): void {
+    const pulse = 0.7 + 0.3 * Math.sin(elapsed * 7.5);
+    const bannerY = Math.max(46, Math.min(frame.top - 22, 118));
+
+    if (flight.phase === 'DECK_READY') {
+      if (flight.throttle >= 0.85) {
+        this.drawBanner(ctx, 'CAT 1 READY — PRESS [SPACE] TO LAUNCH', null, HUD_GREEN, bannerY, pulse);
+      } else if (launchBlockedTimer > 0) {
+        this.drawBanner(
+          ctx,
+          'HOLD [SHIFT] OR SCROLL WHEEL TO >=85% AB FIRST',
+          `CURRENT THROTTLE: ${Math.round(flight.throttle * 100)}%`,
+          HUD_AMBER,
+          bannerY,
+          1
+        );
+      } else {
+        this.drawBanner(
+          ctx,
+          'CAT 1 HOOKED — HOLD [SHIFT] / WHEEL TO >=85% AB',
+          `THROTTLE ${Math.round(flight.throttle * 100)}%  ·  [X] 84% MIL  ·  [SPACE] LAUNCH`,
+          HUD_GREEN_SOFT,
+          bannerY,
+          0.92
+        );
+      }
+    } else if (flight.phase === 'CAT_LAUNCH') {
+      this.drawBanner(
+        ctx,
+        `CATAPULT 1 LAUNCH // ${Math.round(flight.airspeedKts)} KTS`,
+        null,
+        HUD_AMBER,
+        bannerY,
+        1
+      );
+    } else if (flight.phase === 'TRAPPED' && flight.trappedWire !== null) {
+      const grade =
+        flight.trappedWire === 3
+          ? 'OK 3-WIRE! PERFECT TRAP'
+          : flight.trappedWire === 1
+            ? '1-WIRE (LOW) — SAFE RECOVERY'
+            : `${flight.trappedWire}-WIRE — GOOD RECOVERY`;
+      this.drawBanner(
+        ctx,
+        `TRAPPED — ${flight.trappedWire} WIRE!`,
+        `${grade}  ·  PRESS [R] FOR CAT 1`,
+        HUD_CYAN,
+        bannerY,
+        1
+      );
+    } else if (flight.phase === 'CRASHED') {
+      const title =
+        flight.crashReason === 'WATER' ? 'SPLASHED IN OCEAN' : 'CARRIER DECK IMPACT';
+      this.drawBanner(ctx, title, 'PRESS [R] TO RESET ON CATAPULT 1', HUD_RED, this.cssH * 0.44, 1);
+    } else if (flight.bolterTimer > 0) {
+      this.drawBanner(ctx, 'BOLTER! BOLTER! — APPLY FULL POWER', null, HUD_AMBER, bannerY, pulse);
+    } else if (flight.stallWarning) {
+      this.drawBanner(ctx, 'STALL WARNING — LOWER NOSE / ADD POWER', null, HUD_RED, bannerY, pulse);
+    }
+  }
+
+  /**
+   * Minimal unobtrusive status strip for Chase 360° Free-Look, Camera [3] ORBIT & [4] PRI-FLY TOWER.
+   */
+  private drawExternalViewStrip(
+    ctx: CanvasRenderingContext2D,
+    flight: FlightStateSnapshot,
+    elapsed: number,
+    launchBlockedTimer: number
+  ): void {
+    const fakeFrame = this.fallbackCalloutFrame;
+    fakeFrame.top = 76;
+    fakeFrame.bottom = this.cssH - 70;
+    fakeFrame.cx = this.cssW * 0.5;
+    fakeFrame.cy = this.cssH * 0.45;
+    fakeFrame.scale = 1;
+    this.drawPhaseCallouts(ctx, flight, fakeFrame, elapsed, launchBlockedTimer);
+
+    const thrPct = Math.round(flight.throttle * 100);
+    const thrTag = flight.afterburner
+      ? `${thrPct}% AB`
+      : thrPct >= 83
+        ? `${thrPct}% MIL`
+        : thrPct <= 1
+          ? '0% IDLE'
+          : `${thrPct}%`;
+    const gearTag = flight.gearTransit
+      ? 'GEAR TRANS'
+      : flight.gearProgress >= 0.99
+        ? 'GEAR DN'
+        : 'GEAR UP';
+
+    // Compact live flight telemetry ribbon along top-center
+    const machTag =
+      flight.machNumber >= 0.65 ? `  ·  MACH ${flight.machNumber.toFixed(2)}` : '';
+    const text = `IAS ${Math.round(flight.airspeedKts)} KTS${machTag}  ·  ALT ${Math.round(
+      flight.altitudeFt
+    )} FT  ·  HDG ${String(Math.round(flight.headingDeg) % 360).padStart(
+      3,
+      '0'
+    )}°  ·  THR ${thrTag}  ·  ${gearTag}  ·  CVN ${flight.carrierDistanceNm.toFixed(1)} NM`;
+    ctx.save();
+    ctx.font = this.getFont(700, 11.5);
+    const w = ctx.measureText(text).width + 24;
+    const x = this.cssW * 0.5 - w * 0.5;
+    const y = 14;
+    ctx.shadowBlur = 4;
+    ctx.fillStyle = 'rgba(7, 15, 22, 0.72)';
+    ctx.fillRect(x, y, w, 24);
+    ctx.strokeStyle = 'rgba(43, 255, 110, 0.42)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x, y, w, 24);
+    ctx.fillStyle = HUD_GREEN;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, this.cssW * 0.5, y + 12.5);
+    ctx.restore();
+  }
+
+  private syncInvertButton(invertPitch: boolean): void {
+    const label = `[I] Pitch: ${invertPitch ? 'INVERT' : 'NORM'}`;
+    if (this.invertStatusBtn.textContent !== label) {
+      this.invertStatusBtn.textContent = label;
+      this.invertStatusBtn.classList.toggle('is-active', invertPitch);
+    }
+  }
+
+  private handleKeyDown = (event: KeyboardEvent): void => {
+    const target = event.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+    ) {
+      return;
+    }
+    if (event.key === '?' || (event.key === '/' && !event.ctrlKey && !event.metaKey)) {
+      event.preventDefault();
+      this.toggleCheatSheet();
+    }
+  };
+}

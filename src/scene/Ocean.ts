@@ -39,6 +39,16 @@ const OCEAN_PRESETS: Record<WeatherPreset, OceanPresetStyle> = {
     sunColor: 0x5c728a,
     baseDistortion: 6.2,
   },
+  NIGHT: {
+    waterColor: 0x020812,
+    sunColor: 0x99c4f8,
+    baseDistortion: 3.1,
+  },
+  'N-STORM': {
+    waterColor: 0x010409,
+    sunColor: 0x435d7a,
+    baseDistortion: 6.8,
+  },
 };
 
 const SEA_STATE_CONFIG: Record<SeaState, SeaStateMotion> = {
@@ -85,6 +95,9 @@ export class Ocean {
   public readonly group = new THREE.Group();
   private readonly water: Water;
   private readonly wakeMaterial: THREE.ShaderMaterial;
+  private readonly baseSunColor = new THREE.Color(0xfff0d4);
+  private readonly lightningSunColor = new THREE.Color(0xd8ecff);
+  private readonly carrierMotionOut: CarrierSeaMotion = { heave: 0, pitchRad: 0, rollRad: 0 };
 
   private weather: WeatherPreset = 'NOON';
   private seaState: SeaState = 'MOD';
@@ -141,16 +154,52 @@ export class Ocean {
     return this.seaState;
   }
 
-  public update(delta: number, elapsed: number, sunDirection: THREE.Vector3): void {
+  /**
+   * Smoothly recenters the 20,000m x 20,000m Three.js Water plane on the player's XZ position.
+   * Three.js Water evaluates wave normals in worldPosition.xz space, so recentering preserves
+   * 100% seamless wave/UV continuity while the carrier stern wake stays anchored at world origin.
+   */
+  public recenter(worldX: number, worldZ: number): void {
+    this.water.position.x = worldX;
+    this.water.position.z = worldZ;
+  }
+
+  public update(
+    delta: number,
+    elapsed: number,
+    sunDirection: THREE.Vector3,
+    lightningFlash = 0
+  ): void {
     const sea = SEA_STATE_CONFIG[this.seaState];
-    const stormBoost = this.weather === 'STORM' ? 1.22 : 1.0;
+    const isStorm = this.weather === 'STORM' || this.weather === 'N-STORM';
+    const stormBoost = this.weather === 'N-STORM' ? 1.32 : isStorm ? 1.22 : 1.0;
 
     this.water.material.uniforms['time'].value += delta * 0.65 * sea.timeScale * stormBoost;
     this.water.material.uniforms['sunDirection'].value.copy(sunDirection).normalize();
 
+    // Flash bright silvery-blue specular ocean highlights during lightning bolts
+    const sunColUniform = this.water.material.uniforms['sunColor'].value as THREE.Color;
+    if (lightningFlash > 0.01) {
+      sunColUniform.copy(this.baseSunColor).lerp(
+        this.lightningSunColor,
+        Math.min(1, lightningFlash * 0.92)
+      );
+    } else {
+      sunColUniform.copy(this.baseSunColor);
+    }
+
     this.wakeMaterial.uniforms['uTime'].value = elapsed;
-    this.wakeMaterial.uniforms['uBrightness'].value =
-      this.weather === 'STORM' ? 0.36 : this.weather === 'DAWN' ? 0.56 : 0.72;
+    const baseWake =
+      this.weather === 'N-STORM'
+        ? 0.14
+        : this.weather === 'NIGHT'
+          ? 0.24
+          : this.weather === 'STORM'
+            ? 0.36
+            : this.weather === 'DAWN'
+              ? 0.56
+              : 0.72;
+    this.wakeMaterial.uniforms['uBrightness'].value = Math.min(1.0, baseWake + lightningFlash * 0.58);
   }
 
   /**
@@ -158,7 +207,7 @@ export class Ocean {
    */
   public sampleCarrierMotion(elapsed: number): CarrierSeaMotion {
     const sea = SEA_STATE_CONFIG[this.seaState];
-    const stormMult = this.weather === 'STORM' ? 1.25 : 1.0;
+    const stormMult = this.weather === 'N-STORM' ? 1.32 : this.weather === 'STORM' ? 1.25 : 1.0;
     const f = sea.swellFreq;
 
     const pitchDeg =
@@ -176,16 +225,17 @@ export class Ocean {
       sea.heaveAmpMeters *
       stormMult;
 
-    return {
-      heave,
-      pitchRad: THREE.MathUtils.degToRad(pitchDeg),
-      rollRad: THREE.MathUtils.degToRad(rollDeg),
-    };
+    this.carrierMotionOut.heave = heave;
+    this.carrierMotionOut.pitchRad = THREE.MathUtils.degToRad(pitchDeg);
+    this.carrierMotionOut.rollRad = THREE.MathUtils.degToRad(rollDeg);
+    return this.carrierMotionOut;
   }
 
   private applyUniforms(): void {
     const style = OCEAN_PRESETS[this.weather];
     const sea = SEA_STATE_CONFIG[this.seaState];
+
+    this.baseSunColor.setHex(style.sunColor);
 
     const uniforms = this.water.material.uniforms;
     uniforms['waterColor'].value.setHex(style.waterColor);

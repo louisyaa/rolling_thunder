@@ -66,7 +66,7 @@ body,
   position: fixed;
   top: var(--hud-pad);
   left: var(--hud-pad);
-  max-width: min(410px, calc(100vw - 24px));
+  max-width: min(476px, calc(100vw - 24px));
   padding: 9px 11px;
   display: flex;
   flex-direction: column;
@@ -172,6 +172,34 @@ body,
 .rt-btn-lightning {
   border-color: rgba(147, 197, 253, 0.45);
   color: #bae6fd;
+}
+
+.rt-btn-audio-locked {
+  border-color: rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.11);
+  color: #fcd34d;
+}
+
+.rt-btn-audio-locked:hover {
+  border-color: rgba(251, 191, 36, 0.8);
+  color: #fef3c7;
+}
+
+.rt-btn-audio-on {
+  border-color: rgba(52, 211, 153, 0.72);
+  background: var(--ok-bg);
+  color: #6ee7b7;
+}
+
+.rt-btn-audio-on:hover {
+  border-color: #34d399;
+  color: #d1fae5;
+}
+
+.rt-btn-audio-muted {
+  border-color: rgba(148, 179, 209, 0.22);
+  background: rgba(15, 23, 34, 0.65);
+  color: var(--text-muted);
 }
 
 /* Top-right [F3] Telemetry & Drop-In Assets panel */
@@ -329,6 +357,88 @@ body,
   padding: 6px 8px;
 }
 
+/* Full-viewport 2D F/A-18E Collimated Flight HUD canvas */
+.rt-flight-hud-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.rt-hud {
+  z-index: 2;
+}
+
+/* Bottom-right collapsible Flight Controls cheat-sheet */
+.rt-controls-sheet {
+  position: fixed;
+  bottom: var(--hud-pad);
+  right: var(--hud-pad);
+  z-index: 6;
+  width: auto;
+  max-width: min(290px, calc(100vw - 24px));
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.rt-controls-header {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.rt-controls-toggle {
+  border-color: rgba(43, 255, 110, 0.36);
+  color: #a7f3c1;
+}
+
+.rt-controls-toggle:hover,
+.rt-controls-toggle.is-active {
+  border-color: #2bff6e;
+  background: rgba(43, 255, 110, 0.14);
+  color: #d9ffe5;
+}
+
+.rt-controls-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(43, 255, 110, 0.18);
+}
+
+.rt-controls-body.is-collapsed {
+  display: none;
+}
+
+.rt-ctrl-grid {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 3px 12px;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.rt-ctrl-grid span {
+  color: var(--text-muted);
+}
+
+.rt-ctrl-grid strong {
+  color: #9bfbc0;
+  font-weight: 700;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.rt-ctrl-quick {
+  display: flex;
+  gap: 5px;
+  padding-top: 3px;
+}
+
 /* Compact responsive stacking on narrow Side Panels */
 @media (max-width: 720px) {
   .rt-top-left {
@@ -343,6 +453,11 @@ body,
     width: min(244px, calc(100vw - 24px));
     max-height: calc(100vh - 180px);
     padding: 8px 9px;
+  }
+
+  .rt-controls-sheet {
+    bottom: 54px;
+    right: var(--hud-pad);
   }
 
   .rt-btn {

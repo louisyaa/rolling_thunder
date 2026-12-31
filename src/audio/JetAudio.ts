@@ -1,0 +1,992 @@
+import type * as THREE from 'three';
+import type { CameraMode, FlightStateSnapshot } from '../types';
+import {
+  type AudioCore,
+  safeExpGain,
+  safeExpRamp,
+  safeFinite,
+  safeFreq,
+  safeGain,
+  safeLinearRamp,
+  safeQ,
+  safeSetTarget,
+  safeSetValue,
+  safeTime,
+} from './AudioCore';
+
+/**
+ * Pure Web Audio API F/A-18E Twin-F414 Jet Engine & Supersonic Carrier Ops Audio Synthesizer.
+ * Shares the unified AudioCore context & master mute state with StormAudio:
+ * - Zero startup pops or blasts: ALL GainNodes initialize strictly at 0.0 before connecting
+ *   and fade in smoothly (~0.16s) ONLY after ctx.state === 'running' AND at least one valid
+ *   flight telemetry frame has calibrated all filters/oscillators to quiet deck IDLE
+ * - Continuous twin-turbine compressor whine + deep low-pass jet exhaust roar
+ *   smoothly modulated by RPM, airspeed, and camera vantage
+ * - Distinct low-frequency Afterburner rumble & combustion crackle above 85% throttle
+ * - Supersonic Cockpit silence (>= Mach 1.0): rapidly attenuates external exhaust roar to
+ *   near-silence, leaving a quiet deeply muffled structural airframe/cockpit hum
+ * - Chase Mach-Cone acoustics (>= Mach 1.0): mutes external jet audio ahead of the physical
+ *   Mach cone and restores roar with a crisp sonic boom when crossing back into the wake
+ * - Reusable double-crack N-wave sonic boom synthesizer (`triggerSonicBoom`) with distance
+ *   attenuation & speed-of-sound propagation delay (for flybys & Phase 3 AI jets)
+ * - Full AudioParam NaN / Infinity / negative-frequency / negative-time guards
+ */
+export class JetAudio {
+  private readonly audioCore: AudioCore;
+  private readonly unsubRunning: () => void;
+
+  private busGain: GainNode | null = null;
+  private canopyFilter: BiquadFilterNode | null = null;
+
+  // Continuous external engine synthesis nodes
+  private turbineOsc1: OscillatorNode | null = null;
+  private turbineOsc2: OscillatorNode | null = null;
+  private turbineFilter: BiquadFilterNode | null = null;
+  private turbineGain: GainNode | null = null;
+
+  private roarSource: AudioBufferSourceNode | null = null;
+  private roarFilter: BiquadFilterNode | null = null;
+  private roarGain: GainNode | null = null;
+
+  private abSource: AudioBufferSourceNode | null = null;
+  private abFilter: BiquadFilterNode | null = null;
+  private abLfo: OscillatorNode | null = null;
+  private abLfoGain: GainNode | null = null;
+  private abGain: GainNode | null = null;
+
+  // Quiet internal structural cockpit hum (persists cleanly during supersonic cockpit silence)
+  private cockpitHumOsc1: OscillatorNode | null = null;
+  private cockpitHumOsc2: OscillatorNode | null = null;
+  private cockpitHumNoise: AudioBufferSourceNode | null = null;
+  private cockpitHumFilter: BiquadFilterNode | null = null;
+  private cockpitHumGain: GainNode | null = null;
+
+  private noiseBuffer: AudioBuffer | null = null;
+
+  private graphBuilt = false;
+  private telemetryCalibrated = false;
+  private busFadeStarted = false;
+  private disposed = false;
+
+  private stallBeepCooldown = 0.75;
+  private startupGraceSec = 0.6;
+
+  constructor(audioCore: AudioCore) {
+    this.audioCore = audioCore;
+    this.unsubRunning = this.audioCore.onRunning((ctx, masterBus) => {
+      this.handleContextRunning(ctx, masterBus);
+    });
+  }
+
+  /**
+   * Resets transient acoustic timers & smoothly drops AB/warning state on startup or [R] Cat 1 reset.
+   */
+  public reset(): void {
+    this.stallBeepCooldown = 0.75;
+    this.startupGraceSec = 0.45;
+
+    const ctx = this.audioCore.getContext();
+    if (!this.disposed && this.graphBuilt && ctx && ctx.state === 'running') {
+      const now = safeTime(ctx);
+      safeSetTarget(this.abGain?.gain, 0.0, now, 0.04);
+      safeSetTarget(this.abLfoGain?.gain, 0.0, now, 0.04);
+    }
+  }
+
+  /**
+   * Modulates continuous turbine whine, deep jet roar, afterburner crackle,
+   * canopy acoustic attenuation, supersonic Mach-cone silence, and stall warning beeps.
+   */
+  public update(
+    delta: number,
+    flight: FlightStateSnapshot,
+    cameraMode: CameraMode,
+    cameraDistanceToJetM: number,
+    aheadOfMachCone = false
+  ): void {
+    if (this.disposed || !this.graphBuilt || !this.busGain) {
+      return;
+    }
+
+    const ctx = this.audioCore.getContext();
+    if (!ctx || ctx.state !== 'running' || !this.turbineOsc1 || !this.turbineOsc2) {
+      return;
+    }
+
+    const dt = Math.max(0, Math.min(0.1, safeFinite(delta, 0.016)));
+    if (this.startupGraceSec > 0) {
+      this.startupGraceSec = Math.max(0, this.startupGraceSec - dt);
+    }
+
+    const now = safeTime(ctx);
+    const isAlive = flight.phase !== 'CRASHED';
+    const rpm = isAlive ? Math.max(0, Math.min(1.1, safeFinite(flight.rpm, 0.16))) : 0;
+    const airspeedKts = Math.max(0, safeFinite(flight.airspeedKts, 0));
+    const throttle = Math.max(0, Math.min(1.0, safeFinite(flight.throttle, 0)));
+    const machNum = Math.max(0, safeFinite(flight.machNumber, 0));
+    const camDist = Math.max(1, safeFinite(cameraDistanceToJetM, 25));
+
+    const ktsNorm = Math.min(1.8, airspeedKts / 450);
+    const isSupersonic = isAlive && flight.phase === 'AIRBORNE' && machNum >= 1.0;
+
+    // Distance, canopy, and supersonic Mach-cone acoustic attenuation
+    let distAtten = 1.0;
+    let canopyCutoff = 16000;
+    let gainTau = 0.075;
+
+    if (cameraMode === 'COCKPIT') {
+      if (isSupersonic) {
+        // Above Mach 1.0, external exhaust sound waves can no longer catch up to the cockpit:
+        // rapidly (~0.18s) cut external exhaust/AB roar to near-silence
+        distAtten = 0.028;
+        canopyCutoff = 320;
+        gainTau = 0.055;
+      } else {
+        // Realistic sealed cockpit acoustic muffling (warm bass, smooth whine)
+        distAtten = 0.72;
+        canopyCutoff = 2600;
+        gainTau = 0.08;
+      }
+    } else if (cameraMode === 'CHASE') {
+      if (isSupersonic && aheadOfMachCone) {
+        // Camera orbited physically ahead of the Mach shock cone -> total external silence
+        distAtten = 0.0;
+        canopyCutoff = 450;
+        gainTau = 0.04;
+      } else {
+        distAtten = 0.98;
+        canopyCutoff = 12000;
+        gainTau = 0.055;
+      }
+    } else {
+      // ORBIT / PRI-FLY TOWER distance rolloff (also silent ahead of supersonic shock cone)
+      if (isSupersonic && aheadOfMachCone) {
+        distAtten = 0.0;
+        canopyCutoff = 400;
+        gainTau = 0.045;
+      } else {
+        distAtten = Math.max(0.06, Math.min(1.0, 42 / Math.max(24, camDist)));
+        canopyCutoff = Math.max(900, 11000 * distAtten);
+      }
+    }
+
+    const baseWhineHz = safeFreq(440 + rpm * 1550 + ktsNorm * 140, ctx);
+    const whineHz2 = safeFreq(baseWhineHz * 1.018, ctx);
+    const whineFilterHz = safeFreq(baseWhineHz * 1.2, ctx);
+    const whineVol = safeGain(isAlive ? (0.025 + rpm * 0.065) * distAtten : 0);
+
+    const roarCutoff = safeFreq(
+      135 + rpm * 1250 + ktsNorm * 580 + (flight.afterburner ? 520 : 0),
+      ctx
+    );
+    const roarVol = safeGain(
+      isAlive ? (0.08 + Math.pow(rpm, 1.35) * 0.34 + ktsNorm * 0.09) * distAtten : 0
+    );
+
+    const abActive = isAlive && flight.afterburner && throttle >= 0.85;
+    const abFrac = abActive ? Math.max(0.25, (throttle - 0.85) / 0.15) : 0;
+    const abVol = safeGain(abActive ? (0.28 + abFrac * 0.34) * distAtten : 0);
+    const abCutoff = safeFreq(110 + abFrac * 145, ctx);
+    const abLfoHz = Math.max(4, Math.min(60, 22 + abFrac * 14));
+    const abLfoDepth = abActive ? 48 : 0;
+
+    const inCockpit = cameraMode === 'COCKPIT' && isAlive;
+    const humVol = safeGain(
+      inCockpit ? (isSupersonic ? 0.052 + rpm * 0.022 : 0.018 + rpm * 0.018) : 0
+    );
+    const humHz1 = safeFreq(74 + rpm * 22, ctx);
+    const humHz2 = safeFreq(112 + rpm * 34, ctx);
+    const humFilterHz = safeFreq(isSupersonic ? 135 : 175, ctx);
+
+    // On first valid telemetry frame (while busGain is still 0.0!), snap parameters directly
+    // to true carrier-deck IDLE state so there is zero frequency sweep or blast on fade-in!
+    if (!this.telemetryCalibrated) {
+      this.telemetryCalibrated = true;
+
+      safeSetValue(this.canopyFilter?.frequency, safeFreq(canopyCutoff, ctx), now);
+      safeSetValue(this.turbineOsc1.frequency, baseWhineHz, now);
+      safeSetValue(this.turbineOsc2.frequency, whineHz2, now);
+      safeSetValue(this.turbineFilter?.frequency, whineFilterHz, now);
+      safeSetValue(this.turbineGain?.gain, whineVol, now);
+
+      safeSetValue(this.roarFilter?.frequency, roarCutoff, now);
+      safeSetValue(this.roarGain?.gain, roarVol, now);
+
+      safeSetValue(this.abFilter?.frequency, abCutoff, now);
+      safeSetValue(this.abLfo?.frequency, abLfoHz, now);
+      safeSetValue(this.abLfoGain?.gain, abLfoDepth, now);
+      safeSetValue(this.abGain?.gain, abVol, now);
+
+      safeSetValue(this.cockpitHumOsc1?.frequency, humHz1, now);
+      safeSetValue(this.cockpitHumOsc2?.frequency, humHz2, now);
+      safeSetValue(this.cockpitHumFilter?.frequency, humFilterHz, now);
+      safeSetValue(this.cockpitHumGain?.gain, humVol, now);
+    } else {
+      safeSetTarget(this.canopyFilter?.frequency, safeFreq(canopyCutoff, ctx), now, gainTau);
+
+      // 1. Twin-F414 Compressor Turbine Whine
+      safeSetTarget(this.turbineOsc1.frequency, baseWhineHz, now, 0.06);
+      safeSetTarget(this.turbineOsc2.frequency, whineHz2, now, 0.06);
+      safeSetTarget(this.turbineFilter?.frequency, whineFilterHz, now, 0.08);
+      safeSetTarget(this.turbineGain?.gain, whineVol, now, gainTau);
+
+      // 2. Deep Low-Pass Jet Exhaust Roar
+      safeSetTarget(this.roarFilter?.frequency, roarCutoff, now, 0.07);
+      safeSetTarget(this.roarGain?.gain, roarVol, now, gainTau);
+
+      // 3. Distinct Low-Frequency Afterburner Rumble / Crackle (>= 85% throttle)
+      safeSetTarget(this.abFilter?.frequency, abCutoff, now, 0.06);
+      safeSetTarget(this.abLfo?.frequency, abLfoHz, now, 0.08);
+      safeSetTarget(this.abLfoGain?.gain, abLfoDepth, now, 0.06);
+      safeSetTarget(this.abGain?.gain, abVol, now, gainTau);
+
+      // 4. Subtle Internal Structural Airframe / Cockpit Hum
+      safeSetTarget(this.cockpitHumOsc1?.frequency, humHz1, now, 0.1);
+      safeSetTarget(this.cockpitHumOsc2?.frequency, humHz2, now, 0.1);
+      safeSetTarget(this.cockpitHumFilter?.frequency, humFilterHz, now, 0.08);
+      safeSetTarget(this.cockpitHumGain?.gain, humVol, now, 0.07);
+    }
+
+    // Smoothly fade JetAudio bus in (~0.16s) ONLY after valid telemetry calibrated the graph!
+    if (!this.busFadeStarted) {
+      this.busFadeStarted = true;
+      this.busGain.gain.cancelScheduledValues(now);
+      safeSetValue(this.busGain.gain, 0.0, now);
+      safeLinearRamp(this.busGain.gain, 0.72, now + 0.16);
+    }
+
+    // 5. Periodic F/A-18 Stall Warning Tone (suppressed during startup / reset grace window)
+    if (this.stallBeepCooldown > 0) {
+      this.stallBeepCooldown = Math.max(0, this.stallBeepCooldown - dt);
+    }
+    if (
+      this.startupGraceSec <= 0 &&
+      flight.stallWarning &&
+      flight.phase === 'AIRBORNE' &&
+      !flight.onDeck &&
+      isAlive &&
+      !this.audioCore.isMuted() &&
+      this.stallBeepCooldown <= 0
+    ) {
+      this.playStallBeep();
+      this.stallBeepCooldown = 0.42;
+    }
+  }
+
+  /**
+   * Brief deeply muffled structural airframe thump felt inside the F/A-18E cockpit
+   * at the instant of punching past Mach 1.0 into supersonic quiet.
+   */
+  public playCockpitTransonicThump(): void {
+    const ctx = this.audioCore.getContext();
+    if (
+      this.disposed ||
+      this.startupGraceSec > 0 ||
+      !this.graphBuilt ||
+      !this.busGain ||
+      !ctx ||
+      ctx.state !== 'running' ||
+      this.audioCore.isMuted()
+    ) {
+      return;
+    }
+
+    const now = safeTime(ctx);
+    const osc = ctx.createOscillator();
+    const filter = ctx.createBiquadFilter();
+    const gain = ctx.createGain();
+    gain.gain.value = 0.0;
+
+    osc.type = 'sine';
+    safeSetValue(osc.frequency, safeFreq(72, ctx), now);
+    safeExpRamp(osc.frequency, safeFreq(24, ctx), now + 0.24);
+
+    filter.type = 'lowpass';
+    filter.frequency.value = safeFreq(150, ctx);
+
+    safeSetValue(gain.gain, 0.0, now);
+    safeLinearRamp(gain.gain, 0.42, now + 0.012);
+    safeExpRamp(gain.gain, 0.001, now + 0.28);
+
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.busGain);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        filter.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    osc.start(now);
+    osc.stop(now + 0.3);
+  }
+
+  /**
+   * Reusable authentic double-crack N-wave Sonic Boom synthesizer (for Chase Mach-cone crossings,
+   * Pri-Fly tower supersonic flybys, and Phase 3 AI/enemy supersonic aircraft).
+   * Synthesizes two ultra-sharp pressure cracks (~95ms apart) + rolling low-frequency thunder tail
+   * with physical distance attenuation and speed-of-sound propagation delay.
+   */
+  public triggerSonicBoom(
+    sourceWorldPos: THREE.Vector3,
+    listenerWorldPos: THREE.Vector3,
+    intensity = 1.0
+  ): void {
+    const ctx = this.audioCore.getContext();
+    if (
+      this.disposed ||
+      this.startupGraceSec > 0 ||
+      !this.graphBuilt ||
+      !this.busGain ||
+      !ctx ||
+      ctx.state !== 'running' ||
+      this.audioCore.isMuted() ||
+      !this.noiseBuffer
+    ) {
+      return;
+    }
+
+    const dist = safeFinite(sourceWorldPos.distanceTo(listenerWorldPos), 99999);
+    if (dist > 12000) return;
+
+    const cleanIntensity = Math.max(0, Math.min(1.5, safeFinite(intensity, 1.0)));
+    const distAtten = Math.min(1.0, 240 / Math.max(240, dist));
+    const eff = safeGain(cleanIntensity * distAtten, 1.25);
+    if (eff < 0.025) return;
+
+    const delaySec = dist < 45 ? 0 : Math.min(4.5, (dist - 45) / 340.29);
+    const t0 = safeTime(ctx, delaySec);
+    const dest = this.busGain;
+
+    const scheduleCrack = (
+      startTime: number,
+      crackGain: number,
+      subStartHz: number,
+      brightHz: number
+    ) => {
+      if (!this.noiseBuffer) return;
+
+      const nSrc = ctx.createBufferSource();
+      nSrc.buffer = this.noiseBuffer;
+      nSrc.loop = true;
+
+      const nFilter = ctx.createBiquadFilter();
+      nFilter.type = 'lowpass';
+      const fStart = safeFreq(brightHz, ctx);
+      nFilter.frequency.value = fStart;
+      safeSetValue(nFilter.frequency, fStart, startTime);
+      safeExpRamp(nFilter.frequency, safeFreq(160, ctx), startTime + 0.14);
+
+      const nGain = ctx.createGain();
+      nGain.gain.value = 0.0;
+      safeSetValue(nGain.gain, 0.0, startTime);
+      safeLinearRamp(nGain.gain, safeGain(0.88 * crackGain, 1.2), startTime + 0.004);
+      safeExpRamp(nGain.gain, safeExpGain(0.0008), startTime + 0.16);
+
+      nSrc.connect(nFilter);
+      nFilter.connect(nGain);
+      nGain.connect(dest);
+      nSrc.onended = () => {
+        try {
+          nSrc.disconnect();
+          nFilter.disconnect();
+          nGain.disconnect();
+        } catch {
+          // Ignore
+        }
+      };
+      nSrc.start(startTime);
+      nSrc.stop(startTime + 0.18);
+
+      const subOsc = ctx.createOscillator();
+      subOsc.type = 'triangle';
+      safeSetValue(subOsc.frequency, safeFreq(subStartHz, ctx), startTime);
+      safeExpRamp(subOsc.frequency, safeFreq(22, ctx), startTime + 0.22);
+
+      const subGain = ctx.createGain();
+      subGain.gain.value = 0.0;
+      safeSetValue(subGain.gain, 0.0, startTime);
+      safeLinearRamp(subGain.gain, safeGain(0.82 * crackGain, 1.2), startTime + 0.005);
+      safeExpRamp(subGain.gain, safeExpGain(0.0008), startTime + 0.25);
+
+      subOsc.connect(subGain);
+      subGain.connect(dest);
+      subOsc.onended = () => {
+        try {
+          subOsc.disconnect();
+          subGain.disconnect();
+        } catch {
+          // Ignore
+        }
+      };
+      subOsc.start(startTime);
+      subOsc.stop(startTime + 0.27);
+    };
+
+    const airBright = Math.max(650, 3200 * distAtten);
+
+    // Double-crack N-wave (bow shock + tail shock ~95ms apart)
+    scheduleCrack(t0, eff, 98, airBright);
+    scheduleCrack(t0 + 0.095, eff * 0.88, 82, airBright * 0.85);
+
+    // Rolling low-frequency atmospheric thunder tail following the double crack
+    const tailSrc = ctx.createBufferSource();
+    tailSrc.buffer = this.noiseBuffer;
+    tailSrc.loop = true;
+
+    const tailFilter = ctx.createBiquadFilter();
+    tailFilter.type = 'lowpass';
+    tailFilter.Q.value = safeQ(1.1);
+    const tailStartHz = safeFreq(Math.max(180, 320 * distAtten), ctx);
+    tailFilter.frequency.value = tailStartHz;
+    safeSetValue(tailFilter.frequency, tailStartHz, t0 + 0.05);
+    safeExpRamp(tailFilter.frequency, safeFreq(48, ctx), t0 + 1.85);
+
+    const tailGain = ctx.createGain();
+    tailGain.gain.value = 0.0;
+    safeSetValue(tailGain.gain, 0.0, t0 + 0.04);
+    safeLinearRamp(tailGain.gain, safeGain(0.46 * eff, 1.0), t0 + 0.14);
+    safeExpRamp(tailGain.gain, safeExpGain(0.0008), t0 + 1.9);
+
+    tailSrc.connect(tailFilter);
+    tailFilter.connect(tailGain);
+    tailGain.connect(dest);
+    tailSrc.onended = () => {
+      try {
+        tailSrc.disconnect();
+        tailFilter.disconnect();
+        tailGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    tailSrc.start(t0 + 0.04);
+    tailSrc.stop(t0 + 1.95);
+  }
+
+  /**
+   * Pressurized steam catapult launch whoosh + heavy shuttle release thump (~2.3s).
+   */
+  public playCatapultLaunch(): void {
+    const ctx = this.audioCore.getContext();
+    if (
+      this.disposed ||
+      !this.graphBuilt ||
+      !this.busGain ||
+      !ctx ||
+      ctx.state !== 'running' ||
+      this.audioCore.isMuted() ||
+      !this.noiseBuffer
+    ) {
+      return;
+    }
+    const now = safeTime(ctx);
+    const dest = this.busGain;
+
+    // 1. Heavy hydraulic holdback-bar release thump (pop-free 4ms attack)
+    const thumpOsc = ctx.createOscillator();
+    const thumpGain = ctx.createGain();
+    thumpGain.gain.value = 0.0;
+    thumpOsc.type = 'triangle';
+    safeSetValue(thumpOsc.frequency, safeFreq(92, ctx), now);
+    safeExpRamp(thumpOsc.frequency, safeFreq(28, ctx), now + 0.32);
+    safeSetValue(thumpGain.gain, 0.0, now);
+    safeLinearRamp(thumpGain.gain, 0.65, now + 0.004);
+    safeExpRamp(thumpGain.gain, 0.001, now + 0.38);
+    thumpOsc.connect(thumpGain);
+    thumpGain.connect(dest);
+    thumpOsc.onended = () => {
+      try {
+        thumpOsc.disconnect();
+        thumpGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    thumpOsc.start(now);
+    thumpOsc.stop(now + 0.4);
+
+    // 2. High-pressure steam catapult stroke whoosh sweeping over 2.3s
+    const steamSrc = ctx.createBufferSource();
+    steamSrc.buffer = this.noiseBuffer;
+    steamSrc.loop = true;
+
+    const steamBand = ctx.createBiquadFilter();
+    steamBand.type = 'bandpass';
+    steamBand.Q.value = safeQ(0.9);
+    steamBand.frequency.value = safeFreq(340, ctx);
+    safeSetValue(steamBand.frequency, safeFreq(340, ctx), now);
+    safeExpRamp(steamBand.frequency, safeFreq(1650, ctx), now + 1.45);
+    safeExpRamp(steamBand.frequency, safeFreq(480, ctx), now + 2.45);
+
+    const steamGain = ctx.createGain();
+    steamGain.gain.value = 0.0;
+    safeSetValue(steamGain.gain, 0.0, now);
+    safeLinearRamp(steamGain.gain, 0.42, now + 0.14);
+    safeSetValue(steamGain.gain, 0.38, now + 1.9);
+    safeExpRamp(steamGain.gain, 0.001, now + 2.55);
+
+    steamSrc.connect(steamBand);
+    steamBand.connect(steamGain);
+    steamGain.connect(dest);
+    steamSrc.onended = () => {
+      try {
+        steamSrc.disconnect();
+        steamBand.disconnect();
+        steamGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    steamSrc.start(now);
+    steamSrc.stop(now + 2.6);
+  }
+
+  /**
+   * Authentic mechanical clunk + brief hydraulic servo for gear, flaps, tailhook, or airbrake.
+   */
+  public playMechanicalClunk(kind: 'gear' | 'flaps' | 'hook' | 'brake'): void {
+    const ctx = this.audioCore.getContext();
+    if (
+      this.disposed ||
+      !this.graphBuilt ||
+      !this.busGain ||
+      !ctx ||
+      ctx.state !== 'running' ||
+      this.audioCore.isMuted()
+    ) {
+      return;
+    }
+    const now = safeTime(ctx);
+    const dest = this.busGain;
+
+    const clunkFreq = kind === 'gear' ? 110 : kind === 'hook' ? 145 : kind === 'brake' ? 185 : 220;
+    const clunkOsc = ctx.createOscillator();
+    const clunkGain = ctx.createGain();
+    clunkGain.gain.value = 0.0;
+    clunkOsc.type = 'triangle';
+    safeSetValue(clunkOsc.frequency, safeFreq(clunkFreq, ctx), now);
+    safeExpRamp(clunkOsc.frequency, safeFreq(36, ctx), now + 0.11);
+    safeSetValue(clunkGain.gain, 0.0, now);
+    safeLinearRamp(clunkGain.gain, 0.32, now + 0.004);
+    safeExpRamp(clunkGain.gain, 0.001, now + 0.13);
+    clunkOsc.connect(clunkGain);
+    clunkGain.connect(dest);
+    clunkOsc.onended = () => {
+      try {
+        clunkOsc.disconnect();
+        clunkGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    clunkOsc.start(now);
+    clunkOsc.stop(now + 0.15);
+
+    // Subtle hydraulic actuator whir
+    const servoOsc = ctx.createOscillator();
+    const servoGain = ctx.createGain();
+    servoGain.gain.value = 0.0;
+    servoOsc.type = 'sawtooth';
+    safeSetValue(servoOsc.frequency, safeFreq(280, ctx), now + 0.04);
+    safeLinearRamp(servoOsc.frequency, safeFreq(kind === 'gear' ? 360 : 320, ctx), now + 0.34);
+
+    const servoFilter = ctx.createBiquadFilter();
+    servoFilter.type = 'bandpass';
+    servoFilter.frequency.value = safeFreq(620, ctx);
+    servoFilter.Q.value = safeQ(3.0);
+
+    safeSetValue(servoGain.gain, 0.0, now + 0.04);
+    safeLinearRamp(servoGain.gain, 0.055, now + 0.09);
+    safeExpRamp(servoGain.gain, 0.001, now + 0.38);
+
+    servoOsc.connect(servoFilter);
+    servoFilter.connect(servoGain);
+    servoGain.connect(dest);
+    servoOsc.onended = () => {
+      try {
+        servoOsc.disconnect();
+        servoFilter.disconnect();
+        servoGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    servoOsc.start(now + 0.04);
+    servoOsc.stop(now + 0.4);
+  }
+
+  /**
+   * Heavy carrier landing touchdown thud + arresting wire cable runout tension zip.
+   */
+  public playWireTrap(): void {
+    const ctx = this.audioCore.getContext();
+    if (
+      this.disposed ||
+      !this.graphBuilt ||
+      !this.busGain ||
+      !ctx ||
+      ctx.state !== 'running' ||
+      this.audioCore.isMuted() ||
+      !this.noiseBuffer
+    ) {
+      return;
+    }
+    const now = safeTime(ctx);
+    const dest = this.busGain;
+
+    // 1. Slamming tire/deck impact thud
+    const thud = ctx.createOscillator();
+    const thudGain = ctx.createGain();
+    thudGain.gain.value = 0.0;
+    thud.type = 'sine';
+    safeSetValue(thud.frequency, safeFreq(105, ctx), now);
+    safeExpRamp(thud.frequency, safeFreq(24, ctx), now + 0.28);
+    safeSetValue(thudGain.gain, 0.0, now);
+    safeLinearRamp(thudGain.gain, 0.75, now + 0.004);
+    safeExpRamp(thudGain.gain, 0.001, now + 0.32);
+    thud.connect(thudGain);
+    thudGain.connect(dest);
+    thud.onended = () => {
+      try {
+        thud.disconnect();
+        thudGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    thud.start(now);
+    thud.stop(now + 0.34);
+
+    // 2. Steel arresting wire tension spool-out screech/zip over ~1.8s
+    const wireSrc = ctx.createBufferSource();
+    wireSrc.buffer = this.noiseBuffer;
+    wireSrc.loop = true;
+
+    const wireFilter = ctx.createBiquadFilter();
+    wireFilter.type = 'bandpass';
+    wireFilter.Q.value = safeQ(4.2);
+    wireFilter.frequency.value = safeFreq(980, ctx);
+    safeSetValue(wireFilter.frequency, safeFreq(980, ctx), now + 0.04);
+    safeExpRamp(wireFilter.frequency, safeFreq(220, ctx), now + 1.85);
+
+    const wireGain = ctx.createGain();
+    wireGain.gain.value = 0.0;
+    safeSetValue(wireGain.gain, 0.0, now + 0.04);
+    safeLinearRamp(wireGain.gain, 0.28, now + 0.14);
+    safeExpRamp(wireGain.gain, 0.001, now + 1.9);
+
+    wireSrc.connect(wireFilter);
+    wireFilter.connect(wireGain);
+    wireGain.connect(dest);
+    wireSrc.onended = () => {
+      try {
+        wireSrc.disconnect();
+        wireFilter.disconnect();
+        wireGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    wireSrc.start(now + 0.04);
+    wireSrc.stop(now + 1.95);
+  }
+
+  /**
+   * Ocean splashdown burst or deck crash impact sound.
+   */
+  public playCrash(isWater: boolean): void {
+    const ctx = this.audioCore.getContext();
+    if (
+      this.disposed ||
+      !this.graphBuilt ||
+      !this.busGain ||
+      !ctx ||
+      ctx.state !== 'running' ||
+      this.audioCore.isMuted() ||
+      !this.noiseBuffer
+    ) {
+      return;
+    }
+    const now = safeTime(ctx);
+    const dest = this.busGain;
+
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    src.loop = true;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    const startHz = safeFreq(isWater ? 1900 : 880, ctx);
+    filter.frequency.value = startHz;
+    safeSetValue(filter.frequency, startHz, now);
+    safeExpRamp(filter.frequency, safeFreq(140, ctx), now + (isWater ? 1.8 : 1.1));
+
+    const gain = ctx.createGain();
+    gain.gain.value = 0.0;
+    safeSetValue(gain.gain, 0.0, now);
+    safeLinearRamp(gain.gain, 0.65, now + 0.005);
+    safeExpRamp(gain.gain, 0.001, now + (isWater ? 1.95 : 1.2));
+
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(dest);
+    src.onended = () => {
+      try {
+        src.disconnect();
+        filter.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    src.start(now);
+    src.stop(now + 2.0);
+  }
+
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.unsubRunning();
+
+    const stopSafe = (node: AudioScheduledSourceNode | null) => {
+      if (!node) return;
+      try {
+        node.stop();
+        node.disconnect();
+      } catch {
+        // Ignore already stopped oscillators
+      }
+    };
+
+    stopSafe(this.turbineOsc1);
+    stopSafe(this.turbineOsc2);
+    stopSafe(this.roarSource);
+    stopSafe(this.abSource);
+    stopSafe(this.abLfo);
+    stopSafe(this.cockpitHumOsc1);
+    stopSafe(this.cockpitHumOsc2);
+    stopSafe(this.cockpitHumNoise);
+
+    this.turbineOsc1 = null;
+    this.turbineOsc2 = null;
+    this.roarSource = null;
+    this.abSource = null;
+    this.abLfo = null;
+    this.cockpitHumOsc1 = null;
+    this.cockpitHumOsc2 = null;
+    this.cockpitHumNoise = null;
+
+    if (this.busGain) {
+      try {
+        const ctx = this.audioCore.getContext();
+        if (ctx) {
+          const now = safeTime(ctx);
+          this.busGain.gain.cancelScheduledValues(now);
+          safeSetValue(this.busGain.gain, 0.0, now);
+        }
+        this.busGain.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.busGain = null;
+    }
+
+    this.graphBuilt = false;
+  }
+
+  private handleContextRunning(ctx: AudioContext, masterBus: GainNode): void {
+    if (this.disposed || this.graphBuilt) return;
+    this.buildEngineGraph(ctx, masterBus);
+    this.graphBuilt = true;
+  }
+
+  private playStallBeep(): void {
+    const ctx = this.audioCore.getContext();
+    if (!ctx || ctx.state !== 'running' || !this.busGain) return;
+    const now = safeTime(ctx);
+
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    gain.gain.value = 0.0;
+
+    osc.type = 'square';
+    safeSetValue(osc.frequency, safeFreq(880, ctx), now);
+    safeSetValue(osc.frequency, safeFreq(1040, ctx), now + 0.08);
+    safeSetValue(gain.gain, 0.0, now);
+    safeLinearRamp(gain.gain, 0.08, now + 0.005);
+    safeSetValue(gain.gain, 0.08, now + 0.14);
+    safeExpRamp(gain.gain, 0.001, now + 0.18);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = safeFreq(1100, ctx);
+    filter.Q.value = safeQ(1.6);
+
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.busGain);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        filter.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    osc.start(now);
+    osc.stop(now + 0.2);
+  }
+
+  private buildEngineGraph(ctx: AudioContext, masterBus: GainNode): void {
+    const now = safeTime(ctx);
+
+    // Strictly 0.0 before connecting to masterBus -> zero startup pop
+    this.busGain = ctx.createGain();
+    this.busGain.gain.value = 0.0;
+    this.busGain.connect(masterBus);
+
+    this.canopyFilter = ctx.createBiquadFilter();
+    this.canopyFilter.type = 'lowpass';
+    this.canopyFilter.frequency.value = safeFreq(2400, ctx);
+    this.canopyFilter.connect(this.busGain);
+
+    // Build shared 4-second stereo pink/brown noise buffer for jet roar, AB & steam SFX
+    const sampleRate = Math.max(8000, Math.floor(safeFinite(ctx.sampleRate, 48000)));
+    const len = sampleRate * 4;
+    const buf = ctx.createBuffer(2, len, sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buf.getChannelData(ch);
+      let b0 = 0;
+      let b1 = 0;
+      let b2 = 0;
+      for (let i = 0; i < len; i++) {
+        const w = Math.random() * 2 - 1;
+        b0 = 0.996 * b0 + w * 0.032;
+        b1 = 0.978 * b1 + w * 0.044;
+        b2 = 0.91 * b2 + w * 0.068;
+        data[i] = Math.max(-1, Math.min(1, (b0 + b1 + b2 + w * 0.14) * 0.85));
+      }
+    }
+    this.noiseBuffer = buf;
+
+    // 1. Twin-F414 Compressor Turbine Whine (initialized at 0.0 gain)
+    this.turbineOsc1 = ctx.createOscillator();
+    this.turbineOsc1.type = 'sawtooth';
+    this.turbineOsc1.frequency.value = safeFreq(480, ctx);
+
+    this.turbineOsc2 = ctx.createOscillator();
+    this.turbineOsc2.type = 'triangle';
+    this.turbineOsc2.frequency.value = safeFreq(489, ctx);
+
+    this.turbineFilter = ctx.createBiquadFilter();
+    this.turbineFilter.type = 'bandpass';
+    this.turbineFilter.frequency.value = safeFreq(580, ctx);
+    this.turbineFilter.Q.value = safeQ(2.8);
+
+    this.turbineGain = ctx.createGain();
+    this.turbineGain.gain.value = 0.0;
+
+    this.turbineOsc1.connect(this.turbineFilter);
+    this.turbineOsc2.connect(this.turbineFilter);
+    this.turbineFilter.connect(this.turbineGain);
+    this.turbineGain.connect(this.canopyFilter);
+    this.turbineOsc1.start(now);
+    this.turbineOsc2.start(now);
+
+    // 2. Continuous Deep Jet Exhaust Roar (initialized at 0.0 gain)
+    this.roarSource = ctx.createBufferSource();
+    this.roarSource.buffer = buf;
+    this.roarSource.loop = true;
+
+    this.roarFilter = ctx.createBiquadFilter();
+    this.roarFilter.type = 'lowpass';
+    this.roarFilter.frequency.value = safeFreq(180, ctx);
+    this.roarFilter.Q.value = safeQ(0.7);
+
+    this.roarGain = ctx.createGain();
+    this.roarGain.gain.value = 0.0;
+
+    this.roarSource.connect(this.roarFilter);
+    this.roarFilter.connect(this.roarGain);
+    this.roarGain.connect(this.canopyFilter);
+    this.roarSource.start(now);
+
+    // 3. Dedicated Low-Frequency Afterburner Rumble & Crackle Chain (initialized at 0.0 gain)
+    this.abSource = ctx.createBufferSource();
+    this.abSource.buffer = buf;
+    this.abSource.loop = true;
+
+    this.abFilter = ctx.createBiquadFilter();
+    this.abFilter.type = 'lowpass';
+    this.abFilter.frequency.value = safeFreq(125, ctx);
+    this.abFilter.Q.value = safeQ(1.9);
+
+    const shaper = ctx.createWaveShaper();
+    const curve = new Float32Array(256);
+    for (let i = 0; i < 256; i++) {
+      const x = (i * 2) / 256 - 1;
+      curve[i] = Math.tanh(x * 2.8);
+    }
+    shaper.curve = curve;
+
+    this.abGain = ctx.createGain();
+    this.abGain.gain.value = 0.0;
+
+    // LFO modulation starts strictly at 0.0 depth until AB ignites
+    this.abLfo = ctx.createOscillator();
+    this.abLfo.type = 'sawtooth';
+    this.abLfo.frequency.value = 24;
+    this.abLfoGain = ctx.createGain();
+    this.abLfoGain.gain.value = 0.0;
+    this.abLfo.connect(this.abLfoGain);
+    this.abLfoGain.connect(this.abFilter.frequency);
+    this.abLfo.start(now);
+
+    this.abSource.connect(this.abFilter);
+    this.abFilter.connect(shaper);
+    shaper.connect(this.abGain);
+    this.abGain.connect(this.canopyFilter);
+    this.abSource.start(now);
+
+    // 4. Quiet Deeply Muffled Structural Airframe / Cockpit Hum (initialized at 0.0 gain)
+    this.cockpitHumOsc1 = ctx.createOscillator();
+    this.cockpitHumOsc1.type = 'sine';
+    this.cockpitHumOsc1.frequency.value = safeFreq(78, ctx);
+
+    this.cockpitHumOsc2 = ctx.createOscillator();
+    this.cockpitHumOsc2.type = 'triangle';
+    this.cockpitHumOsc2.frequency.value = safeFreq(118, ctx);
+
+    const humOscMix = ctx.createGain();
+    humOscMix.gain.value = 0.0;
+    safeSetValue(humOscMix.gain, 0.35, now);
+
+    this.cockpitHumNoise = ctx.createBufferSource();
+    this.cockpitHumNoise.buffer = buf;
+    this.cockpitHumNoise.loop = true;
+
+    this.cockpitHumFilter = ctx.createBiquadFilter();
+    this.cockpitHumFilter.type = 'lowpass';
+    this.cockpitHumFilter.frequency.value = safeFreq(150, ctx);
+    this.cockpitHumFilter.Q.value = safeQ(0.8);
+
+    this.cockpitHumGain = ctx.createGain();
+    this.cockpitHumGain.gain.value = 0.0;
+
+    this.cockpitHumOsc1.connect(humOscMix);
+    this.cockpitHumOsc2.connect(humOscMix);
+    humOscMix.connect(this.cockpitHumFilter);
+    this.cockpitHumNoise.connect(this.cockpitHumFilter);
+    this.cockpitHumFilter.connect(this.cockpitHumGain);
+    this.cockpitHumGain.connect(this.busGain);
+
+    this.cockpitHumOsc1.start(now);
+    this.cockpitHumOsc2.start(now);
+    this.cockpitHumNoise.start(now);
+  }
+}

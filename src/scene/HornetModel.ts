@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { AssetRegistry } from '../assets/AssetProbe';
 import { formatShortError, loadDropInGlb } from '../assets/GlbLoader';
-import { STORAGE_KEYS } from '../types';
+import { STORAGE_KEYS, type WeatherPreset } from '../types';
 
 export interface JetPlacement {
   id: string;
@@ -48,34 +48,168 @@ function writeBoolStorage(key: string, value: boolean): void {
   }
 }
 
+interface AfterburnerRig {
+  group: THREE.Group;
+  leftPlume: THREE.Group;
+  rightPlume: THREE.Group;
+  plumeMaterials: THREE.ShaderMaterial[];
+  coreMaterials: THREE.MeshBasicMaterial[];
+  glowLight: THREE.PointLight;
+}
+
+interface GearNodeRig {
+  nose: THREE.Object3D | null;
+  mainL: THREE.Object3D | null;
+  mainR: THREE.Object3D | null;
+}
+
+export interface HornetFleetOptions {
+  onPlayerModelUpgraded?: () => void;
+}
+
+interface ExteriorLightsRig {
+  group: THREE.Group;
+  navSteadyMaterials: THREE.Material[];
+  redBeaconMaterials: THREE.Material[];
+  whiteStrobeMaterials: THREE.Material[];
+  slimeMaterial: THREE.MeshBasicMaterial;
+  noseSlimeMeshes: THREE.Object3D[];
+  landingLightGroup: THREE.Group;
+  landingLensMat: THREE.MeshBasicMaterial;
+  landingBeamMat: THREE.ShaderMaterial;
+  landingSpotLight: THREE.SpotLight;
+  landingSpotTarget: THREE.Object3D;
+}
+
+interface ParkedLightEntry {
+  phase: number;
+  redBeaconMat: THREE.MeshBasicMaterial;
+  redSpriteMat: THREE.SpriteMaterial;
+}
+
+interface VaporConeRig {
+  group: THREE.Group;
+  coneMat: THREE.ShaderMaterial;
+  discMat: THREE.ShaderMaterial;
+}
+
+const GLB_NOZZLE_OFFSET = { x: 0.38, y: 2.01, z: 7.95, radius: 0.31 };
+const PROC_NOZZLE_OFFSET = { x: 0.66, y: 1.87, z: 8.85, radius: 0.37 };
+const LIGHTNING_VAPOR_TINT = new THREE.Color(0xe6f4ff);
+const COCKPIT_HIDE_MAT_NAMES = new Set([
+  'Material.013',
+  'Material.006',
+  'Material.008',
+  'Material.011',
+  'Material.012',
+]);
+
 /**
- * Manages the F/A-18E/F Super Hornet air wing on the carrier deck.
- * Automatically detects and loads /models/fa18.glb (normalized to 18.3m,
- * longest horizontal axis along Z, tail-vs-nose mathematically detected so
- * nose points -Z down Cat 1, tires flush at y = 0, centered X/Z).
- * No idle afterburner glow sprites are attached in Phase 1.
+ * Manages the F/A-18E/F Super Hornet air wing on the carrier deck AND the controllable
+ * Player Hero F/A-18 (Cat 1).
+ * Features:
+ * - Normalized 18.3m /models/fa18.glb with separated GEAR_NOSE, GEAR_MAIN_L, GEAR_MAIN_R pivots
+ * - Twin blue/orange Mach-diamond afterburner plumes inside rear tailpipes (>= 85% throttle)
+ * - Authentic US Navy exterior lighting: red/green/white nav lights, 1.1 Hz vertical tail red
+ *   anti-collision beacons, double-blink dorsal/ventral white strobes, lime-green "slime"
+ *   formation strips, and retractable nose gear landing/taxi headlight cone
+ * - Procedural translucent 3D Prandtl-Glauert Mach 1 condensation vapor cone (Mach 0.94–1.06)
+ * - Persistent local clipping plane on player-only cloned materials so [1] COCKPIT shows
+ *   the real wings, LERX, dorsal spine, twin tails, lights, and Mach cone with zero clipping
  */
 export class HornetFleet {
+  /** Parked deck Hornets (attached to carrierMotionGroup so they pitch/roll with the ship) */
   public readonly group = new THREE.Group();
+  /** Controllable Hero Player F/A-18 (attached directly to scene so it launches & flies freely) */
+  public readonly playerGroup = new THREE.Group();
 
   private readonly registry: AssetRegistry;
   private readonly placements: JetPlacement[];
+  private readonly options: HornetFleetOptions;
   private readonly flipPivots: THREE.Group[] = [];
   private readonly contactShadowMaterial: THREE.MeshBasicMaterial;
+  private readonly playerShadowMaterial: THREE.MeshBasicMaterial;
   private readonly contactShadowGeo = new THREE.PlaneGeometry(14.5, 19.5);
+  private readonly glowSpriteTexture: THREE.CanvasTexture;
+
+  private readonly playerFlipPivot = new THREE.Group();
+  private readonly playerModelHolder = new THREE.Group();
+  private readonly playerShadowPad: THREE.Mesh;
+  private readonly tailhookPivot = new THREE.Group();
+  private readonly afterburner: AfterburnerRig;
+  private readonly exteriorLights: ExteriorLightsRig;
+  private readonly vaporCone: VaporConeRig;
+  private playerGearNodes: GearNodeRig = { nose: null, mainL: null, mainR: null };
+
+  // Cockpit clipping plane & player-only material/visibility tracking
+  private inCockpitView = false;
+  private readonly cockpitClipPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 3.3);
+  private readonly cockpitClipLocalNormal = new THREE.Vector3(0, 0, 1);
+  private readonly cockpitClipCutPoint = new THREE.Vector3(0, 0, -3.3);
+  private readonly cockpitClipOpenPoint = new THREE.Vector3(0, 0, -25.0);
+  private readonly tmpClipNormal = new THREE.Vector3();
+  private readonly tmpClipPoint = new THREE.Vector3();
+  private readonly tmpClipQuat = new THREE.Quaternion();
+  private readonly playerCockpitHiddenMeshes: THREE.Object3D[] = [];
+  private readonly playerClonedMaterials: THREE.Material[] = [];
+  private readonly prewarmSavedVisibility: Array<{ obj: THREE.Object3D; visible: boolean }> = [];
+  private prewarmSavedSlimeVis = false;
+  private prewarmSavedStrobeVis: boolean[] = [];
+
+  // Parked deck Hornets night lighting
+  private readonly parkedNavMaterials: THREE.Material[] = [];
+  private readonly parkedSlimeMaterials: THREE.MeshBasicMaterial[] = [];
+  private readonly parkedBeacons: ParkedLightEntry[] = [];
 
   private usingGlb = false;
   private jetFlipped: boolean;
   private deckHeight = 20.0;
+  private currentHookAngle = 0;
+  private lastGearProgress = 1.0;
 
-  constructor(registry: AssetRegistry, placements: JetPlacement[] = DECK_JET_PLACEMENTS) {
+  constructor(
+    registry: AssetRegistry,
+    placements: JetPlacement[] = DECK_JET_PLACEMENTS,
+    options: HornetFleetOptions = {}
+  ) {
     this.registry = registry;
     this.placements = placements;
+    this.options = options;
     this.jetFlipped = readBoolStorage(STORAGE_KEYS.FLIP_JET);
     this.group.position.y = this.deckHeight;
-    this.contactShadowMaterial = this.createSharedContactShadowMaterial();
 
-    // Build procedural fallback immediately so deck is populated on frame 1
+    this.contactShadowMaterial = this.createSharedContactShadowMaterial();
+    this.playerShadowMaterial = this.contactShadowMaterial.clone();
+    this.glowSpriteTexture = this.createGlowSpriteTexture();
+
+    // Assemble standalone Player F/A-18 rig
+    this.playerGroup.name = 'player-fa18';
+    this.playerShadowPad = new THREE.Mesh(this.contactShadowGeo, this.playerShadowMaterial);
+    this.playerShadowPad.rotation.x = -Math.PI / 2;
+    this.playerShadowPad.position.y = 0.04;
+    this.playerGroup.add(this.playerShadowPad);
+
+    this.playerFlipPivot.add(this.playerModelHolder);
+
+    // Twin afterburner plumes + animated tailhook + US Navy exterior lighting + Mach 1 vapor cone
+    this.afterburner = this.buildAfterburnerRig();
+    this.playerFlipPivot.add(this.afterburner.group);
+
+    this.buildTailhookRig();
+    this.playerFlipPivot.add(this.tailhookPivot);
+
+    this.exteriorLights = this.buildPlayerExteriorLights();
+    this.playerFlipPivot.add(this.exteriorLights.group);
+    // Attach the nose gear SpotLight & target directly to playerFlipPivot so it lights the deck in [1] COCKPIT too
+    this.playerFlipPivot.add(this.exteriorLights.landingSpotLight);
+    this.playerFlipPivot.add(this.exteriorLights.landingSpotTarget);
+
+    this.vaporCone = this.buildMachVaporCone();
+    this.playerFlipPivot.add(this.vaporCone.group);
+
+    this.playerGroup.add(this.playerFlipPivot);
+
+    // Build procedural fallback immediately so deck + player jet are populated on frame 1
     this.populateWithBuilder(() => this.createProceduralHornet());
 
     // Probe and seamlessly upgrade to optimized /models/fa18.glb
@@ -102,8 +236,226 @@ export class HornetFleet {
     return this.jetFlipped;
   }
 
-  public update(_elapsed: number, _darkFactor: number): void {
-    // Reserved for Phase 2 engine spool / afterburner effects
+  /**
+   * Switches the player airframe between [1] COCKPIT (clipped forward of hz = -3.30 / cz = +1.05
+   * so real wings, LERX, dorsal spine, twin tails, lights, afterburners & Mach cone remain visible
+   * with zero overlap/clipping) and external views (clipping plane moved ahead of nose, zero shader recompile).
+   */
+  public setPlayerCockpitView(inCockpit: boolean): void {
+    this.inCockpitView = inCockpit;
+    this.playerModelHolder.visible = true;
+    this.exteriorLights.group.visible = true;
+    this.applyPlayerCockpitVisibility();
+    this.updateCockpitClipPlane();
+  }
+
+  private applyPlayerCockpitVisibility(): void {
+    for (let i = 0; i < this.playerCockpitHiddenMeshes.length; i++) {
+      this.playerCockpitHiddenMeshes[i].visible = !this.inCockpitView;
+    }
+    for (let i = 0; i < this.exteriorLights.noseSlimeMeshes.length; i++) {
+      this.exteriorLights.noseSlimeMeshes[i].visible = !this.inCockpitView;
+    }
+  }
+
+  /**
+   * Updates the player-only world-space clipping plane (zero heap allocations).
+   */
+  public updateCockpitClipPlane(): void {
+    this.playerFlipPivot.updateWorldMatrix(true, false);
+    this.playerFlipPivot.getWorldQuaternion(this.tmpClipQuat);
+    this.tmpClipNormal
+      .copy(this.cockpitClipLocalNormal)
+      .applyQuaternion(this.tmpClipQuat)
+      .normalize();
+    const refPt = this.inCockpitView ? this.cockpitClipCutPoint : this.cockpitClipOpenPoint;
+    this.tmpClipPoint.copy(refPt).applyMatrix4(this.playerFlipPivot.matrixWorld);
+    this.cockpitClipPlane.setFromNormalAndCoplanarPoint(this.tmpClipNormal, this.tmpClipPoint);
+  }
+
+  /**
+   * Temporarily makes afterburner, Mach vapor cone, tailhook, landing beam, slime & strobe meshes
+   * visible during startup renderer.compile() so first-use activation never causes a shader hitch.
+   */
+  public setPrewarmState(prewarm: boolean): void {
+    if (prewarm) {
+      this.prewarmSavedVisibility.length = 0;
+      const targets: THREE.Object3D[] = [
+        this.playerModelHolder,
+        this.afterburner.group,
+        this.vaporCone.group,
+        this.tailhookPivot,
+        this.exteriorLights.group,
+        this.exteriorLights.landingLightGroup,
+        this.playerShadowPad,
+        ...this.playerCockpitHiddenMeshes,
+        ...this.exteriorLights.noseSlimeMeshes,
+      ];
+      for (let i = 0; i < targets.length; i++) {
+        const obj = targets[i];
+        this.prewarmSavedVisibility.push({ obj, visible: obj.visible });
+        obj.visible = true;
+      }
+      this.prewarmSavedSlimeVis = this.exteriorLights.slimeMaterial.visible;
+      this.exteriorLights.slimeMaterial.visible = true;
+      this.prewarmSavedStrobeVis.length = 0;
+      for (let i = 0; i < this.exteriorLights.whiteStrobeMaterials.length; i++) {
+        const m = this.exteriorLights.whiteStrobeMaterials[i];
+        this.prewarmSavedStrobeVis.push(m.visible);
+        m.visible = true;
+      }
+    } else {
+      for (let i = 0; i < this.prewarmSavedVisibility.length; i++) {
+        const entry = this.prewarmSavedVisibility[i];
+        entry.obj.visible = entry.visible;
+      }
+      this.prewarmSavedVisibility.length = 0;
+      this.exteriorLights.slimeMaterial.visible = this.prewarmSavedSlimeVis;
+      for (let i = 0; i < this.prewarmSavedStrobeVis.length; i++) {
+        this.exteriorLights.whiteStrobeMaterials[i].visible = this.prewarmSavedStrobeVis[i];
+      }
+      this.prewarmSavedStrobeVis.length = 0;
+    }
+  }
+
+  /**
+   * Animates parked deck Hornets' steady nav lights, lime-green slime formation strips,
+   * and staggered red tail anti-collision beacons for atmospheric NIGHT / N-STORM / DAWN ops.
+   */
+  public update(elapsed: number, darkFactor: number, weather: WeatherPreset = 'NOON'): void {
+    const isNight = weather === 'NIGHT' || weather === 'N-STORM';
+    const isSlimeOn = weather === 'DAWN' || isNight;
+    const navOpacity = isNight ? 0.96 : weather === 'STORM' || weather === 'DAWN' ? 0.65 : 0.16;
+
+    for (const mat of this.parkedNavMaterials) {
+      mat.opacity = navOpacity;
+    }
+    const slimeOpacity = isNight ? 0.88 : isSlimeOn ? 0.58 : weather === 'STORM' ? 0.25 : 0.0;
+    for (const mat of this.parkedSlimeMaterials) {
+      mat.opacity = slimeOpacity;
+      mat.visible = slimeOpacity > 0.02;
+    }
+
+    for (const b of this.parkedBeacons) {
+      const cycle = (elapsed * 0.95 + b.phase) % 1.0;
+      const pulse =
+        cycle < 0.08 ? 1.0 : cycle < 0.22 ? Math.exp(-(cycle - 0.08) * 18.0) : 0.04;
+      const strength = pulse * (isNight ? 1.0 : 0.45 + darkFactor * 0.45);
+      b.redBeaconMat.opacity = Math.min(1, 0.12 + strength * 0.88);
+      b.redSpriteMat.opacity = Math.min(1, strength * (isNight ? 0.92 : 0.55));
+    }
+  }
+
+  /**
+   * Animates the player jet's twin afterburner plumes, 1.8s hydraulic retractable landing gear,
+   * tailhook, authentic US Navy exterior lighting (nav, strobes, slime, nose gear headlight),
+   * and 3D Prandtl-Glauert Mach 1 condensation vapor cone.
+   */
+  public updatePlayerEffects(
+    delta: number,
+    elapsed: number,
+    throttle: number,
+    afterburner: boolean,
+    hookDown: boolean,
+    gearProgress: number,
+    deckClearanceM: number,
+    transonicFactor: number,
+    weather: WeatherPreset,
+    lightningFlash: number
+  ): void {
+    // Contact shadow fades out cleanly as jet lifts off the carrier deck
+    const shadowAlpha =
+      deckClearanceM >= -0.5 && deckClearanceM < 8.5
+        ? THREE.MathUtils.clamp(1.0 - deckClearanceM / 8.5, 0, 1)
+        : 0;
+    this.playerShadowPad.visible = shadowAlpha > 0.01;
+    this.playerShadowMaterial.opacity = shadowAlpha;
+
+    // Smooth hydraulic landing gear articulation on GEAR_NOSE, GEAR_MAIN_L, GEAR_MAIN_R
+    this.lastGearProgress = gearProgress;
+    this.applyPlayerGearPose(gearProgress);
+
+    // Smooth tailhook articulation (+X rotation swings +Z hook tip downward)
+    const targetHookAngle = hookDown ? 0.68 : 0.0;
+    this.currentHookAngle += (targetHookAngle - this.currentHookAngle) * Math.min(1, delta * 7.5);
+    this.tailhookPivot.rotation.x = this.currentHookAngle;
+    this.tailhookPivot.visible = this.currentHookAngle > 0.02;
+
+    // Twin afterburner plumes strictly at >= 85% throttle
+    const abActive = afterburner && throttle >= 0.85;
+    this.afterburner.group.visible = abActive;
+    if (abActive) {
+      const abNorm = THREE.MathUtils.clamp((throttle - 0.85) / 0.15, 0.15, 1.0);
+      const flickerL =
+        0.92 +
+        Math.sin(elapsed * 58.0) * 0.06 +
+        Math.sin(elapsed * 113.0 + 1.3) * 0.04;
+      const flickerR =
+        0.92 +
+        Math.sin(elapsed * 61.0 + 0.9) * 0.06 +
+        Math.sin(elapsed * 107.0 + 2.7) * 0.04;
+
+      const baseLen = THREE.MathUtils.lerp(2.4, 5.4, abNorm);
+      const baseRad = THREE.MathUtils.lerp(0.84, 1.08, abNorm);
+
+      this.afterburner.leftPlume.scale.set(baseRad, baseRad, baseLen * flickerL);
+      this.afterburner.rightPlume.scale.set(baseRad, baseRad, baseLen * flickerR);
+
+      for (const mat of this.afterburner.plumeMaterials) {
+        mat.uniforms['uTime'].value = elapsed;
+        mat.uniforms['uIntensity'].value = THREE.MathUtils.lerp(0.65, 1.0, abNorm);
+      }
+      for (const mat of this.afterburner.coreMaterials) {
+        mat.opacity = THREE.MathUtils.lerp(0.7, 0.98, abNorm);
+      }
+      this.afterburner.glowLight.intensity =
+        THREE.MathUtils.lerp(12, 28, abNorm) * (0.9 + 0.1 * Math.sin(elapsed * 49.0));
+    } else {
+      this.afterburner.glowLight.intensity = 0;
+    }
+
+    // Authentic US Navy Exterior Lighting (Nav, 1.1Hz Red Tail Beacons, Double-Blink White Strobes, Slime, Nose Gear Headlight)
+    this.updatePlayerExteriorLights(elapsed, gearProgress, weather);
+
+    // 3D Prandtl-Glauert Mach 1 Condensation / Vapor Cone (Mach 0.94–1.06)
+    this.updateMachVaporCone(elapsed, transonicFactor, weather, lightningFlash);
+  }
+
+  /**
+   * Drives the separated 3D landing gear nodes (GEAR_NOSE, GEAR_MAIN_L, GEAR_MAIN_R):
+   * - gearProgress = 1.0: fully down & locked
+   * - 0.04..0.99: nose gear swings aft/up (rotation.x), main gear fold inward/upward (rotation.z + .x)
+   * - < 0.04: hidden cleanly inside wheel wells so zero wheel geometry pokes through underside
+   */
+  private applyPlayerGearPose(gearProgress: number): void {
+    const clamped = THREE.MathUtils.clamp(gearProgress, 0, 1);
+    const visible = clamped >= 0.04;
+    // Smooth ease-in-out curve for realistic hydraulic damping at locks
+    const smooth = clamped * clamped * (3 - 2 * clamped);
+    const retract = 1.0 - smooth;
+
+    const { nose, mainL, mainR } = this.playerGearNodes;
+    if (nose) {
+      nose.visible = visible;
+      if (visible) {
+        // Nose gear rotates aft & upward into forward fuselage bay
+        nose.rotation.set(-retract * 1.52, 0, 0);
+      }
+    }
+    if (mainL) {
+      mainL.visible = visible;
+      if (visible) {
+        // Port main gear folds inward (+Z) & slightly aft/up (-X) into port wheel well
+        mainL.rotation.set(-retract * 0.3, 0, retract * 2.06);
+      }
+    }
+    if (mainR) {
+      mainR.visible = visible;
+      if (visible) {
+        // Starboard main gear folds inward (-Z) & slightly aft/up (-X) into starboard wheel well
+        mainR.rotation.set(-retract * 0.3, 0, -retract * 2.06);
+      }
+    }
   }
 
   private async tryLoadExternalGlb(): Promise<void> {
@@ -123,6 +475,7 @@ export class HornetFleet {
       this.usingGlb = true;
       this.populateWithBuilder(() => normalizedTemplate.clone(true));
       this.registry.setStatus('fa18.glb', 'LOADED');
+      this.options.onPlayerModelUpgraded?.();
     } catch (err) {
       const reason = `Normalize: ${formatShortError(err)}`;
       console.error('[HornetModel] Failed while normalizing /models/fa18.glb:', err);
@@ -220,7 +573,78 @@ export class HornetFleet {
   private populateWithBuilder(buildInstance: () => THREE.Object3D): void {
     this.clearCurrentJets();
 
+    // 1. Populate controllable Hero Player F/A-18
+    for (let i = 0; i < this.playerClonedMaterials.length; i++) {
+      this.playerClonedMaterials[i].dispose();
+    }
+    this.playerClonedMaterials.length = 0;
+    this.playerCockpitHiddenMeshes.length = 0;
+
+    while (this.playerModelHolder.children.length > 0) {
+      this.playerModelHolder.remove(this.playerModelHolder.children[0]);
+    }
+    const playerModel = buildInstance();
+
+    // Clone materials strictly for the player jet (parked deck Hornets remain unclipped & shared)
+    playerModel.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh)) return;
+
+      let hideInCockpit = obj.name === 'PROCEDURAL_CANOPY';
+      if (Array.isArray(obj.material)) {
+        const clonedArr = obj.material.map((m) => {
+          if (COCKPIT_HIDE_MAT_NAMES.has(m.name)) {
+            hideInCockpit = true;
+          }
+          const cloned = m.clone();
+          cloned.clippingPlanes = [this.cockpitClipPlane];
+          cloned.clipShadows = false;
+          this.playerClonedMaterials.push(cloned);
+          return cloned;
+        });
+        obj.material = clonedArr;
+      } else if (obj.material) {
+        if (COCKPIT_HIDE_MAT_NAMES.has(obj.material.name)) {
+          hideInCockpit = true;
+        }
+        const cloned = obj.material.clone();
+        cloned.clippingPlanes = [this.cockpitClipPlane];
+        cloned.clipShadows = false;
+        this.playerClonedMaterials.push(cloned);
+        obj.material = cloned;
+      }
+
+      if (hideInCockpit) {
+        this.playerCockpitHiddenMeshes.push(obj);
+      }
+    });
+
+    this.playerModelHolder.add(playerModel);
+    this.playerGearNodes = {
+      nose: playerModel.getObjectByName('GEAR_NOSE') ?? null,
+      mainL: playerModel.getObjectByName('GEAR_MAIN_L') ?? null,
+      mainR: playerModel.getObjectByName('GEAR_MAIN_R') ?? null,
+    };
+
+    // Mount nose gear landing/taxi light directly onto GEAR_NOSE strut so it retracts physically with [G]
+    if (this.playerGearNodes.nose) {
+      this.exteriorLights.landingLightGroup.position.set(0, -0.78, -0.18);
+      this.playerGearNodes.nose.add(this.exteriorLights.landingLightGroup);
+    } else {
+      this.exteriorLights.landingLightGroup.position.set(0, 0.7, -4.14);
+      this.playerFlipPivot.add(this.exteriorLights.landingLightGroup);
+    }
+
+    this.applyPlayerGearPose(this.lastGearProgress);
+    this.applyPlayerCockpitVisibility();
+    this.flipPivots.push(this.playerFlipPivot);
+    this.positionAfterburnersForActiveModel();
+    this.updateCockpitClipPlane();
+
+    // 2. Populate parked deck Hornets (skipping the catapult hero slot)
+    let parkedIdx = 0;
     for (const spot of this.placements) {
+      if (spot.isCatapultHero) continue;
+
       const spotGroup = new THREE.Group();
       spotGroup.name = spot.id;
       spotGroup.position.set(spot.x, 0, spot.z);
@@ -229,6 +653,8 @@ export class HornetFleet {
       const flipPivot = new THREE.Group();
       const model = buildInstance();
       flipPivot.add(model);
+      this.addParkedHornetLights(flipPivot, parkedIdx);
+      parkedIdx += 1;
 
       // Soft shared contact shadow flush on the non-skid deck
       const shadowPad = new THREE.Mesh(this.contactShadowGeo, this.contactShadowMaterial);
@@ -244,6 +670,193 @@ export class HornetFleet {
     this.applyFlipRotation();
   }
 
+  private positionAfterburnersForActiveModel(): void {
+    const cfg = this.usingGlb ? GLB_NOZZLE_OFFSET : PROC_NOZZLE_OFFSET;
+    this.afterburner.leftPlume.position.set(-cfg.x, cfg.y, cfg.z);
+    this.afterburner.rightPlume.position.set(cfg.x, cfg.y, cfg.z);
+    this.afterburner.glowLight.position.set(0, cfg.y, cfg.z + 1.45);
+  }
+
+  private buildAfterburnerRig(): AfterburnerRig {
+    const group = new THREE.Group();
+    group.visible = false;
+
+    const plumeMaterials: THREE.ShaderMaterial[] = [];
+    const coreMaterials: THREE.MeshBasicMaterial[] = [];
+
+    const createPlumeMesh = (): THREE.Group => {
+      const nozzleGroup = new THREE.Group();
+
+      // Glowing turbine core disc nestled directly inside the exhaust tailpipe bore
+      const coreMat = new THREE.MeshBasicMaterial({
+        color: 0xffc875,
+        transparent: true,
+        opacity: 0.92,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      coreMaterials.push(coreMat);
+      const coreDisc = new THREE.Mesh(new THREE.CircleGeometry(0.27, 16), coreMat);
+      coreDisc.position.z = 0.04;
+      nozzleGroup.add(coreDisc);
+
+      // Outer blue-to-orange supersonic exhaust cone with animated Mach shock diamonds
+      // Cylinder starts at z = 0 (inside tailpipe) and extends to z = +1.0 (scaled in Z)
+      const outerGeo = new THREE.CylinderGeometry(0.05, 0.29, 1.0, 18, 12, true);
+      outerGeo.rotateX(Math.PI / 2);
+      outerGeo.translate(0, 0, 0.5);
+
+      const outerMat = new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        uniforms: {
+          uTime: { value: 0 },
+          uIntensity: { value: 1.0 },
+        },
+        vertexShader: /* glsl */ `
+          varying vec2 vUv;
+          varying vec3 vNormalView;
+          varying vec3 vViewDir;
+          void main() {
+            vUv = uv;
+            vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+            vNormalView = normalize(normalMatrix * normal);
+            vViewDir = normalize(-mvPos.xyz);
+            gl_Position = projectionMatrix * mvPos;
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform float uTime;
+          uniform float uIntensity;
+          varying vec2 vUv;
+          varying vec3 vNormalView;
+          varying vec3 vViewDir;
+
+          void main() {
+            // vUv.y = 0 at nozzle exit (z=0), 1 at plume tip (z=1)
+            float along = vUv.y;
+            float fresnel = pow(abs(dot(normalize(vNormalView), normalize(vViewDir))), 0.65);
+
+            // Mach shock diamonds oscillating cleanly down the plume
+            float diamondWave = pow(max(0.0, cos(along * 22.0 - uTime * 28.0)), 4.0);
+            float diamonds = diamondWave * smoothstep(0.95, 0.08, along);
+
+            // Blue-white ionized throat -> bright orange/amber core -> violet/blue tail
+            vec3 throatBlue = vec3(0.42, 0.72, 1.0);
+            vec3 hotOrange = vec3(1.0, 0.56, 0.16);
+            vec3 diamondWhite = vec3(0.92, 0.96, 1.0);
+            vec3 tailTip = vec3(0.95, 0.34, 0.08);
+
+            vec3 col = mix(throatBlue, hotOrange, smoothstep(0.05, 0.42, along));
+            col = mix(col, tailTip, smoothstep(0.55, 1.0, along));
+            col = mix(col, diamondWhite, diamonds * 0.68);
+
+            float fadeStart = smoothstep(0.0, 0.06, along);
+            float fadeEnd = pow(max(0.0, 1.0 - along), 1.35);
+            float alpha = fadeStart * fadeEnd * fresnel * (0.68 + diamonds * 0.42) * uIntensity;
+            if (alpha < 0.01) discard;
+
+            gl_FragColor = vec4(col * (1.25 + diamonds * 0.65), alpha);
+          }
+        `,
+      });
+      plumeMaterials.push(outerMat);
+      const outerMesh = new THREE.Mesh(outerGeo, outerMat);
+      nozzleGroup.add(outerMesh);
+
+      // Tight inner high-energy blue-white supersonic core cone
+      const innerGeo = new THREE.CylinderGeometry(0.02, 0.17, 0.68, 14, 6, true);
+      innerGeo.rotateX(Math.PI / 2);
+      innerGeo.translate(0, 0, 0.34);
+
+      const innerMat = new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        uniforms: {
+          uTime: { value: 0 },
+          uIntensity: { value: 1.0 },
+        },
+        vertexShader: /* glsl */ `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform float uTime;
+          uniform float uIntensity;
+          varying vec2 vUv;
+          void main() {
+            float along = vUv.y;
+            float pulse = 0.85 + 0.15 * sin(along * 28.0 - uTime * 36.0);
+            vec3 col = mix(vec3(0.85, 0.94, 1.0), vec3(0.38, 0.68, 1.0), along);
+            float alpha = smoothstep(0.0, 0.05, along) * pow(1.0 - along, 1.1) * 0.82 * pulse * uIntensity;
+            if (alpha < 0.01) discard;
+            gl_FragColor = vec4(col * 1.4, alpha);
+          }
+        `,
+      });
+      plumeMaterials.push(innerMat);
+      const innerMesh = new THREE.Mesh(innerGeo, innerMat);
+      nozzleGroup.add(innerMesh);
+
+      return nozzleGroup;
+    };
+
+    const leftPlume = createPlumeMesh();
+    const rightPlume = createPlumeMesh();
+    group.add(leftPlume);
+    group.add(rightPlume);
+
+    const glowLight = new THREE.PointLight(0xff8c3b, 0, 26, 1.8);
+    group.add(glowLight);
+
+    return {
+      group,
+      leftPlume,
+      rightPlume,
+      plumeMaterials,
+      coreMaterials,
+      glowLight,
+    };
+  }
+
+  private buildTailhookRig(): void {
+    this.tailhookPivot.position.set(0, 1.42, 6.0);
+    this.tailhookPivot.visible = false;
+
+    const hookMat = new THREE.MeshStandardMaterial({
+      color: 0x262c34,
+      roughness: 0.45,
+      metalness: 0.7,
+    });
+    const stripeMat = new THREE.MeshStandardMaterial({
+      color: 0xe8edf2,
+      roughness: 0.55,
+      metalness: 0.2,
+    });
+
+    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.055, 2.25, 8), hookMat);
+    shaft.rotation.x = Math.PI / 2;
+    shaft.position.set(0, 0, 1.12);
+    this.tailhookPivot.add(shaft);
+
+    const stripe = new THREE.Mesh(new THREE.CylinderGeometry(0.052, 0.052, 0.35, 8), stripeMat);
+    stripe.rotation.x = Math.PI / 2;
+    stripe.position.set(0, 0, 1.65);
+    this.tailhookPivot.add(stripe);
+
+    const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.24, 0.28), hookMat);
+    shoe.position.set(0, -0.08, 2.24);
+    this.tailhookPivot.add(shoe);
+  }
+
   private applyFlipRotation(): void {
     const yaw = this.jetFlipped ? Math.PI : 0;
     for (const pivot of this.flipPivots) {
@@ -256,6 +869,576 @@ export class HornetFleet {
       this.group.remove(this.group.children[0]);
     }
     this.flipPivots.length = 0;
+    this.parkedNavMaterials.length = 0;
+    this.parkedSlimeMaterials.length = 0;
+    this.parkedBeacons.length = 0;
+  }
+
+  private createGlowSpriteTexture(): THREE.CanvasTexture {
+    const canvas = document.createElement('canvas');
+    canvas.width = 64;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      const grad = ctx.createRadialGradient(32, 32, 1, 32, 32, 30);
+      grad.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
+      grad.addColorStop(0.22, 'rgba(255, 255, 255, 0.85)');
+      grad.addColorStop(0.55, 'rgba(255, 255, 255, 0.28)');
+      grad.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 64, 64);
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  /**
+   * Builds authentic US Navy F/A-18E exterior lighting:
+   * - Steady Wingtip Nav Lights (Port Red, Starboard Green, Aft White)
+   * - Twin Vertical Tail Red Anti-Collision Beacons (~1.1 Hz crisp pulse)
+   * - Dorsal & Ventral High-Intensity White Double-Blink Strobes (70ms x2 / 1.6s)
+   * - Iconic Pale Lime-Green "Slime Lights" formation strips (nose, wingtips, twin tails)
+   * - Retractable Nose Gear Landing / Taxi Headlight (lens + volumetric beam + SpotLight)
+   */
+  private buildPlayerExteriorLights(): ExteriorLightsRig {
+    const group = new THREE.Group();
+    group.name = 'fa18-exterior-lights';
+
+    const navSteadyMaterials: THREE.Material[] = [];
+    const redBeaconMaterials: THREE.Material[] = [];
+    const whiteStrobeMaterials: THREE.Material[] = [];
+
+    const bulbGeo = new THREE.SphereGeometry(0.075, 10, 8);
+    const smallBulbGeo = new THREE.SphereGeometry(0.06, 8, 8);
+
+    const addEmitter = (
+      x: number,
+      y: number,
+      z: number,
+      colorHex: number,
+      spriteScale: number,
+      bucket: THREE.Material[],
+      useSmallBulb = false
+    ) => {
+      const bulbMat = new THREE.MeshBasicMaterial({
+        color: colorHex,
+        transparent: true,
+        opacity: 0.9,
+      });
+      const bulb = new THREE.Mesh(useSmallBulb ? smallBulbGeo : bulbGeo, bulbMat);
+      bulb.position.set(x, y, z);
+      group.add(bulb);
+      bucket.push(bulbMat);
+
+      const spriteMat = new THREE.SpriteMaterial({
+        map: this.glowSpriteTexture,
+        color: colorHex,
+        transparent: true,
+        opacity: 0.85,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const sprite = new THREE.Sprite(spriteMat);
+      sprite.position.set(x, y, z);
+      sprite.scale.set(spriteScale, spriteScale, 1);
+      group.add(sprite);
+      bucket.push(spriteMat);
+    };
+
+    // 1. Steady Wingtip Navigation Lights (Port Red, Starboard Green, Aft White)
+    addEmitter(-6.59, 2.16, 2.25, 0xff2828, 1.35, navSteadyMaterials);
+    addEmitter(6.59, 2.16, 2.25, 0x26ff62, 1.35, navSteadyMaterials);
+    addEmitter(0.0, 2.42, 8.05, 0xf2f8ff, 1.15, navSteadyMaterials, true);
+
+    // 2. Twin Vertical Tail Red Anti-Collision Beacons (~1.1 Hz)
+    addEmitter(-1.76, 4.92, 6.12, 0xff1e24, 1.85, redBeaconMaterials);
+    addEmitter(1.76, 4.92, 6.12, 0xff1e24, 1.85, redBeaconMaterials);
+
+    // 3. Dorsal & Ventral High-Intensity White Double-Blink Strobes
+    addEmitter(0.0, 3.42, -0.35, 0xf4fbff, 2.35, whiteStrobeMaterials);
+    addEmitter(0.0, 1.12, -0.6, 0xf4fbff, 2.15, whiteStrobeMaterials);
+
+    // 4. Iconic US Navy F/A-18 Pale Lime-Green "Slime Lights" (Formation Strips)
+    const slimeMaterial = new THREE.MeshBasicMaterial({
+      color: 0x7bff9c,
+      transparent: true,
+      opacity: 0.0,
+      depthWrite: false,
+    });
+    const noseSlimeGeo = new THREE.BoxGeometry(0.025, 0.068, 1.12);
+    const wingSlimeGeo = new THREE.BoxGeometry(0.065, 0.032, 0.88);
+    const tailSlimeGeo = new THREE.BoxGeometry(0.025, 0.095, 0.86);
+
+    const noseSlimeMeshes: THREE.Object3D[] = [];
+    for (const side of [-1, 1] as const) {
+      const noseStrip = new THREE.Mesh(noseSlimeGeo, slimeMaterial);
+      noseStrip.position.set(side * 0.54, 1.98, -6.15);
+      group.add(noseStrip);
+      noseSlimeMeshes.push(noseStrip);
+
+      const wingStrip = new THREE.Mesh(wingSlimeGeo, slimeMaterial);
+      wingStrip.position.set(side * 6.48, 2.26, 2.65);
+      group.add(wingStrip);
+
+      const tailStrip = new THREE.Mesh(tailSlimeGeo, slimeMaterial);
+      tailStrip.position.set(side * 1.54, 3.85, 5.85);
+      tailStrip.rotation.z = side * -0.34;
+      group.add(tailStrip);
+    }
+
+    // 5. Retractable Nose Gear Landing / Taxi Light (mounted onto GEAR_NOSE in populateWithBuilder)
+    const landingLightGroup = new THREE.Group();
+    landingLightGroup.name = 'fa18-nose-landing-light';
+
+    const landingLensMat = new THREE.MeshBasicMaterial({
+      color: 0xfff5dc,
+      transparent: true,
+      opacity: 0.95,
+    });
+    const lensMesh = new THREE.Mesh(new THREE.CircleGeometry(0.11, 12), landingLensMat);
+    lensMesh.rotation.y = Math.PI; // Face forward (-Z)
+    landingLightGroup.add(lensMesh);
+
+    const lensCorona = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: this.glowSpriteTexture,
+        color: 0xfff0cc,
+        transparent: true,
+        opacity: 0.9,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    lensCorona.position.set(0, 0, -0.05);
+    lensCorona.scale.set(1.15, 1.15, 1);
+    landingLightGroup.add(lensCorona);
+
+    // Subtle volumetric forward headlight cone extending toward -Z and grazing the deck
+    const beamGeo = new THREE.ConeGeometry(3.4, 24.0, 18, 1, true);
+    beamGeo.translate(0, -12.0, 0); // Apex at (0,0,0), wide base at (0,-24,0)
+    beamGeo.rotateX(Math.PI / 2); // Wide base now at (0,0,-24) forward!
+
+    const landingBeamMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uColor: { value: new THREE.Color(0xfff1cf) },
+        uOpacity: { value: 0.0 },
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        varying vec3 vNormalView;
+        varying vec3 vViewDir;
+        void main() {
+          vUv = uv;
+          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+          vNormalView = normalize(normalMatrix * normal);
+          vViewDir = normalize(-mvPos.xyz);
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform vec3 uColor;
+        uniform float uOpacity;
+        varying vec2 vUv;
+        varying vec3 vNormalView;
+        varying vec3 vViewDir;
+        void main() {
+          // vUv.y = 1.0 at apex, 0.0 at far end of cone
+          float distFade = pow(vUv.y, 1.65) * smoothstep(1.0, 0.93, vUv.y);
+          float edgeSoft = pow(abs(dot(normalize(vNormalView), normalize(vViewDir))), 1.35);
+          float alpha = distFade * edgeSoft * uOpacity;
+          if (alpha < 0.004) discard;
+          gl_FragColor = vec4(uColor, alpha);
+        }
+      `,
+    });
+    const beamMesh = new THREE.Mesh(beamGeo, landingBeamMat);
+    beamMesh.rotation.x = -0.1; // Slight downward aim onto carrier flight deck
+    beamMesh.renderOrder = 12;
+    landingLightGroup.add(beamMesh);
+
+    // Single lightweight SpotLight illuminating carrier deck directly ahead when gear down at night
+    // (parented to playerFlipPivot in constructor so it illuminates the deck in [1] COCKPIT as well)
+    const landingSpotTarget = new THREE.Object3D();
+    landingSpotTarget.position.set(0, -1.65, -28.0);
+
+    const landingSpotLight = new THREE.SpotLight(0xfff2d2, 0, 98, Math.PI / 5.2, 0.65, 1.35);
+    landingSpotLight.position.set(0, 0.72, -4.25);
+    landingSpotLight.target = landingSpotTarget;
+    landingSpotLight.castShadow = false;
+
+    return {
+      group,
+      navSteadyMaterials,
+      redBeaconMaterials,
+      whiteStrobeMaterials,
+      slimeMaterial,
+      noseSlimeMeshes,
+      landingLightGroup,
+      landingLensMat,
+      landingBeamMat,
+      landingSpotLight,
+      landingSpotTarget,
+    };
+  }
+
+  private updatePlayerExteriorLights(
+    elapsed: number,
+    gearProgress: number,
+    weather: WeatherPreset
+  ): void {
+    const isNight = weather === 'NIGHT' || weather === 'N-STORM';
+    const isLowLight = isNight || weather === 'DAWN' || weather === 'STORM';
+    const nightBoost = isNight ? 1.0 : weather === 'DAWN' || weather === 'STORM' ? 0.78 : 0.34;
+
+    // 1. Steady Wingtip Navigation Lights (Port Red, Starboard Green, Aft White)
+    for (const mat of this.exteriorLights.navSteadyMaterials) {
+      mat.opacity = nightBoost;
+    }
+
+    // 2. Twin Vertical Tail Red Anti-Collision Beacons (~1.1 Hz realistic sharp flash + decay)
+    const beaconCycle = (elapsed * 1.1) % 1.0;
+    const beaconPulse =
+      beaconCycle < 0.08
+        ? 1.0
+        : beaconCycle < 0.24
+          ? Math.exp(-(beaconCycle - 0.08) * 18.0)
+          : 0.04;
+    const beaconAlpha = THREE.MathUtils.clamp(beaconPulse * (isLowLight ? 1.0 : 0.65), 0.03, 1.0);
+    for (const mat of this.exteriorLights.redBeaconMaterials) {
+      mat.opacity = beaconAlpha;
+    }
+
+    // 3. Dorsal/Ventral White Double-Blink Anti-Collision Strobes (two 70ms flashes every 1.6s)
+    const strobeT = elapsed % 1.6;
+    let strobePulse = 0.0;
+    if (strobeT < 0.07) {
+      strobePulse = 1.0;
+    } else if (strobeT < 0.13) {
+      strobePulse = Math.exp(-(strobeT - 0.07) * 32.0);
+    } else if (strobeT >= 0.16 && strobeT < 0.23) {
+      strobePulse = 1.0;
+    } else if (strobeT >= 0.23 && strobeT < 0.3) {
+      strobePulse = Math.exp(-(strobeT - 0.23) * 28.0);
+    }
+    const strobeAlpha = THREE.MathUtils.clamp(strobePulse * (isLowLight ? 1.0 : 0.72), 0.0, 1.0);
+    for (const mat of this.exteriorLights.whiteStrobeMaterials) {
+      mat.opacity = strobeAlpha;
+      mat.visible = strobeAlpha > 0.01;
+    }
+
+    // 4. Lime-Green "Slime Lights" formation strips (ON in DAWN, NIGHT, N-STORM)
+    const slimeAlpha =
+      weather === 'N-STORM'
+        ? 0.98
+        : weather === 'NIGHT'
+          ? 0.92
+          : weather === 'DAWN'
+            ? 0.62
+            : weather === 'STORM'
+              ? 0.26
+              : 0.0;
+    this.exteriorLights.slimeMaterial.opacity = slimeAlpha;
+    this.exteriorLights.slimeMaterial.visible = slimeAlpha > 0.01;
+
+    // 5. Nose Gear Landing / Taxi Light (ON when gear locked down > 0.85; OFF cleanly when retracting)
+    const gearLockedDown = gearProgress > 0.85;
+    const gearRamp = gearLockedDown ? THREE.MathUtils.clamp((gearProgress - 0.85) / 0.12, 0, 1) : 0;
+    const showLandingLight = gearLockedDown && (isLowLight || weather === 'GOLDEN');
+
+    this.exteriorLights.landingLightGroup.visible = !this.inCockpitView && showLandingLight;
+    if (showLandingLight) {
+      const spotStrength =
+        weather === 'N-STORM'
+          ? 68
+          : weather === 'NIGHT'
+            ? 56
+            : weather === 'DAWN'
+              ? 34
+              : weather === 'STORM'
+                ? 24
+                : 0;
+      const beamAlpha =
+        weather === 'N-STORM'
+          ? 0.26
+          : weather === 'NIGHT'
+            ? 0.2
+            : weather === 'DAWN'
+              ? 0.13
+              : weather === 'STORM'
+                ? 0.12
+                : 0.04;
+      this.exteriorLights.landingSpotLight.intensity = spotStrength * gearRamp;
+      this.exteriorLights.landingBeamMat.uniforms['uOpacity'].value = beamAlpha * gearRamp;
+      this.exteriorLights.landingLensMat.opacity = 0.95 * gearRamp;
+    } else {
+      this.exteriorLights.landingSpotLight.intensity = 0;
+      this.exteriorLights.landingBeamMat.uniforms['uOpacity'].value = 0;
+    }
+  }
+
+  /**
+   * Attaches ultra-lightweight steady nav lights, slime strips, and staggered red tail beacons
+   * to each parked deck Hornet (zero dynamic Three.js lights so 60 FPS stays locked).
+   */
+  private addParkedHornetLights(parent: THREE.Group, spotIndex: number): void {
+    const bulbGeo = new THREE.SphereGeometry(0.06, 6, 6);
+
+    const addSteady = (x: number, y: number, z: number, colorHex: number, scale: number) => {
+      const sMat = new THREE.SpriteMaterial({
+        map: this.glowSpriteTexture,
+        color: colorHex,
+        transparent: true,
+        opacity: 0.2,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const sprite = new THREE.Sprite(sMat);
+      sprite.position.set(x, y, z);
+      sprite.scale.set(scale, scale, 1);
+      parent.add(sprite);
+      this.parkedNavMaterials.push(sMat);
+    };
+
+    // Wingtip Red / Green + Aft White
+    addSteady(-6.59, 2.16, 2.25, 0xff2828, 1.05);
+    addSteady(6.59, 2.16, 2.25, 0x26ff62, 1.05);
+    addSteady(0.0, 2.42, 8.05, 0xeef6ff, 0.85);
+
+    // Subtle lime-green slime formation strips on nose sides
+    const slimeMat = new THREE.MeshBasicMaterial({
+      color: 0x7bff9c,
+      transparent: true,
+      opacity: 0.0,
+      depthWrite: false,
+    });
+    const noseStripGeo = new THREE.BoxGeometry(0.025, 0.064, 1.05);
+    for (const side of [-1, 1] as const) {
+      const strip = new THREE.Mesh(noseStripGeo, slimeMat);
+      strip.position.set(side * 0.54, 1.98, -6.15);
+      parent.add(strip);
+    }
+    this.parkedSlimeMaterials.push(slimeMat);
+
+    // Staggered red anti-collision tail beacon on port vertical fin
+    const redBeaconMat = new THREE.MeshBasicMaterial({
+      color: 0xff2228,
+      transparent: true,
+      opacity: 0.2,
+    });
+    const redSpriteMat = new THREE.SpriteMaterial({
+      map: this.glowSpriteTexture,
+      color: 0xff2228,
+      transparent: true,
+      opacity: 0.2,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const bulb = new THREE.Mesh(bulbGeo, redBeaconMat);
+    bulb.position.set(-1.76, 4.92, 6.12);
+    parent.add(bulb);
+    const halo = new THREE.Sprite(redSpriteMat);
+    halo.position.set(-1.76, 4.92, 6.12);
+    halo.scale.set(1.35, 1.35, 1);
+    parent.add(halo);
+
+    this.parkedBeacons.push({
+      phase: (spotIndex * 0.23) % 1.0,
+      redBeaconMat,
+      redSpriteMat,
+    });
+  }
+
+  /**
+   * Builds the procedural 3D Prandtl-Glauert condensation / vapor cone around the
+   * F/A-18E's mid-aft fuselage & wing root (feathered swirling vapor cloud + wing-root Mach disc).
+   */
+  private buildMachVaporCone(): VaporConeRig {
+    const group = new THREE.Group();
+    group.name = 'fa18-mach-vapor-cone';
+    group.position.set(0, 2.08, 1.35);
+    group.visible = false;
+
+    const vaporVertexShader = /* glsl */ `
+      uniform float uTime;
+      uniform float uFactor;
+      varying vec2 vUv;
+      varying vec3 vNormalView;
+      varying vec3 vViewDir;
+
+      void main() {
+        vUv = uv;
+        // Subtle supersonic aerodynamic flutter rippling along the condensation skirt
+        vec3 pos = position;
+        float skirt = 1.0 - uv.y;
+        float ripple = sin(uv.x * 31.4159 + uTime * 22.0) * 0.08 + cos(uv.y * 14.0 - uTime * 30.0) * 0.06;
+        pos.xy *= 1.0 + ripple * skirt * uFactor;
+
+        vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
+        vNormalView = normalize(normalMatrix * normal);
+        vViewDir = normalize(-mvPos.xyz);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `;
+
+    const vaporFragmentShader = /* glsl */ `
+      uniform float uTime;
+      uniform float uFactor;
+      uniform vec3 uColor;
+      uniform float uDensity;
+      varying vec2 vUv;
+      varying vec3 vNormalView;
+      varying vec3 vViewDir;
+
+      float hash21(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+
+      float noise2(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        float a = hash21(i);
+        float b = hash21(i + vec2(1.0, 0.0));
+        float c = hash21(i + vec2(0.0, 1.0));
+        float d = hash21(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+      }
+
+      float fbm(vec2 p) {
+        float v = 0.0;
+        float amp = 0.55;
+        for (int i = 0; i < 3; i++) {
+          v += amp * noise2(p);
+          p *= 2.08;
+          amp *= 0.5;
+        }
+        return v;
+      }
+
+      void main() {
+        // vUv.y = 1.0 at forward apex (-Z), 0.0 at wide aft feathered skirt (+Z)
+        // Seamless wrap around circumference using sin/cos of angle
+        float ang = vUv.x * 6.2831853;
+        vec2 flowUv1 = vec2(cos(ang) * 1.8 + sin(ang) * 0.9, vUv.y * 4.2 + uTime * 5.8);
+        vec2 flowUv2 = vec2(sin(ang) * 2.4 - cos(ang) * 1.1, vUv.y * 6.5 + uTime * 8.4);
+        float cloud = fbm(flowUv1) * 0.62 + fbm(flowUv2) * 0.38;
+
+        // Soft feathered leading nose edge & wide wispy trailing skirt
+        float leadFade = smoothstep(1.0, 0.72, vUv.y);
+        float trailFade = smoothstep(0.0, 0.38 + cloud * 0.16, vUv.y);
+
+        // Soft silhouette Fresnel so the cone looks volumetric rather than a hard geometric shell
+        float ndotv = abs(dot(normalize(vNormalView), normalize(vViewDir)));
+        float softSilhouette = smoothstep(0.06, 0.48, ndotv);
+
+        float vapor = leadFade * trailFade * softSilhouette * smoothstep(0.24, 0.82, cloud + 0.18);
+        float alpha = clamp(vapor * uFactor * uDensity, 0.0, 0.82);
+        if (alpha < 0.006) discard;
+
+        // Slight cool blue scattering at thinner trailing edges, pure bright white at shock core
+        vec3 col = mix(uColor * vec3(0.86, 0.93, 1.04), uColor * 1.12, smoothstep(0.35, 0.85, vapor));
+        gl_FragColor = vec4(col, alpha);
+      }
+    `;
+
+    // 1. Primary Prandtl-Glauert Vapor Cone (narrow apex at -Z, feathered skirt at +Z)
+    const coneGeo = new THREE.CylinderGeometry(0.7, 5.75, 5.2, 36, 12, true);
+    coneGeo.rotateX(-Math.PI / 2);
+
+    const coneMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uTime: { value: 0 },
+        uFactor: { value: 0 },
+        uColor: { value: new THREE.Color(0xf2f7ff) },
+        uDensity: { value: 0.72 },
+      },
+      vertexShader: vaporVertexShader,
+      fragmentShader: vaporFragmentShader,
+    });
+    const coneMesh = new THREE.Mesh(coneGeo, coneMat);
+    coneMesh.renderOrder = 14;
+    group.add(coneMesh);
+
+    // 2. Iconic F/A-18 Wing-Root Mach Shock Disc Collar
+    const discGeo = new THREE.CylinderGeometry(1.75, 5.3, 1.45, 36, 6, true);
+    discGeo.rotateX(-Math.PI / 2);
+
+    const discMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uTime: { value: 0 },
+        uFactor: { value: 0 },
+        uColor: { value: new THREE.Color(0xf5f9ff) },
+        uDensity: { value: 0.84 },
+      },
+      vertexShader: vaporVertexShader,
+      fragmentShader: vaporFragmentShader,
+    });
+    const discMesh = new THREE.Mesh(discGeo, discMat);
+    discMesh.position.z = 0.2;
+    discMesh.renderOrder = 15;
+    group.add(discMesh);
+
+    return { group, coneMat, discMat };
+  }
+
+  private updateMachVaporCone(
+    elapsed: number,
+    transonicFactor: number,
+    weather: WeatherPreset,
+    lightningFlash: number
+  ): void {
+    const active = transonicFactor > 0.01;
+    this.vaporCone.group.visible = active;
+    if (!active) return;
+
+    // Breathing dynamic transonic shock condensation pulse
+    const pulse = 0.92 + 0.08 * Math.sin(elapsed * 29.0);
+    const factor = THREE.MathUtils.clamp(transonicFactor * pulse, 0, 1);
+
+    // Subtle expansion of vapor cone as shockwave peaks right at Mach 0.99–1.01
+    const radScale = 0.82 + factor * 0.26;
+    const lenScale = 0.78 + factor * 0.34;
+    this.vaporCone.group.scale.set(radScale, radScale, lenScale);
+
+    // React cleanly to day / golden / dawn / storm / night lighting + lightning flashes
+    const tint = this.vaporCone.coneMat.uniforms['uColor'].value as THREE.Color;
+    if (weather === 'NOON') {
+      tint.setHex(0xf4f9ff);
+    } else if (weather === 'GOLDEN') {
+      tint.setHex(0xffe0c4);
+    } else if (weather === 'DAWN') {
+      tint.setHex(0xdec7c4);
+    } else if (weather === 'STORM') {
+      tint.setHex(0xb2c4da);
+    } else if (weather === 'NIGHT') {
+      tint.setHex(0x698db8);
+    } else {
+      // N-STORM: dark moody silver-blue flaring ice-white during lightning strikes
+      tint.setHex(0x405875);
+    }
+
+    if (lightningFlash > 0.02) {
+      tint.lerp(LIGHTNING_VAPOR_TINT, Math.min(0.92, lightningFlash * 0.85));
+    }
+
+    (this.vaporCone.discMat.uniforms['uColor'].value as THREE.Color).copy(tint);
+    this.vaporCone.coneMat.uniforms['uTime'].value = elapsed;
+    this.vaporCone.coneMat.uniforms['uFactor'].value = factor;
+    this.vaporCone.discMat.uniforms['uTime'].value = elapsed * 1.25;
+    this.vaporCone.discMat.uniforms['uFactor'].value = Math.pow(factor, 1.15);
   }
 
   private createSharedContactShadowMaterial(): THREE.MeshBasicMaterial {
@@ -364,6 +1547,7 @@ export class HornetFleet {
     }
 
     const canopy = new THREE.Mesh(new THREE.SphereGeometry(0.68, 16, 12), canopyMat);
+    canopy.name = 'PROCEDURAL_CANOPY';
     canopy.scale.set(0.92, 0.78, 3.05);
     canopy.position.set(0, bellyY + 1.02, -4.1);
     canopy.castShadow = true;
@@ -441,13 +1625,17 @@ export class HornetFleet {
       jet.add(stab);
     }
 
-    // Tricycle landing gear — bottom of all tires flush at y = 0
+    // Tricycle landing gear grouped under GEAR_NOSE, GEAR_MAIN_L, GEAR_MAIN_R hinges
+    const gearNose = new THREE.Group();
+    gearNose.name = 'GEAR_NOSE';
+    gearNose.position.set(0, bellyY, -5.65);
+
     const noseStrut = new THREE.Mesh(
       new THREE.CylinderGeometry(0.08, 0.08, bellyY - wheelRadiusNose, 8),
       strutMat
     );
-    noseStrut.position.set(0, wheelRadiusNose + (bellyY - wheelRadiusNose) * 0.5, -5.65);
-    jet.add(noseStrut);
+    noseStrut.position.set(0, -(bellyY - wheelRadiusNose) * 0.5, 0);
+    gearNose.add(noseStrut);
 
     for (const offset of [-0.18, 0.18]) {
       const noseTire = new THREE.Mesh(
@@ -455,28 +1643,34 @@ export class HornetFleet {
         tireMat
       );
       noseTire.rotation.z = Math.PI / 2;
-      noseTire.position.set(offset, wheelRadiusNose, -5.65);
+      noseTire.position.set(offset, wheelRadiusNose - bellyY, 0);
       noseTire.castShadow = true;
-      jet.add(noseTire);
+      gearNose.add(noseTire);
     }
+    jet.add(gearNose);
 
-    for (const side of [-1, 1]) {
+    for (const side of [-1, 1] as const) {
+      const mainGear = new THREE.Group();
+      mainGear.name = side < 0 ? 'GEAR_MAIN_L' : 'GEAR_MAIN_R';
+      mainGear.position.set(side * 1.1, bellyY, 1.85);
+
       const mainStrut = new THREE.Mesh(
         new THREE.CylinderGeometry(0.11, 0.09, bellyY - wheelRadiusMain + 0.2, 8),
         strutMat
       );
-      mainStrut.position.set(side * 1.72, wheelRadiusMain + (bellyY - wheelRadiusMain) * 0.5, 1.85);
+      mainStrut.position.set(side * 0.62, -(bellyY - wheelRadiusMain) * 0.5, 0);
       mainStrut.rotation.z = side * 0.14;
-      jet.add(mainStrut);
+      mainGear.add(mainStrut);
 
       const mainTire = new THREE.Mesh(
         new THREE.CylinderGeometry(wheelRadiusMain, wheelRadiusMain, 0.28, 16),
         tireMat
       );
       mainTire.rotation.z = Math.PI / 2;
-      mainTire.position.set(side * 1.85, wheelRadiusMain, 1.85);
+      mainTire.position.set(side * 0.75, wheelRadiusMain - bellyY, 0);
       mainTire.castShadow = true;
-      jet.add(mainTire);
+      mainGear.add(mainTire);
+      jet.add(mainGear);
     }
 
     return jet;

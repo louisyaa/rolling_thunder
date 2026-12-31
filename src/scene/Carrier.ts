@@ -2,14 +2,26 @@ import * as THREE from 'three';
 import { AssetRegistry } from '../assets/AssetProbe';
 import type { WeatherPreset } from '../types';
 
-const DECK_HEIGHT = 20.0;
+export const CARRIER_DECK_HEIGHT = 20.0;
+const DECK_HEIGHT = CARRIER_DECK_HEIGHT;
+
+export const CAT1_X = 7.4;
+export const CAT1_START_Z = -103.5;
+export const CAT1_SHUTTLE_START_Z = -109.5;
+export const CAT1_SHUTTLE_END_Z = -162.0;
+
+export const ANGLED_DECK_ORIGIN_X = -14.5;
+export const ANGLED_DECK_ORIGIN_Z = 66.0;
+export const ANGLED_DECK_YAW_RAD = THREE.MathUtils.degToRad(9.1);
+/** Local Z along the angled landing strip: Wire 1 (aftmost) -> Wire 4 (forwardmost) */
+export const ARRESTING_WIRE_LOCAL_Z: ReadonlyArray<number> = [50, 38, 26, 14];
 
 /**
  * Exact 333m x 77m CVN-76 Nimitz-class flight deck polygon in carrier-local (x, z) meters.
  * Bow = -Z (-166.5), Stern = +Z (+166.5), Starboard = +X (+34.0), Port angled deck = -X (-42.5).
  * Every deck surface, catwalk, railing, and deck-edge light derives strictly from this polygon.
  */
-const DECK_POLYGON_XZ: ReadonlyArray<[number, number]> = [
+export const CARRIER_DECK_POLYGON_XZ: ReadonlyArray<[number, number]> = [
   [-20.5, -166.5], // Port bow corner
   [20.5, -166.5], // Starboard bow corner
   [30.5, -108.0], // Starboard forward sponson flare
@@ -21,6 +33,7 @@ const DECK_POLYGON_XZ: ReadonlyArray<[number, number]> = [
   [-42.5, -48.0], // Port angled waist catapult overhang
   [-25.5, -118.0], // Port bow taper
 ];
+const DECK_POLYGON_XZ = CARRIER_DECK_POLYGON_XZ;
 
 interface ElevatorSpec {
   x: number;
@@ -61,7 +74,9 @@ export class Carrier {
 
   private deckMaterial!: THREE.MeshStandardMaterial;
   private deckEdgeLightMaterial!: THREE.MeshBasicMaterial;
+  private lineupLightMaterial: THREE.MeshBasicMaterial | null = null;
   private meatballMaterials: THREE.MeshBasicMaterial[] = [];
+  private cat1ShuttleMesh: THREE.Mesh | null = null;
 
   constructor(
     registry: AssetRegistry,
@@ -85,22 +100,77 @@ export class Carrier {
     return DECK_HEIGHT;
   }
 
+  public setCat1ShuttleZ(z: number): void {
+    if (this.cat1ShuttleMesh) {
+      this.cat1ShuttleMesh.position.z = THREE.MathUtils.clamp(
+        z,
+        CAT1_SHUTTLE_END_Z,
+        CAT1_SHUTTLE_START_Z
+      );
+    }
+  }
+
+  /**
+   * Exact point-in-polygon check against the 333m x 77m CVN-76 flight deck polygon
+   * in carrier-local (x, z) meters.
+   */
+  public isPointOnDeck(localX: number, localZ: number): boolean {
+    let inside = false;
+    const poly = DECK_POLYGON_XZ;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const [xi, zi] = poly[i];
+      const [xj, zj] = poly[j];
+      const intersect =
+        zi > localZ !== zj > localZ &&
+        localX < ((xj - xi) * (localZ - zi)) / (zj - zi + 1e-9) + xi;
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  }
+
+  /**
+   * Checks whether a carrier-local point lies inside the starboard island superstructure volume.
+   */
+  public isInsideIsland(localX: number, localY: number, localZ: number): boolean {
+    return (
+      localX > 19.0 &&
+      localX < 36.0 &&
+      localZ > 3.0 &&
+      localZ < 44.0 &&
+      localY >= DECK_HEIGHT - 1.0 &&
+      localY < DECK_HEIGHT + 56.0
+    );
+  }
+
   public setWeather(preset: WeatherPreset): void {
-    const isStorm = preset === 'STORM';
+    const isNightStorm = preset === 'N-STORM';
+    const isNight = preset === 'NIGHT';
+    const isWetStorm = preset === 'STORM' || isNightStorm;
+    const isDarkNight = isNight || isNightStorm;
     const isDawn = preset === 'DAWN';
     const isGolden = preset === 'GOLDEN';
 
-    // Matte anti-skid asphalt in NOON/GOLDEN/DAWN (zero glossy plastic glare);
-    // realistic rain-slicked reflections only during STORM.
-    this.deckMaterial.roughness = isStorm ? 0.38 : 0.88;
-    this.deckMaterial.metalness = isStorm ? 0.12 : 0.05;
-    this.deckMaterial.envMapIntensity = isStorm ? 0.65 : 0.35;
-    this.deckMaterial.normalScale.set(isStorm ? 0.48 : 0.72, isStorm ? 0.48 : 0.72);
+    // Matte anti-skid asphalt in NOON/GOLDEN/DAWN/NIGHT;
+    // realistic rain-slicked wet specular reflections in STORM and N-STORM.
+    this.deckMaterial.roughness = isNightStorm ? 0.32 : isWetStorm ? 0.38 : 0.88;
+    this.deckMaterial.metalness = isNightStorm ? 0.14 : isWetStorm ? 0.12 : 0.05;
+    this.deckMaterial.envMapIntensity = isNightStorm ? 0.72 : isWetStorm ? 0.65 : isNight ? 0.45 : 0.35;
+    this.deckMaterial.normalScale.set(isWetStorm ? 0.48 : 0.72, isWetStorm ? 0.48 : 0.72);
     this.deckMaterial.needsUpdate = true;
 
-    // Warm carrier deck floodlights warmly illuminate the wet deck & parked jets in STORM
-    const floodIntensity = isStorm ? 720 : isDawn ? 240 : isGolden ? 120 : 0;
-    const lampEmissive = isStorm ? 2.8 : isDawn ? 1.4 : isGolden ? 0.7 : 0.08;
+    // Warm carrier island floodlights cast dramatic pools across deck & parked jets at night/storm
+    const floodIntensity = isNightStorm
+      ? 920
+      : isNight
+        ? 740
+        : isWetStorm
+          ? 720
+          : isDawn
+            ? 240
+            : isGolden
+              ? 120
+              : 0;
+    const lampEmissive = isDarkNight ? 3.4 : isWetStorm ? 2.8 : isDawn ? 1.4 : isGolden ? 0.7 : 0.08;
     for (const light of this.floodLights) {
       light.intensity = floodIntensity;
     }
@@ -109,17 +179,37 @@ export class Carrier {
       mat.emissiveIntensity = lampEmissive;
     }
 
-    // Subtle warm interior glow in recessed dark tinted bridge & Pri-Fly glass
-    const windowGlow = isStorm ? 1.15 : isDawn ? 0.85 : isGolden ? 0.45 : 0.05;
+    // Warm glowing recessed Pri-Fly & navigation bridge windows
+    const windowGlow = isDarkNight ? 1.65 : isWetStorm ? 1.15 : isDawn ? 0.85 : isGolden ? 0.45 : 0.05;
     for (const mat of this.bridgeWindowMaterials) {
       mat.emissiveIntensity = windowGlow;
     }
 
-    // Perimeter deck-edge lights brightness
-    this.deckEdgeLightMaterial.opacity = isStorm ? 0.98 : isDawn ? 0.82 : isGolden ? 0.58 : 0.28;
+    // Perimeter deck-edge lights & angled landing strip centerline lineup lights
+    this.deckEdgeLightMaterial.opacity = isDarkNight
+      ? 1.0
+      : isWetStorm
+        ? 0.98
+        : isDawn
+          ? 0.82
+          : isGolden
+            ? 0.58
+            : 0.28;
 
-    // IFLOLS optical landing system ("Meatball") always visible, punchier in dark skies
-    const meatballOpacity = isStorm ? 1.0 : isDawn ? 0.95 : 0.82;
+    if (this.lineupLightMaterial) {
+      this.lineupLightMaterial.opacity = isDarkNight
+        ? 1.0
+        : isWetStorm
+          ? 0.88
+          : isDawn
+            ? 0.72
+            : isGolden
+              ? 0.35
+              : 0.08;
+    }
+
+    // IFLOLS optical landing system ("Meatball") crisp glow
+    const meatballOpacity = isDarkNight || isWetStorm ? 1.0 : isDawn ? 0.95 : 0.82;
     for (const mat of this.meatballMaterials) {
       mat.opacity = meatballOpacity;
     }
@@ -355,13 +445,16 @@ export class Carrier {
       [-21.2, -20.0, angledYaw], // Cat 3 waist shuttle
       [-32.0, -4.0, angledYaw], // Cat 4 waist shuttle
     ];
-    for (const [x, z, yaw] of shuttlePositions) {
+    shuttlePositions.forEach(([x, z, yaw], idx) => {
       const shuttle = new THREE.Mesh(shuttleGeo, steelMat);
       shuttle.position.set(x, DECK_HEIGHT + 0.11, z);
       shuttle.rotation.y = yaw;
       shuttle.castShadow = true;
       this.group.add(shuttle);
-    }
+      if (idx === 0) {
+        this.cat1ShuttleMesh = shuttle;
+      }
+    });
 
     // Cat 1 Armored Jet Blast Deflector (RAISED 45° directly behind Hero F/A-18 on Cat 1)
     const cat1Jbd = new THREE.Group();
@@ -900,6 +993,98 @@ export class Carrier {
       postInstanced.instanceMatrix.needsUpdate = true;
       this.group.add(postInstanced);
     }
+
+    // Single InstancedMesh for angled landing strip centerline, ramp threshold & bow lineup lights (1 draw call)
+    const lineupEntries: { x: number; z: number; sx: number; sz: number; yaw: number; color: THREE.Color }[] = [];
+    const cosA = Math.cos(ANGLED_DECK_YAW_RAD);
+    const sinA = Math.sin(ANGLED_DECK_YAW_RAD);
+    const toAngledWorld = (lx: number, lz: number): [number, number] => [
+      ANGLED_DECK_ORIGIN_X + lx * cosA + lz * sinA,
+      ANGLED_DECK_ORIGIN_Z - lx * sinA + lz * cosA,
+    ];
+
+    const lineupAmber = new THREE.Color(0xffc048);
+    const lineupWhite = new THREE.Color(0xeef6ff);
+    const lineupGreen = new THREE.Color(0x3aff88);
+
+    // Angled runway centerline amber/white studs from aft ramp (+82m) to angled bow (-98m)
+    for (let lz = -96; lz <= 80; lz += 11) {
+      const [wx, wz] = toAngledWorld(0, lz);
+      lineupEntries.push({
+        x: wx,
+        z: wz,
+        sx: 0.42,
+        sz: 1.05,
+        yaw: ANGLED_DECK_YAW_RAD,
+        color: lz >= 54 ? lineupWhite : lineupAmber,
+      });
+    }
+
+    // Angled runway port & starboard white boundary approach studs
+    for (const edgeX of [-13.3, 13.3]) {
+      for (let lz = -94; lz <= 80; lz += 14.5) {
+        const [wx, wz] = toAngledWorld(edgeX, lz);
+        lineupEntries.push({
+          x: wx,
+          z: wz,
+          sx: 0.34,
+          sz: 0.62,
+          yaw: ANGLED_DECK_YAW_RAD,
+          color: lineupWhite,
+        });
+      }
+    }
+
+    // Aft landing ramp green threshold lineup bar (visible miles out on night carrier approach!)
+    for (let rx = -10.5; rx <= 10.5; rx += 3.5) {
+      const [wx, wz] = toAngledWorld(rx, 86);
+      lineupEntries.push({
+        x: wx,
+        z: wz,
+        sx: 0.52,
+        sz: 0.52,
+        yaw: ANGLED_DECK_YAW_RAD,
+        color: lineupGreen,
+      });
+    }
+
+    // Bow Catapult 1 & 2 centerline guide lights (amber leading to white bow edge)
+    for (const catX of [CAT1_X, -CAT1_X]) {
+      for (let cz = -158; cz <= -102; cz += 14) {
+        lineupEntries.push({
+          x: catX,
+          z: cz,
+          sx: 0.34,
+          sz: 0.75,
+          yaw: 0,
+          color: cz <= -150 ? lineupWhite : lineupAmber,
+        });
+      }
+    }
+
+    this.lineupLightMaterial = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.12,
+      depthWrite: false,
+    });
+    const lineupGeo = new THREE.BoxGeometry(1, 0.09, 1);
+    const lineupInstanced = new THREE.InstancedMesh(
+      lineupGeo,
+      this.lineupLightMaterial,
+      lineupEntries.length
+    );
+    lineupEntries.forEach((le, idx) => {
+      dummy.position.set(le.x, DECK_HEIGHT + 0.055, le.z);
+      dummy.rotation.set(0, le.yaw, 0);
+      dummy.scale.set(le.sx, 1, le.sz);
+      dummy.updateMatrix();
+      lineupInstanced.setMatrixAt(idx, dummy.matrix);
+      lineupInstanced.setColorAt(idx, le.color);
+    });
+    lineupInstanced.instanceMatrix.needsUpdate = true;
+    if (lineupInstanced.instanceColor) lineupInstanced.instanceColor.needsUpdate = true;
+    this.group.add(lineupInstanced);
   }
 
   /**

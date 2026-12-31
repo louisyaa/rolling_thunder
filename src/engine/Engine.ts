@@ -1,7 +1,11 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { AssetRegistry } from '../assets/AssetProbe';
+import { AudioCore } from '../audio/AudioCore';
+import { JetAudio } from '../audio/JetAudio';
 import { StormAudio } from '../audio/StormAudio';
+import { Cockpit } from '../flight/Cockpit';
+import { FlightPhysics } from '../flight/FlightPhysics';
 import { Atmosphere } from '../scene/Atmosphere';
 import { Carrier } from '../scene/Carrier';
 import { DeckCrew } from '../scene/DeckCrew';
@@ -13,22 +17,34 @@ import type {
   TelemetrySnapshot,
   WeatherPreset,
 } from '../types';
+import { FlightHud, type FreeLookHudContext } from '../ui/FlightHud';
 
-const WEATHER_ORDER: WeatherPreset[] = ['NOON', 'GOLDEN', 'DAWN', 'STORM'];
+const WEATHER_ORDER: WeatherPreset[] = ['NOON', 'GOLDEN', 'DAWN', 'STORM', 'NIGHT', 'N-STORM'];
 const SEA_ORDER: SeaState[] = ['CALM', 'MOD', 'ROUGH'];
+const DEG_TO_RAD = Math.PI / 180;
+const RAD_TO_DEG = 180 / Math.PI;
 
 /**
- * Core direct-rendering Three.js engine for Rolling Thunder (Phase 1 Deck Ops).
- * Renders directly via WebGLRenderer (ACESFilmicToneMapping, SRGBColorSpace, antialias)
- * with zero bloom or post-processing passes so skies and ocean never blow out to white.
+ * Core direct-rendering Three.js engine for Rolling Thunder (Phase 2 Flight Ops).
+ * Preserves Phase 1 visuals, HDRI lighting, Three.js Water, and zero post-processing
+ * while driving the controllable F/A-18E Super Hornet, retractable landing gear,
+ * US Navy exterior lighting, 3D Prandtl-Glauert Mach 1 vapor cone, 3D Cockpit,
+ * collimated green HUD + JHMCS helmet cueing, 360° mouse free-look,
+ * mouse-wheel proportional throttle, 4 seamless camera modes, and unified Web Audio.
  */
 export class Engine {
+  /** World-space aim vector aligned with the pilot's active camera / JHMCS sight (Phase 3 weapons hook) */
+  public readonly aimDirectionWorld = new THREE.Vector3(0, 0, -1);
+  /** True when Cockpit [1] pilot head-look is turned > 14° off-boresight (JHMCS active) */
+  public isOffBoresight = false;
+
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
   private readonly controls: OrbitControls;
 
   private readonly registry: AssetRegistry;
+  private readonly audioCore: AudioCore;
   private readonly atmosphere: Atmosphere;
   private readonly ocean: Ocean;
   private readonly carrierMotionGroup = new THREE.Group();
@@ -36,13 +52,20 @@ export class Engine {
   private readonly hornetFleet: HornetFleet;
   private readonly deckCrew: DeckCrew;
   private readonly stormAudio: StormAudio;
+  private readonly jetAudio: JetAudio;
+  private readonly flightPhysics: FlightPhysics;
+  private readonly cockpit: Cockpit;
+  private readonly flightHud: FlightHud;
 
+  private readonly unsubRegistry: () => void;
+  private readonly unsubStormAudio: () => void;
+  private readonly unsubAudioCore: () => void;
   private readonly telemetryListeners = new Set<(snap: TelemetrySnapshot) => void>();
   private readonly clock = new THREE.Clock();
   private readonly resizeObserver: ResizeObserver | null = null;
   private readonly canvasElement: HTMLCanvasElement;
 
-  private cameraMode: CameraMode = 'CAT1';
+  private cameraMode: CameraMode = 'COCKPIT';
   private animationFrameId = 0;
   private elapsed = 0;
   private fpsAccumTime = 0;
@@ -50,8 +73,62 @@ export class Engine {
   private currentFps = 60;
   private currentFrameMs = 16.6;
   private lastTelemetryEmit = 0;
+  private viewportW = 1;
+  private viewportH = 1;
 
-  constructor(canvas: HTMLCanvasElement) {
+  // Smooth Chase / Orbit tracking state
+  private readonly chaseCamPos = new THREE.Vector3();
+  private readonly chaseLookAt = new THREE.Vector3();
+  private chaseInitialized = false;
+  private readonly prevPlayerPos = new THREE.Vector3();
+  private hasPrevPlayerPos = false;
+
+  // Supersonic Mach-cone boundary crossing state (Chase [2] & Pri-Fly Tower [4])
+  private prevChaseAheadOfMachCone = false;
+  private prevTowerAheadOfMachCone = false;
+  private machConeBoomCooldown = 0;
+
+  // 360° Mouse Free-Look & Pointer-Lock state (Cockpit [1] & Chase [2])
+  private lookYawTarget = 0;
+  private lookPitchTarget = 0;
+  private lookYaw = 0;
+  private lookPitch = 0;
+  private isDraggingLook = false;
+  private dragExceededThreshold = false;
+  private dragStartX = 0;
+  private dragStartY = 0;
+  private dragLastX = 0;
+  private dragLastY = 0;
+  private isPointerLocked = false;
+  private offBoresightDeg = 0;
+
+  // Scratch vectors & quaternions (zero per-frame heap allocations)
+  private readonly tmpFwd = new THREE.Vector3();
+  private readonly tmpUp = new THREE.Vector3();
+  private readonly tmpRight = new THREE.Vector3();
+  private readonly tmpTargetPos = new THREE.Vector3();
+  private readonly tmpLookTarget = new THREE.Vector3();
+  private readonly tmpOrbitOffset = new THREE.Vector3();
+  private readonly tmpOrbitCenter = new THREE.Vector3();
+  private readonly tmpDelta = new THREE.Vector3();
+  private readonly tmpCarrierPos = new THREE.Vector3();
+  private readonly tmpNosePos = new THREE.Vector3();
+  private readonly tmpToCam = new THREE.Vector3();
+  private readonly tmpVelDir = new THREE.Vector3();
+  private readonly tmpOrbitEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  private readonly tmpOrbitQuat = new THREE.Quaternion();
+  private readonly tmpOrbitYawQuat = new THREE.Quaternion();
+  private readonly hudLookCtx: FreeLookHudContext = {
+    offBoresightDeg: 0,
+    isOffBoresight: false,
+    lookHeadingDeg: 0,
+    pointerLocked: false,
+    chaseFreeLookActive: false,
+    weather: 'NOON',
+    lightningFlash: 0,
+  };
+
+  constructor(canvas: HTMLCanvasElement, hudRoot: HTMLElement) {
     this.canvasElement = canvas;
 
     // Direct WebGLRenderer — no UnrealBloomPass, no EffectComposer
@@ -60,22 +137,24 @@ export class Engine {
       antialias: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
 
-    const initW = Math.max(canvas.clientWidth || window.innerWidth || 1, 1);
-    const initH = Math.max(canvas.clientHeight || window.innerHeight || 1, 1);
-    this.renderer.setSize(initW, initH, false);
+    this.viewportW = Math.max(canvas.clientWidth || window.innerWidth || 1, 1);
+    this.viewportH = Math.max(canvas.clientHeight || window.innerHeight || 1, 1);
+    this.renderer.setSize(this.viewportW, this.viewportH, false);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 0.85;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // Always enabled so switching [1] COCKPIT <-> external views never recompiles shaders
+    this.renderer.localClippingEnabled = true;
 
     this.scene = new THREE.Scene();
     // Immediate visible sky-blue fallback before HDRIs finish streaming
     this.scene.background = new THREE.Color(0x3a6494);
 
-    this.camera = new THREE.PerspectiveCamera(52, initW / initH, 0.5, 26000);
+    this.camera = new THREE.PerspectiveCamera(64, this.viewportW / this.viewportH, 0.08, 26000);
 
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.enableDamping = true;
@@ -85,7 +164,9 @@ export class Engine {
     this.controls.maxPolarAngle = Math.PI * 0.492;
 
     this.registry = new AssetRegistry();
-    this.stormAudio = new StormAudio(this.registry);
+    this.audioCore = new AudioCore();
+    this.stormAudio = new StormAudio(this.registry, this.audioCore);
+    this.jetAudio = new JetAudio(this.audioCore);
 
     this.atmosphere = new Atmosphere(this.scene, this.renderer, {
       onLightningStrike: (distanceNorm) => {
@@ -103,24 +184,78 @@ export class Engine {
       },
     });
 
-    this.hornetFleet = new HornetFleet(this.registry);
+    this.hornetFleet = new HornetFleet(this.registry, undefined, {
+      onPlayerModelUpgraded: () => this.prewarmShaders(),
+    });
     this.deckCrew = new DeckCrew(this.registry);
 
-    // Group carrier + jets + crew so ocean swell pitches/rolls them in perfect sync
+    // Group carrier + parked jets + crew so ocean swell pitches/rolls them in perfect sync
     this.carrierMotionGroup.add(this.carrier.group);
     this.carrierMotionGroup.add(this.hornetFleet.group);
     this.carrierMotionGroup.add(this.deckCrew.group);
     this.scene.add(this.carrierMotionGroup);
 
-    // Initial deck height sync & weather calibration
+    // Controllable Player Hero F/A-18 lives directly in world scene
+    this.scene.add(this.hornetFleet.playerGroup);
+
+    // Phase 2 Flight Physics, 3D F/A-18E Cockpit, and Collimated Green Flight HUD
+    this.flightPhysics = new FlightPhysics(this.carrier, {
+      onCatapultLaunch: () => {
+        this.jetAudio.playCatapultLaunch();
+      },
+      onMechanicalToggle: (kind) => {
+        this.jetAudio.playMechanicalClunk(kind);
+      },
+      onWireTrap: () => {
+        this.jetAudio.playWireTrap();
+      },
+      onCrash: (reason) => {
+        this.jetAudio.playCrash(reason === 'WATER');
+      },
+      onReset: () => {
+        this.jetAudio?.reset();
+        this.chaseInitialized = false;
+        this.hasPrevPlayerPos = false;
+        this.prevChaseAheadOfMachCone = false;
+        this.prevTowerAheadOfMachCone = false;
+        this.recenterFreeLook(true);
+        if (this.cameraMode === 'ORBIT') {
+          this.snapOrbitCameraToPlayer();
+        }
+        this.emitTelemetryNow();
+      },
+    });
+    this.scene.add(this.flightPhysics.effectsGroup);
+
+    this.cockpit = new Cockpit();
+    this.scene.add(this.cockpit.group);
+
+    this.flightHud = new FlightHud(hudRoot, {
+      onToggleInvertPitch: () => this.toggleInvertPitch(),
+      onResetCat1: () => this.resetToCat1(),
+    });
+    this.flightHud.resize(this.viewportW, this.viewportH);
+
+    // Initial deck height sync, weather calibration, and starting Cockpit [1] view on Cat 1
     this.handleDeckHeightChange(this.carrier.getDeckHeight());
     this.setWeather('NOON');
     this.setSeaState('MOD');
-    this.setCameraMode('CAT1');
+
+    // Sync initial aircraft placement on Catapult 1 before setting initial camera
+    this.flightPhysics.update(0.016, this.carrierMotionGroup);
+    this.syncPlayerTransform();
+    this.setCameraMode('COCKPIT');
+
+    // Pre-warm Mach vapor cone, afterburner plumes, rain curtains & night sky shaders once
+    this.prewarmShaders();
+
+    // Bind 360° mouse free-look, pointer-lock, double-click recenter & wheel throttle
+    this.bindMouseControls();
 
     // Subscribe to asset/audio updates to refresh HUD immediately
-    this.registry.subscribe(() => this.emitTelemetryNow());
-    this.stormAudio.subscribe(() => this.emitTelemetryNow());
+    this.unsubRegistry = this.registry.subscribe(() => this.emitTelemetryNow());
+    this.unsubStormAudio = this.stormAudio.subscribe(() => this.emitTelemetryNow());
+    this.unsubAudioCore = this.audioCore.subscribe(() => this.emitTelemetryNow());
 
     window.addEventListener('resize', this.handleResize);
     if (typeof ResizeObserver !== 'undefined' && canvas.parentElement) {
@@ -146,6 +281,7 @@ export class Engine {
       assets: this.registry.getSnapshot(),
       assetErrors: this.registry.getErrors(),
       audio: this.stormAudio.getSnapshot(),
+      flight: this.flightPhysics.getSnapshot(),
     };
   }
 
@@ -186,41 +322,84 @@ export class Engine {
 
   public setCameraMode(mode: CameraMode): void {
     this.cameraMode = mode;
-    const deckY = this.carrier.getDeckHeight();
+    this.prevChaseAheadOfMachCone = false;
+    this.prevTowerAheadOfMachCone = false;
+    this.recenterFreeLook(true);
 
-    if (mode === 'CAT1') {
-      // Dramatic rear-quarter deck view behind Catapult 1 Hornet looking down the bow
-      this.camera.position.set(21.5, deckY + 6.2, -79.5);
-      this.controls.target.set(6.8, deckY + 2.4, -104.5);
-      this.controls.enableRotate = true;
-      this.controls.enablePan = true;
-      this.controls.minDistance = 8;
-      this.controls.maxDistance = 140;
-    } else if (mode === 'ORBIT') {
-      // Full carrier strike group establishing shot
-      this.camera.position.set(-155, deckY + 68, -195);
-      this.controls.target.set(0, deckY + 2, -12);
-      this.controls.enableRotate = true;
-      this.controls.enablePan = true;
-      this.controls.minDistance = 35;
-      this.controls.maxDistance = 760;
-    } else if (mode === 'ISLAND') {
-      // Pri-Fly bridge wing view overlooking bow catapults and angled deck
-      this.camera.position.set(21.5, deckY + 21.5, 10.5);
-      this.controls.target.set(-2.5, deckY + 1.8, -94.0);
-      this.controls.enableRotate = true;
-      this.controls.enablePan = false;
-      this.controls.minDistance = 10;
-      this.controls.maxDistance = 260;
-    } else if (mode === 'LOWPASS') {
-      // Sweeping low cinematic maritime orbit around carrier bow
-      this.controls.target.set(2, deckY + 3.5, -35);
-      this.controls.enableRotate = false;
-      this.controls.enablePan = false;
+    if (mode !== 'COCKPIT' && mode !== 'CHASE' && this.isPointerLocked) {
+      this.exitPointerLockSafe();
     }
 
-    this.controls.update();
+    const isCockpit = mode === 'COCKPIT';
+    this.cockpit.setVisible(isCockpit);
+    this.hornetFleet.setPlayerCockpitView(isCockpit);
+
+    if (mode === 'COCKPIT') {
+      this.controls.enabled = false;
+      this.camera.near = 0.08;
+      this.camera.fov = 64;
+      this.camera.updateProjectionMatrix();
+    } else if (mode === 'CHASE') {
+      this.controls.enabled = false;
+      this.camera.near = 0.5;
+      this.camera.fov = 54;
+      this.camera.updateProjectionMatrix();
+      this.chaseInitialized = false;
+    } else if (mode === 'ORBIT') {
+      this.controls.enabled = true;
+      this.controls.enableRotate = true;
+      this.controls.enablePan = true;
+      this.controls.minDistance = 9;
+      this.controls.maxDistance = 820;
+      this.camera.near = 0.5;
+      this.camera.fov = 52;
+      this.camera.updateProjectionMatrix();
+      this.snapOrbitCameraToPlayer();
+    } else if (mode === 'TOWER') {
+      this.controls.enabled = false;
+      this.camera.near = 0.5;
+      this.camera.fov = 48;
+      this.camera.updateProjectionMatrix();
+    }
+
     this.emitTelemetryNow();
+  }
+
+  /**
+   * Smoothly glides Cockpit [1] or Chase [2] free-look straight back to forward center.
+   */
+  public recenterFreeLook(instant = false): void {
+    // Wrap lookYaw into [-PI, PI] before recentering so full 360° orbits take the shortest path back
+    const wrapped = ((((this.lookYaw + Math.PI) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) - Math.PI;
+    this.lookYaw = instant ? 0 : wrapped;
+    this.lookYawTarget = 0;
+    this.lookPitchTarget = 0;
+    if (instant) {
+      this.lookPitch = 0;
+    }
+  }
+
+  /**
+   * Toggles Pointer-Lock continuous head-look ([V]) in Cockpit [1] and Chase [2] views.
+   */
+  public togglePointerLock(): void {
+    if (this.cameraMode !== 'COCKPIT' && this.cameraMode !== 'CHASE') {
+      return;
+    }
+    if (document.pointerLockElement === this.canvasElement) {
+      this.exitPointerLockSafe();
+    } else {
+      try {
+        const res = this.canvasElement.requestPointerLock?.() as unknown as Promise<void> | undefined;
+        if (res && typeof res.catch === 'function') {
+          res.catch(() => {
+            // Pointer lock may be blocked in certain sandboxed iframes; click-drag still works seamlessly
+          });
+        }
+      } catch {
+        // Ignore pointer lock rejection
+      }
+    }
   }
 
   public toggleFlipJet(): boolean {
@@ -230,13 +409,30 @@ export class Engine {
   }
 
   public toggleAudioMute(): boolean {
-    const muted = this.stormAudio.toggleMute();
+    const muted = this.audioCore.toggleMute();
     this.emitTelemetryNow();
     return muted;
   }
 
+  public handleAudioButtonClick(): boolean {
+    const muted = this.audioCore.handleAudioButtonClick();
+    this.emitTelemetryNow();
+    return muted;
+  }
+
+  public toggleInvertPitch(): boolean {
+    const inv = this.flightPhysics.toggleInvertPitch();
+    this.emitTelemetryNow();
+    return inv;
+  }
+
+  public resetToCat1(): void {
+    this.flightPhysics.resetToCat1();
+    this.emitTelemetryNow();
+  }
+
   public triggerLightningTest(): void {
-    if (this.atmosphere.getPreset() === 'STORM') {
+    if (this.atmosphere.isStormy()) {
       this.atmosphere.triggerLightningStrike();
     }
   }
@@ -244,11 +440,195 @@ export class Engine {
   public dispose(): void {
     window.cancelAnimationFrame(this.animationFrameId);
     window.removeEventListener('resize', this.handleResize);
+    this.unbindMouseControls();
+    this.exitPointerLockSafe();
     this.resizeObserver?.disconnect();
     this.controls.dispose();
+    this.flightPhysics.dispose();
+    this.cockpit.dispose();
+    this.flightHud.dispose();
     this.atmosphere.dispose();
+    this.unsubRegistry();
+    this.unsubStormAudio();
+    this.unsubAudioCore();
     this.stormAudio.dispose();
+    this.jetAudio.dispose();
+    this.audioCore.dispose();
     this.renderer.dispose();
+  }
+
+  private exitPointerLockSafe(): void {
+    if (document.pointerLockElement === this.canvasElement) {
+      try {
+        document.exitPointerLock();
+      } catch {
+        // Ignore
+      }
+    }
+    this.isPointerLocked = false;
+  }
+
+  private bindMouseControls(): void {
+    this.canvasElement.addEventListener('pointerdown', this.handleCanvasPointerDown);
+    window.addEventListener('pointermove', this.handleWindowPointerMove);
+    window.addEventListener('pointerup', this.handleWindowPointerUp);
+    window.addEventListener('pointercancel', this.handleWindowPointerUp);
+    this.canvasElement.addEventListener('dblclick', this.handleCanvasDblClick);
+    this.canvasElement.addEventListener('contextmenu', this.handleCanvasContextMenu);
+    this.canvasElement.addEventListener('wheel', this.handleCanvasWheel, { passive: false });
+    document.addEventListener('pointerlockchange', this.handlePointerLockChange);
+  }
+
+  private unbindMouseControls(): void {
+    this.canvasElement.removeEventListener('pointerdown', this.handleCanvasPointerDown);
+    window.removeEventListener('pointermove', this.handleWindowPointerMove);
+    window.removeEventListener('pointerup', this.handleWindowPointerUp);
+    window.removeEventListener('pointercancel', this.handleWindowPointerUp);
+    this.canvasElement.removeEventListener('dblclick', this.handleCanvasDblClick);
+    this.canvasElement.removeEventListener('contextmenu', this.handleCanvasContextMenu);
+    this.canvasElement.removeEventListener('wheel', this.handleCanvasWheel);
+    document.removeEventListener('pointerlockchange', this.handlePointerLockChange);
+  }
+
+  private applyLookDelta(dx: number, dy: number): void {
+    const sens = 0.0042;
+    this.lookYawTarget += dx * sens;
+
+    if (this.cameraMode === 'COCKPIT') {
+      // Realistic pilot head look: ±165° yaw, -35°..+85° pitch
+      this.lookPitchTarget -= dy * sens;
+      this.lookYawTarget = THREE.MathUtils.clamp(
+        this.lookYawTarget,
+        -165 * DEG_TO_RAD,
+        165 * DEG_TO_RAD
+      );
+      this.lookPitchTarget = THREE.MathUtils.clamp(
+        this.lookPitchTarget,
+        -35 * DEG_TO_RAD,
+        85 * DEG_TO_RAD
+      );
+    } else if (this.cameraMode === 'CHASE') {
+      // Full 360° horizontal orbit around F/A-18E; base elevation +13.5° + pitch spans -45°..+80°
+      this.lookPitchTarget += dy * sens;
+      this.lookPitchTarget = THREE.MathUtils.clamp(
+        this.lookPitchTarget,
+        -58.5 * DEG_TO_RAD,
+        66.5 * DEG_TO_RAD
+      );
+    }
+  }
+
+  private handleCanvasPointerDown = (event: PointerEvent): void => {
+    if (this.cameraMode !== 'COCKPIT' && this.cameraMode !== 'CHASE') return;
+
+    // Middle mouse button: instant smooth recenter
+    if (event.button === 1) {
+      event.preventDefault();
+      this.recenterFreeLook();
+      return;
+    }
+
+    // Left (0) or Right (2) mouse button starts click-and-drag free-look
+    if (event.button === 0 || event.button === 2) {
+      this.isDraggingLook = true;
+      this.dragExceededThreshold = false;
+      this.dragStartX = event.clientX;
+      this.dragStartY = event.clientY;
+      this.dragLastX = event.clientX;
+      this.dragLastY = event.clientY;
+    }
+  };
+
+  private handleWindowPointerMove = (event: PointerEvent): void => {
+    if (this.cameraMode !== 'COCKPIT' && this.cameraMode !== 'CHASE') return;
+
+    if (this.isPointerLocked && document.pointerLockElement === this.canvasElement) {
+      this.applyLookDelta(event.movementX, event.movementY);
+      return;
+    }
+
+    if (!this.isDraggingLook) return;
+
+    if (!this.dragExceededThreshold) {
+      const dist = Math.hypot(event.clientX - this.dragStartX, event.clientY - this.dragStartY);
+      if (dist < 3) {
+        return; // Ignore micro-drags < 3px so normal clicks unlock audio cleanly
+      }
+      this.dragExceededThreshold = true;
+      this.dragLastX = event.clientX;
+      this.dragLastY = event.clientY;
+      return;
+    }
+
+    const dx = event.clientX - this.dragLastX;
+    const dy = event.clientY - this.dragLastY;
+    this.dragLastX = event.clientX;
+    this.dragLastY = event.clientY;
+    this.applyLookDelta(dx, dy);
+  };
+
+  private handleWindowPointerUp = (): void => {
+    this.isDraggingLook = false;
+    this.dragExceededThreshold = false;
+  };
+
+  private handleCanvasDblClick = (): void => {
+    if (this.cameraMode === 'COCKPIT' || this.cameraMode === 'CHASE') {
+      this.recenterFreeLook();
+    }
+  };
+
+  private handleCanvasContextMenu = (event: MouseEvent): void => {
+    if (this.cameraMode === 'COCKPIT' || this.cameraMode === 'CHASE') {
+      event.preventDefault();
+    }
+  };
+
+  private handleCanvasWheel = (event: WheelEvent): void => {
+    if (this.cameraMode !== 'COCKPIT' && this.cameraMode !== 'CHASE') return;
+    event.preventDefault();
+    if (Math.abs(event.deltaY) < 0.5) return;
+    const dir = event.deltaY < 0 ? 1 : -1; // Wheel up = +5% throttle, down = -5%
+    this.flightPhysics.adjustThrottleByStep(dir * 0.05);
+  };
+
+  private handlePointerLockChange = (): void => {
+    this.isPointerLocked = document.pointerLockElement === this.canvasElement;
+  };
+
+  private prewarmShaders(): void {
+    const prevCockpitVis = this.cockpit.group.visible;
+    this.cockpit.setVisible(true);
+    this.hornetFleet.setPrewarmState(true);
+    this.atmosphere.setPrewarmState(true);
+    this.scene.updateMatrixWorld(true);
+    this.renderer.compile(this.scene, this.camera);
+    this.atmosphere.setPrewarmState(false);
+    this.hornetFleet.setPrewarmState(false);
+    this.cockpit.setVisible(prevCockpitVis);
+  }
+
+  private snapOrbitCameraToPlayer(): void {
+    const p = this.flightPhysics.position;
+    this.flightPhysics.getForwardVector(this.tmpFwd);
+    this.flightPhysics.getRightVector(this.tmpRight);
+
+    // Rear-starboard quarter shot overlooking player Hornet & bow deck
+    this.camera.position
+      .copy(p)
+      .addScaledVector(this.tmpFwd, -24.5)
+      .addScaledVector(this.tmpRight, 14.5);
+    this.camera.position.y += 7.2;
+    this.controls.target.set(p.x, p.y + 2.2, p.z);
+    this.prevPlayerPos.copy(p);
+    this.hasPrevPlayerPos = true;
+    this.controls.update();
+  }
+
+  private syncPlayerTransform(): void {
+    this.hornetFleet.playerGroup.position.copy(this.flightPhysics.position);
+    this.hornetFleet.playerGroup.quaternion.copy(this.flightPhysics.quaternion);
+    this.hornetFleet.updateCockpitClipPlane();
   }
 
   private handleDeckHeightChange(deckHeight: number): void {
@@ -257,21 +637,178 @@ export class Engine {
     }
     this.hornetFleet.setDeckHeight(deckHeight);
     this.deckCrew.setDeckHeight(deckHeight);
-
-    if (this.cameraMode === 'CAT1' || this.cameraMode === 'ISLAND') {
-      this.setCameraMode(this.cameraMode);
-    }
     this.emitTelemetryNow();
   }
 
   private handleResize = (): void => {
     const parent = this.canvasElement.parentElement;
-    const width = Math.max(parent?.clientWidth || window.innerWidth || 1, 1);
-    const height = Math.max(parent?.clientHeight || window.innerHeight || 1, 1);
-    this.camera.aspect = width / height;
+    this.viewportW = Math.max(parent?.clientWidth || window.innerWidth || 1, 1);
+    this.viewportH = Math.max(parent?.clientHeight || window.innerHeight || 1, 1);
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    this.camera.aspect = this.viewportW / this.viewportH;
     this.camera.updateProjectionMatrix();
-    this.renderer.setSize(width, height, false);
+    this.renderer.setSize(this.viewportW, this.viewportH, false);
+    this.flightHud.resize(this.viewportW, this.viewportH);
   };
+
+  private updateActiveCamera(delta: number, flight: TelemetrySnapshot['flight']): void {
+    const playerPos = this.flightPhysics.position;
+
+    // Smoothly damp free-look yaw & pitch for buttery head / orbit motion
+    const lookSmooth = 1 - Math.exp(-delta * 16.0);
+    this.lookYaw += (this.lookYawTarget - this.lookYaw) * lookSmooth;
+    this.lookPitch += (this.lookPitchTarget - this.lookPitch) * lookSmooth;
+
+    if (this.cameraMode === 'COCKPIT') {
+      // Locked into pilot seat with ±165° / -35°..+85° head free-look, rumble & G-pushback
+      const targetFov =
+        64 +
+        (flight.afterburner ? 3.5 : 0) +
+        (flight.phase === 'CAT_LAUNCH' ? flight.catProgress * 5.0 : 0);
+      if (Math.abs(this.camera.fov - targetFov) > 0.04) {
+        this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, delta * 6.5);
+        this.camera.updateProjectionMatrix();
+      }
+      this.cockpit.computeCameraTransform(
+        this.camera.position,
+        this.camera.quaternion,
+        this.flightPhysics.getCameraGOffset(),
+        this.flightPhysics.getCameraShakeIntensity(),
+        this.elapsed,
+        this.lookYaw,
+        this.lookPitch
+      );
+      this.camera.updateMatrixWorld(true);
+      return;
+    }
+
+    if (this.cameraMode === 'CHASE') {
+      this.flightPhysics.getForwardVector(this.tmpFwd);
+      this.flightPhysics.getUpVector(this.tmpUp);
+      this.flightPhysics.getRightVector(this.tmpRight);
+
+      // Dynamic G-lag pull-back & FOV boost under afterburner / catapult launch
+      const abExtra = flight.afterburner ? 2.6 : 0;
+      const catExtra = flight.phase === 'CAT_LAUNCH' ? flight.catProgress * 3.8 : 0;
+      const trailDist = 17.5 + abExtra + catExtra;
+      const lookMag = Math.hypot(this.lookYaw, this.lookPitch);
+      const orbitBlend = THREE.MathUtils.clamp(lookMag / 0.14, 0, 1);
+
+      // Orbit center on the Hornet fuselage; blends from forward lead to airframe center during 360° orbit
+      this.tmpOrbitCenter
+        .copy(playerPos)
+        .addScaledVector(this.tmpUp, 2.1);
+
+      // Compute full 360° spherical orbit offset relative to aircraft heading
+      // Base elevation when lookPitch=0 sits slightly above the tail (~13.5°)
+      const elevRad = THREE.MathUtils.clamp(
+        0.235 + this.lookPitch,
+        -45 * DEG_TO_RAD,
+        80 * DEG_TO_RAD
+      );
+      const horizDist = Math.cos(elevRad) * trailDist;
+      const vertOffset = Math.sin(elevRad) * trailDist;
+
+      // Rotate offset around aircraft local Y by -lookYaw, then transform into aircraft world frame
+      this.tmpOrbitEuler.set(0, -this.lookYaw, 0, 'YXZ');
+      this.tmpOrbitYawQuat.setFromEuler(this.tmpOrbitEuler);
+      this.tmpOrbitQuat.copy(this.flightPhysics.quaternion).multiply(this.tmpOrbitYawQuat);
+      this.tmpOrbitOffset.set(0, vertOffset, horizDist).applyQuaternion(this.tmpOrbitQuat);
+
+      // Blend subtle G-lag when centered behind jet, tapering cleanly off during 360° inspection
+      const lateralLag = -flight.rollInput * 1.45 * (1 - orbitBlend);
+      const pitchLag = -flight.pitchInput * 0.95 * (1 - orbitBlend);
+
+      this.tmpTargetPos
+        .copy(this.tmpOrbitCenter)
+        .add(this.tmpOrbitOffset)
+        .addScaledVector(this.tmpUp, pitchLag)
+        .addScaledVector(this.tmpRight, lateralLag);
+
+      if (this.tmpTargetPos.y < 2.2) {
+        this.tmpTargetPos.y = 2.2;
+      }
+
+      // Look ahead when flying forward, look squarely at the F/A-18E when orbiting 360°
+      this.tmpLookTarget
+        .copy(this.tmpOrbitCenter)
+        .addScaledVector(this.tmpFwd, 12.0 * (1 - orbitBlend));
+
+      if (!this.chaseInitialized) {
+        this.chaseCamPos.copy(this.tmpTargetPos);
+        this.chaseLookAt.copy(this.tmpLookTarget);
+        this.chaseInitialized = true;
+      } else {
+        const posAlpha = 1 - Math.exp(-delta * (orbitBlend > 0.1 ? 14.0 : 8.2));
+        const lookAlpha = 1 - Math.exp(-delta * 13.5);
+        this.chaseCamPos.lerp(this.tmpTargetPos, posAlpha);
+        this.chaseLookAt.lerp(this.tmpLookTarget, lookAlpha);
+      }
+
+      // Subtle chase rumble during high-G catapult stroke / afterburner
+      const shake = this.flightPhysics.getCameraShakeIntensity() * 0.06;
+      this.camera.position.set(
+        this.chaseCamPos.x + Math.sin(this.elapsed * 59) * shake,
+        Math.max(2.0, this.chaseCamPos.y + Math.cos(this.elapsed * 67) * shake),
+        this.chaseCamPos.z
+      );
+
+      // Keep horizon gently stabilized while banking smoothly with aircraft
+      this.camera.up.set(0, 1, 0).lerp(this.tmpUp, 0.35 * (1 - orbitBlend)).normalize();
+      this.camera.lookAt(this.chaseLookAt);
+
+      const targetFov =
+        54 +
+        (flight.afterburner ? 8.5 : 0) +
+        (flight.phase === 'CAT_LAUNCH' ? flight.catProgress * 6.5 : 0);
+      if (Math.abs(this.camera.fov - targetFov) > 0.05) {
+        this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, delta * 5.0);
+        this.camera.updateProjectionMatrix();
+      }
+      this.camera.updateMatrixWorld(true);
+      return;
+    }
+
+    if (this.cameraMode === 'ORBIT') {
+      // Shift OrbitControls smoothly with player jet so user can orbit both on deck & in flight
+      if (this.hasPrevPlayerPos) {
+        this.tmpDelta.subVectors(playerPos, this.prevPlayerPos);
+        this.camera.position.add(this.tmpDelta);
+        this.controls.target.add(this.tmpDelta);
+      }
+      this.prevPlayerPos.copy(playerPos);
+      this.hasPrevPlayerPos = true;
+
+      this.camera.up.set(0, 1, 0);
+      if (this.camera.position.y < 3.2) {
+        this.camera.position.y = 3.2;
+      }
+      this.controls.update();
+      return;
+    }
+
+    if (this.cameraMode === 'TOWER') {
+      // Pri-Fly Island Bridge Wing vantage (heaving with CVN-76) tracking player Hornet
+      const deckY = this.carrier.getDeckHeight();
+      this.tmpTargetPos
+        .set(21.5, deckY + 21.8, 10.5)
+        .applyMatrix4(this.carrierMotionGroup.matrixWorld);
+      this.camera.position.copy(this.tmpTargetPos);
+      this.camera.up.set(0, 1, 0);
+
+      this.tmpLookTarget.set(playerPos.x, playerPos.y + 2.2, playerPos.z);
+      this.camera.lookAt(this.tmpLookTarget);
+
+      // Gentle telephoto zoom as the jet flies further from CVN-76
+      const dist = this.camera.position.distanceTo(playerPos);
+      const targetFov = THREE.MathUtils.clamp(52 - (dist - 120) * 0.04, 18, 52);
+      if (Math.abs(this.camera.fov - targetFov) > 0.05) {
+        this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, delta * 4.0);
+        this.camera.updateProjectionMatrix();
+      }
+      this.camera.updateMatrixWorld(true);
+    }
+  }
 
   private startLoop(): void {
     const tick = () => {
@@ -281,49 +818,186 @@ export class Engine {
       const delta = Math.min(rawDelta, 0.05);
       this.elapsed += delta;
 
-      // Update ocean & carrier sea motion
-      this.ocean.update(delta, this.elapsed, this.atmosphere.getSunDirection());
+      // 1. Update carrier ocean swell motion first so deck transforms are fresh for flight physics
       const motion = this.ocean.sampleCarrierMotion(this.elapsed);
       this.carrierMotionGroup.position.y = motion.heave;
       this.carrierMotionGroup.rotation.x = motion.pitchRad;
       this.carrierMotionGroup.rotation.z = motion.rollRad;
+      this.carrierMotionGroup.updateMatrixWorld(true);
 
-      // Update lighting/weather/rain/lightning
-      this.atmosphere.update(delta, this.elapsed, this.camera.position);
+      // 2. Step F/A-18E flight dynamics, catapult stroke, hydraulic gear, deck collision & arresting wires
+      this.flightPhysics.update(delta, this.carrierMotionGroup);
+      this.syncPlayerTransform();
+      const flight = this.flightPhysics.getSnapshot();
 
       const weather = this.atmosphere.getPreset();
-      const darkFactor = weather === 'STORM' ? 1.0 : weather === 'DAWN' ? 0.65 : weather === 'GOLDEN' ? 0.35 : 0.0;
+      const darkFactor =
+        weather === 'N-STORM'
+          ? 1.0
+          : weather === 'NIGHT'
+            ? 0.92
+            : weather === 'STORM'
+              ? 0.85
+              : weather === 'DAWN'
+                ? 0.65
+                : weather === 'GOLDEN'
+                  ? 0.35
+                  : 0.0;
 
-      // Update carrier radar, Hornets, and deck crew
+      // 3. Update carrier radar, deck crew, parked Hornet lights, & 3D Cockpit before camera
       this.carrier.update(delta, this.elapsed);
-      this.hornetFleet.update(this.elapsed, darkFactor);
+      this.hornetFleet.update(this.elapsed, darkFactor, weather);
       this.deckCrew.update(delta, this.elapsed, darkFactor);
+      this.cockpit.update(
+        delta,
+        this.elapsed,
+        this.flightPhysics.position,
+        this.flightPhysics.quaternion,
+        flight,
+        darkFactor
+      );
 
-      // Cinematic low-pass sweep camera mode
-      if (this.cameraMode === 'LOWPASS') {
-        const deckY = this.carrier.getDeckHeight();
-        const angle = this.elapsed * 0.14 - 0.85;
-        const rx = 178;
-        const rz = 215;
-        this.camera.position.set(
-          Math.sin(angle) * rx,
-          deckY + 11 + Math.sin(this.elapsed * 0.28) * 5.5,
-          -25 + Math.cos(angle) * rz
-        );
-        this.controls.target.set(0, deckY + 2.5, -25);
+      // 4. Update active camera mode (Cockpit / Chase / Orbit / Pri-Fly Tower)
+      this.updateActiveCamera(delta, flight);
+
+      // 5. Update atmosphere rain/lightning centered on camera (tilted by airspeed) & sample live flash
+      this.atmosphere.update(delta, this.elapsed, this.camera.position, this.flightPhysics.velocity);
+      const lightningFlash = this.atmosphere.getLightningFlashEnergy();
+
+      // 6. Infinite Ocean (20km x 20km recentered on player XZ) + Player Hornet effects (AB, gear, lights, Mach cone)
+      this.ocean.recenter(this.flightPhysics.position.x, this.flightPhysics.position.z);
+      this.ocean.update(delta, this.elapsed, this.atmosphere.getSunDirection(), lightningFlash);
+      this.hornetFleet.updatePlayerEffects(
+        delta,
+        this.elapsed,
+        flight.throttle,
+        flight.afterburner,
+        flight.hookDown,
+        flight.gearProgress,
+        this.flightPhysics.getDeckClearanceMeters(),
+        flight.transonicFactor,
+        weather,
+        lightningFlash
+      );
+
+      // 7. Compute aiming-ready world ray & off-boresight angle for JHMCS / Phase 3 weapons
+      this.camera.getWorldDirection(this.aimDirectionWorld).normalize();
+      this.flightPhysics.getForwardVector(this.tmpFwd);
+      this.offBoresightDeg =
+        Math.acos(THREE.MathUtils.clamp(this.aimDirectionWorld.dot(this.tmpFwd), -1, 1)) *
+        RAD_TO_DEG;
+      this.isOffBoresight = this.cameraMode === 'COCKPIT' && this.offBoresightDeg > 14.0;
+
+      // 8. Physical Supersonic Mach-Cone Acoustics (Cockpit silence, Chase 360° cone crossing, Pri-Fly flyby boom)
+      if (this.machConeBoomCooldown > 0) {
+        this.machConeBoomCooldown = Math.max(0, this.machConeBoomCooldown - delta);
       }
 
-      // Clamp camera cleanly above ocean surface
-      if (this.camera.position.y < 3.5) {
-        this.camera.position.y = 3.5;
+      const camDistToJet = this.camera.position.distanceTo(this.flightPhysics.position);
+      let aheadOfMachCone = false;
+
+      if (flight.phase !== 'CRASHED' && flight.machNumber >= 1.0) {
+        // Cockpit [1]: muffled internal airframe shock thump when punching past Mach 1.0
+        if (this.cameraMode === 'COCKPIT' && flight.justBrokeMach1) {
+          this.jetAudio.playCockpitTransonicThump();
+        }
+
+        // Physical Mach cone half-angle μ = arcsin(1 / M) trailing behind the nose radome
+        const speedSq = this.flightPhysics.velocity.lengthSq();
+        if (speedSq > 2500) {
+          this.tmpVelDir.copy(this.flightPhysics.velocity).normalize();
+        } else {
+          this.tmpVelDir.copy(this.tmpFwd);
+        }
+        this.tmpNosePos
+          .copy(this.flightPhysics.position)
+          .addScaledVector(this.tmpFwd, 7.5);
+        this.tmpToCam.subVectors(this.camera.position, this.tmpNosePos);
+        if (this.tmpToCam.lengthSq() > 1e-4) {
+          this.tmpToCam.normalize();
+          const dotTail = THREE.MathUtils.clamp(-this.tmpToCam.dot(this.tmpVelDir), -1, 1);
+          const angleFromTail = Math.acos(dotTail);
+          const machHalfAngle = Math.asin(1.0 / Math.max(1.0001, flight.machNumber));
+          aheadOfMachCone = angleFromTail > machHalfAngle;
+        }
+
+        if (this.cameraMode === 'CHASE') {
+          // Orbiting Chase camera back across the Mach cone into the wake triggers a crisp sonic boom!
+          if (
+            this.prevChaseAheadOfMachCone &&
+            !aheadOfMachCone &&
+            this.machConeBoomCooldown <= 0
+          ) {
+            this.jetAudio.triggerSonicBoom(this.flightPhysics.position, this.camera.position, 0.95);
+            this.machConeBoomCooldown = 0.55;
+          }
+          this.prevChaseAheadOfMachCone = aheadOfMachCone;
+          this.prevTowerAheadOfMachCone = false;
+        } else if (this.cameraMode === 'TOWER') {
+          // Supersonic carrier flyby: Mach cone sweeping across Pri-Fly tower triggers medium-low boom
+          if (
+            this.prevTowerAheadOfMachCone &&
+            !aheadOfMachCone &&
+            camDistToJet < 2800 &&
+            this.machConeBoomCooldown <= 0
+          ) {
+            this.jetAudio.triggerSonicBoom(this.flightPhysics.position, this.camera.position, 0.65);
+            this.machConeBoomCooldown = 1.6;
+          }
+          this.prevTowerAheadOfMachCone = aheadOfMachCone;
+          this.prevChaseAheadOfMachCone = false;
+        } else {
+          this.prevChaseAheadOfMachCone = false;
+          this.prevTowerAheadOfMachCone = false;
+        }
+      } else {
+        this.prevChaseAheadOfMachCone = false;
+        this.prevTowerAheadOfMachCone = false;
       }
 
-      this.controls.update();
+      this.jetAudio.update(delta, flight, this.cameraMode, camDistToJet, aheadOfMachCone);
 
-      // Direct render pass — zero post-processing or bloom blowouts
+      // 9. Direct Three.js render pass — zero post-processing or bloom blowouts
       this.renderer.render(this.scene, this.camera);
 
-      // Track smoothed FPS & emit telemetry ~4 times per second
+      // 10. Render crisp 2D Phosphor-Green Collimated HUD + Off-Boresight JHMCS + Canopy Storm Rain
+      const glassRect =
+        this.cameraMode === 'COCKPIT'
+          ? this.cockpit.projectHudGlassRect(this.camera, this.viewportW, this.viewportH)
+          : null;
+      this.tmpCarrierPos
+        .set(0, this.carrier.getDeckHeight() + 2, 0)
+        .applyMatrix4(this.carrierMotionGroup.matrixWorld);
+
+      const lookHeadingDeg =
+        (((Math.atan2(this.aimDirectionWorld.x, -this.aimDirectionWorld.z) * RAD_TO_DEG) % 360) +
+          360) %
+        360;
+
+      this.hudLookCtx.offBoresightDeg = this.offBoresightDeg;
+      this.hudLookCtx.isOffBoresight = this.isOffBoresight;
+      this.hudLookCtx.lookHeadingDeg = lookHeadingDeg;
+      this.hudLookCtx.pointerLocked = this.isPointerLocked;
+      this.hudLookCtx.chaseFreeLookActive =
+        this.cameraMode === 'CHASE' && Math.hypot(this.lookYaw, this.lookPitch) > 0.08;
+      this.hudLookCtx.weather = weather;
+      this.hudLookCtx.lightningFlash = lightningFlash;
+
+      this.flightHud.render(
+        this.camera,
+        this.cameraMode,
+        flight,
+        this.flightPhysics.position,
+        this.tmpFwd,
+        this.flightPhysics.velocity,
+        this.tmpCarrierPos,
+        glassRect,
+        this.elapsed,
+        this.flightPhysics.getLaunchBlockedTimer(),
+        this.hudLookCtx
+      );
+
+      // 11. Track smoothed FPS & emit telemetry ~4 times per second
       this.fpsAccumTime += rawDelta;
       this.fpsFrameCount += 1;
       if (this.fpsAccumTime >= 0.35) {

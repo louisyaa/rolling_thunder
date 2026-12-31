@@ -8,13 +8,20 @@ import type {
   WeatherPreset,
 } from '../types';
 
-const WEATHER_PRESETS: WeatherPreset[] = ['NOON', 'GOLDEN', 'DAWN', 'STORM'];
+const WEATHER_PRESETS: WeatherPreset[] = [
+  'NOON',
+  'GOLDEN',
+  'DAWN',
+  'STORM',
+  'NIGHT',
+  'N-STORM',
+];
 const SEA_STATES: SeaState[] = ['CALM', 'MOD', 'ROUGH'];
 const CAMERA_MODES: { mode: CameraMode; key: string; label: string }[] = [
-  { mode: 'CAT1', key: '1', label: 'CAT 1' },
-  { mode: 'ORBIT', key: '2', label: 'ORBIT' },
-  { mode: 'ISLAND', key: '3', label: 'ISLAND' },
-  { mode: 'LOWPASS', key: '4', label: 'LOW PASS' },
+  { mode: 'COCKPIT', key: '1', label: 'COCKPIT' },
+  { mode: 'CHASE', key: '2', label: 'CHASE' },
+  { mode: 'ORBIT', key: '3', label: 'ORBIT' },
+  { mode: 'TOWER', key: '4', label: 'PRI-FLY' },
 ];
 
 const DROP_IN_ASSETS: { key: DropInAssetKey; folder: string }[] = [
@@ -38,6 +45,7 @@ export class Overlay {
   private readonly cameraButtons = new Map<CameraMode, HTMLButtonElement>();
   private readonly assetBadgeEls = new Map<DropInAssetKey, HTMLElement>();
 
+  private hudEl!: HTMLElement;
   private audioButton!: HTMLButtonElement;
   private f3ToggleButton!: HTMLButtonElement;
   private telemetryPanel!: HTMLElement;
@@ -50,7 +58,7 @@ export class Overlay {
   private flipJetBtn!: HTMLButtonElement;
   private stormFlashBtn!: HTMLButtonElement;
 
-  private telemetryVisible = true;
+  private telemetryVisible = false;
   private unsubscribeTelemetry: () => void;
 
   constructor(root: HTMLElement, engine: Engine) {
@@ -67,13 +75,13 @@ export class Overlay {
   public dispose(): void {
     this.unsubscribeTelemetry();
     window.removeEventListener('keydown', this.handleKeyDown);
+    this.hudEl.remove();
   }
 
   private renderShell(): void {
-    this.root.innerHTML = '';
-
     const hud = document.createElement('div');
     hud.className = 'rt-hud';
+    this.hudEl = hud;
 
     // Top-left control dock
     const topLeft = document.createElement('section');
@@ -86,7 +94,7 @@ export class Overlay {
         <span class="rt-dot"></span>
         <span class="rt-title">ROLLING THUNDER</span>
       </div>
-      <span class="rt-phase">CVN-76 // DECK OPS</span>
+      <span class="rt-phase">CVN-76 // FLIGHT OPS</span>
     `;
     topLeft.appendChild(header);
 
@@ -105,14 +113,17 @@ export class Overlay {
       btn.type = 'button';
       btn.className = 'rt-btn';
       btn.textContent = preset;
-      btn.addEventListener('click', () => this.engine.setWeather(preset));
+      btn.addEventListener('click', () => {
+        btn.blur();
+        this.engine.setWeather(preset);
+      });
       this.weatherButtons.set(preset, btn);
       weatherGroup.appendChild(btn);
     }
     weatherRow.appendChild(weatherGroup);
     topLeft.appendChild(weatherRow);
 
-    // Sea state + audio row
+    // Sea state + audio + F3 row
     const seaRow = document.createElement('div');
     seaRow.className = 'rt-row';
     const seaLabel = document.createElement('span');
@@ -127,16 +138,24 @@ export class Overlay {
       btn.type = 'button';
       btn.className = 'rt-btn';
       btn.textContent = sea;
-      btn.addEventListener('click', () => this.engine.setSeaState(sea));
+      btn.addEventListener('click', () => {
+        btn.blur();
+        this.engine.setSeaState(sea);
+      });
       this.seaButtons.set(sea, btn);
       seaGroup.appendChild(btn);
     }
 
     this.audioButton = document.createElement('button');
     this.audioButton.type = 'button';
-    this.audioButton.className = 'rt-btn rt-btn-audio';
-    this.audioButton.textContent = '[M] AUDIO';
-    this.audioButton.addEventListener('click', () => this.engine.toggleAudioMute());
+    this.audioButton.className = 'rt-btn rt-btn-audio rt-btn-audio-locked';
+    this.audioButton.textContent = 'CLICK FOR AUDIO';
+    this.audioButton.title =
+      'Click anywhere, press any key, or scroll to enable Jet & Storm Audio ([M] mute)';
+    this.audioButton.addEventListener('click', () => {
+      this.audioButton.blur();
+      this.engine.handleAudioButtonClick();
+    });
     seaGroup.appendChild(this.audioButton);
 
     this.f3ToggleButton = document.createElement('button');
@@ -144,7 +163,10 @@ export class Overlay {
     this.f3ToggleButton.className = 'rt-btn rt-btn-f3';
     this.f3ToggleButton.textContent = '[F3]';
     this.f3ToggleButton.title = 'Toggle Telemetry & Drop-In Assets';
-    this.f3ToggleButton.addEventListener('click', () => this.toggleTelemetry());
+    this.f3ToggleButton.addEventListener('click', () => {
+      this.f3ToggleButton.blur();
+      this.toggleTelemetry();
+    });
     seaGroup.appendChild(this.f3ToggleButton);
 
     seaRow.appendChild(seaGroup);
@@ -152,7 +174,7 @@ export class Overlay {
 
     // Top-right [F3] Telemetry & Drop-In Assets panel
     const telemetry = document.createElement('aside');
-    telemetry.className = 'rt-panel rt-telemetry';
+    telemetry.className = 'rt-panel rt-telemetry is-hidden';
     this.telemetryPanel = telemetry;
 
     const telHeader = document.createElement('div');
@@ -214,7 +236,10 @@ export class Overlay {
     this.flipJetBtn = document.createElement('button');
     this.flipJetBtn.type = 'button';
     this.flipJetBtn.className = 'rt-btn rt-btn-compact';
-    this.flipJetBtn.addEventListener('click', () => this.engine.toggleFlipJet());
+    this.flipJetBtn.addEventListener('click', () => {
+      this.flipJetBtn.blur();
+      this.engine.toggleFlipJet();
+    });
 
     flipRow.appendChild(this.flipJetBtn);
     telemetry.appendChild(flipRow);
@@ -230,17 +255,34 @@ export class Overlay {
       btn.type = 'button';
       btn.className = 'rt-btn';
       btn.textContent = `[${cam.key}] ${cam.label}`;
-      btn.addEventListener('click', () => this.engine.setCameraMode(cam.mode));
+      btn.addEventListener('click', () => {
+        btn.blur();
+        this.engine.setCameraMode(cam.mode);
+      });
       this.cameraButtons.set(cam.mode, btn);
       camGroup.appendChild(btn);
     }
+
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'rt-btn';
+    resetBtn.textContent = '[R] CAT 1';
+    resetBtn.title = 'Reset F/A-18E onto Catapult 1';
+    resetBtn.addEventListener('click', () => {
+      resetBtn.blur();
+      this.engine.resetToCat1();
+    });
+    camGroup.appendChild(resetBtn);
 
     this.stormFlashBtn = document.createElement('button');
     this.stormFlashBtn.type = 'button';
     this.stormFlashBtn.className = 'rt-btn rt-btn-lightning';
     this.stormFlashBtn.textContent = '[L] BOLT';
-    this.stormFlashBtn.title = 'Trigger Lightning & Delayed Thunder (STORM)';
-    this.stormFlashBtn.addEventListener('click', () => this.engine.triggerLightningTest());
+    this.stormFlashBtn.title = 'Trigger Lightning & Delayed Thunder (STORM / N-STORM)';
+    this.stormFlashBtn.addEventListener('click', () => {
+      this.stormFlashBtn.blur();
+      this.engine.triggerLightningTest();
+    });
     camGroup.appendChild(this.stormFlashBtn);
 
     bottomLeft.appendChild(camGroup);
@@ -268,20 +310,31 @@ export class Overlay {
       btn.classList.toggle('is-active', snap.cameraMode === mode);
     }
 
-    // Audio button state
+    // Audio button state synced with unified AudioCore (JetAudio + StormAudio)
+    this.audioButton.classList.remove(
+      'is-active',
+      'rt-btn-audio-locked',
+      'rt-btn-audio-on',
+      'rt-btn-audio-muted'
+    );
     if (snap.audio.muted) {
       this.audioButton.textContent = '[M] MUTED';
-      this.audioButton.classList.remove('is-active');
+      this.audioButton.title = 'Audio Muted — Click or press [M] to unmute Jet & Storm Audio';
+      this.audioButton.classList.add('rt-btn-audio-muted');
     } else if (!snap.audio.unlocked) {
-      this.audioButton.textContent = '[M] AUDIO';
-      this.audioButton.classList.remove('is-active');
+      this.audioButton.textContent = 'CLICK FOR AUDIO';
+      this.audioButton.title =
+        'Click anywhere, press any key, or scroll to enable Jet & Storm Audio ([M] mute)';
+      this.audioButton.classList.add('rt-btn-audio-locked');
     } else {
       this.audioButton.textContent = '[M] AUDIO ON';
-      this.audioButton.classList.add('is-active');
+      this.audioButton.title = 'Jet & Storm Audio Active — Click or press [M] to mute';
+      this.audioButton.classList.add('rt-btn-audio-on');
     }
 
     this.f3ToggleButton.classList.toggle('is-active', this.telemetryVisible);
-    this.stormFlashBtn.style.display = snap.weather === 'STORM' ? 'inline-flex' : 'none';
+    this.stormFlashBtn.style.display =
+      snap.weather === 'STORM' || snap.weather === 'N-STORM' ? 'inline-flex' : 'none';
 
     // Telemetry metrics
     this.fpsEl.textContent = String(snap.fps);
@@ -346,28 +399,28 @@ export class Overlay {
 
     switch (event.key.toLowerCase()) {
       case '1':
-        this.engine.setCameraMode('CAT1');
+        this.engine.setCameraMode('COCKPIT');
         break;
       case '2':
-        this.engine.setCameraMode('ORBIT');
+        this.engine.setCameraMode('CHASE');
         break;
       case '3':
-        this.engine.setCameraMode('ISLAND');
+        this.engine.setCameraMode('ORBIT');
         break;
       case '4':
-        this.engine.setCameraMode('LOWPASS');
+        this.engine.setCameraMode('TOWER');
+        break;
+      case '0':
+        this.engine.recenterFreeLook();
+        break;
+      case 'v':
+        this.engine.togglePointerLock();
         break;
       case 'j':
         this.engine.toggleFlipJet();
         break;
       case 'm':
         this.engine.toggleAudioMute();
-        break;
-      case 'w':
-        this.engine.cycleWeather();
-        break;
-      case 's':
-        this.engine.cycleSeaState();
         break;
       case 'l':
         this.engine.triggerLightningTest();

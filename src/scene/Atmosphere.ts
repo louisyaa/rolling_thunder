@@ -98,6 +98,38 @@ const PRESET_CONFIGS: Record<WeatherPreset, PresetConfig> = {
     fogDensity: 0.00025,
     fallbackBgColor: 0x16202c,
   },
+  NIGHT: {
+    hdri: 'storm',
+    exposure: 0.72,
+    backgroundIntensity: 0.04,
+    environmentIntensity: 0.09,
+    sunColor: 0x7ea8dc,
+    sunIntensity: 0.36,
+    sunAzimuthDeg: -36,
+    sunElevationDeg: 32,
+    hemiSkyColor: 0x182a45,
+    hemiGroundColor: 0x050a14,
+    hemiIntensity: 0.36,
+    fogColor: 0x050d1a,
+    fogDensity: 0.000095,
+    fallbackBgColor: 0x040b16,
+  },
+  'N-STORM': {
+    hdri: 'storm',
+    exposure: 0.76,
+    backgroundIntensity: 0.015,
+    environmentIntensity: 0.04,
+    sunColor: 0x4b6380,
+    sunIntensity: 0.12,
+    sunAzimuthDeg: -24,
+    sunElevationDeg: 28,
+    hemiSkyColor: 0x0d1826,
+    hemiGroundColor: 0x03070d,
+    hemiIntensity: 0.25,
+    fogColor: 0x050a12,
+    fogDensity: 0.00032,
+    fallbackBgColor: 0x050a12,
+  },
 };
 
 export interface AtmosphereCallbacks {
@@ -105,8 +137,9 @@ export interface AtmosphereCallbacks {
 }
 
 /**
- * Manages real Poly Haven 2K HDRI skies, calibrated PBR lighting,
- * exponential distance haze, wind-swept rain curtain, and storm lightning.
+ * Manages real Poly Haven 2K HDRI skies, calibrated PBR lighting, NIGHT moonlit starfield dome,
+ * exponential distance haze, dense dual-layer GPU wind-swept rain curtains (~12,000 streaks),
+ * and dramatic STORM / N-STORM lightning illumination.
  */
 export class Atmosphere {
   private readonly scene: THREE.Scene;
@@ -119,6 +152,8 @@ export class Atmosphere {
   private readonly hemiLight: THREE.HemisphereLight;
   private readonly lightningLight: THREE.DirectionalLight;
   private readonly sunDirection = new THREE.Vector3(0.4, 0.7, 0.5).normalize();
+  private readonly fog = new THREE.FogExp2(0x89a8c9, 0.00005);
+  private readonly fallbackBgColor = new THREE.Color(0x3a6494);
 
   private readonly hdriCache = new Map<HdriKey, LoadedHdri>();
   private readonly hdriPending = new Map<HdriKey, Promise<LoadedHdri | null>>();
@@ -127,12 +162,21 @@ export class Atmosphere {
   private baseBgIntensity = 0.92;
   private baseEnvIntensity = 0.78;
 
-  // Upgraded soft wind-swept storm rain curtain
+  // Clear NIGHT starfield dome + moon disc
+  private readonly nightSkyGroup = new THREE.Group();
+  private readonly moonMesh: THREE.Mesh;
+
+  // Upgraded ~3.5x denser dual-layer GPU rain curtain (6,500 close + 5,500 mid-distance)
   private readonly rainGroup = new THREE.Group();
-  private readonly rainMaterial: THREE.ShaderMaterial;
+  private readonly rainMaterials: THREE.ShaderMaterial[] = [];
+  private readonly rainWindVec = new THREE.Vector3(-11.0, -38.0, -6.0);
   private rainOpacity = 0;
 
-  // Storm lightning state
+  // Pre-warm visibility save/restore
+  private prewarmSavedRainVis = false;
+  private prewarmSavedNightVis = false;
+
+  // Storm / Night-Storm lightning state
   private lightningCooldown = 5.5;
   private lightningFlashEnergy = 0;
   private lightningSecondPulseTimer = -1;
@@ -146,6 +190,7 @@ export class Atmosphere {
     this.scene = scene;
     this.renderer = renderer;
     this.callbacks = callbacks;
+    this.scene.fog = this.fog;
 
     this.pmremGenerator = new THREE.PMREMGenerator(renderer);
     this.pmremGenerator.compileEquirectangularShader();
@@ -153,7 +198,7 @@ export class Atmosphere {
     this.rgbeLoader = new RGBELoader();
     this.rgbeLoader.setDataType(THREE.HalfFloatType);
 
-    // Primary sun / key directional light with high-coverage carrier shadow frustum
+    // Primary sun / moonlight key directional light with high-coverage carrier shadow frustum
     this.sunLight = new THREE.DirectionalLight(0xfff5e4, 2.2);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(2048, 2048);
@@ -172,13 +217,47 @@ export class Atmosphere {
     this.hemiLight = new THREE.HemisphereLight(0xa6c8e8, 0x1b2b3d, 0.42);
     this.scene.add(this.hemiLight);
 
-    // Storm lightning transient directional flash
-    this.lightningLight = new THREE.DirectionalLight(0xcbe2ff, 0);
+    // Storm & Night-Storm lightning transient directional flash
+    this.lightningLight = new THREE.DirectionalLight(0xcce6ff, 0);
     this.lightningLight.position.set(160, 260, -180);
     this.scene.add(this.lightningLight);
 
-    // Build fine, soft, wind-swept rain curtain mesh
-    this.rainMaterial = this.buildRainCurtain();
+    // Crisp upper-hemisphere starfield dome + moon disc for NIGHT mode
+    this.moonMesh = this.buildNightSkyDome();
+    this.nightSkyGroup.visible = false;
+    this.scene.add(this.nightSkyGroup);
+
+    // Dual-layer high-density GPU storm rain (~12,000 streaks, 2 draw calls)
+    this.rainMaterials.push(
+      this.buildRainLayer({
+        dropCount: 6500,
+        spreadXZ: 58,
+        spreadY: 42,
+        minClearance: 2.6,
+        streakWidth: 0.025,
+        lengthMin: 1.35,
+        lengthMax: 2.85,
+        fadeNear: 2.4,
+        fadeMid: 8.0,
+        fadeFarStart: 22.0,
+        fadeFarEnd: 36.0,
+        alphaScale: 0.48,
+      }),
+      this.buildRainLayer({
+        dropCount: 5500,
+        spreadXZ: 168,
+        spreadY: 94,
+        minClearance: 16.0,
+        streakWidth: 0.042,
+        lengthMin: 2.0,
+        lengthMax: 4.2,
+        fadeNear: 12.0,
+        fadeMid: 24.0,
+        fadeFarStart: 62.0,
+        fadeFarEnd: 112.0,
+        alphaScale: 0.34,
+      })
+    );
     this.rainGroup.visible = false;
     this.scene.add(this.rainGroup);
 
@@ -196,8 +275,32 @@ export class Atmosphere {
     return this.sunDirection;
   }
 
+  public isStormy(): boolean {
+    return this.currentPreset === 'STORM' || this.currentPreset === 'N-STORM';
+  }
+
+  public isNight(): boolean {
+    return this.currentPreset === 'NIGHT' || this.currentPreset === 'N-STORM';
+  }
+
   public getStormFactor(): number {
-    return this.currentPreset === 'STORM' ? 1 : 0;
+    return this.isStormy() ? 1 : 0;
+  }
+
+  public getLightningFlashEnergy(): number {
+    return this.lightningFlashEnergy;
+  }
+
+  public setPrewarmState(prewarm: boolean): void {
+    if (prewarm) {
+      this.prewarmSavedRainVis = this.rainGroup.visible;
+      this.prewarmSavedNightVis = this.nightSkyGroup.visible;
+      this.rainGroup.visible = true;
+      this.nightSkyGroup.visible = true;
+    } else {
+      this.rainGroup.visible = this.prewarmSavedRainVis;
+      this.nightSkyGroup.visible = this.prewarmSavedNightVis;
+    }
   }
 
   public setPreset(preset: WeatherPreset): void {
@@ -210,14 +313,12 @@ export class Atmosphere {
     this.scene.backgroundIntensity = cfg.backgroundIntensity;
     this.scene.environmentIntensity = cfg.environmentIntensity;
 
-    // Position sun from azimuth & elevation
+    // Position sun / moon from azimuth & elevation
     const elev = THREE.MathUtils.degToRad(cfg.sunElevationDeg);
     const azim = THREE.MathUtils.degToRad(cfg.sunAzimuthDeg);
-    this.sunDirection.set(
-      Math.cos(elev) * Math.sin(azim),
-      Math.sin(elev),
-      Math.cos(elev) * Math.cos(azim)
-    ).normalize();
+    this.sunDirection
+      .set(Math.cos(elev) * Math.sin(azim), Math.sin(elev), Math.cos(elev) * Math.cos(azim))
+      .normalize();
 
     this.sunLight.position.copy(this.sunDirection).multiplyScalar(420);
     this.sunLight.target.position.set(0, 18, 0);
@@ -229,14 +330,20 @@ export class Atmosphere {
     this.hemiLight.groundColor.setHex(cfg.hemiGroundColor);
     this.hemiLight.intensity = cfg.hemiIntensity;
 
-    this.scene.fog = new THREE.FogExp2(cfg.fogColor, cfg.fogDensity);
+    this.fog.color.setHex(cfg.fogColor);
+    this.fog.density = cfg.fogDensity;
+
+    // Show crisp starfield & moon strictly in clear NIGHT mode
+    this.nightSkyGroup.visible = preset === 'NIGHT';
+    this.moonMesh.position.copy(this.sunDirection).multiplyScalar(13500);
 
     // Apply cached HDRI immediately or fall back cleanly while loading
     const cached = this.hdriCache.get(cfg.hdri);
     if (cached) {
       this.applyHdri(cached);
     } else {
-      this.scene.background = new THREE.Color(cfg.fallbackBgColor);
+      this.fallbackBgColor.setHex(cfg.fallbackBgColor);
+      this.scene.background = this.fallbackBgColor;
       void this.loadHdri(cfg.hdri).then((loaded) => {
         if (loaded && PRESET_CONFIGS[this.currentPreset].hdri === cfg.hdri) {
           this.applyHdri(loaded);
@@ -244,8 +351,9 @@ export class Atmosphere {
       });
     }
 
-    if (preset === 'STORM') {
-      this.lightningCooldown = 2.8 + Math.random() * 3.5;
+    if (this.isStormy()) {
+      this.lightningCooldown =
+        preset === 'N-STORM' ? 2.0 + Math.random() * 2.8 : 2.8 + Math.random() * 3.5;
     } else {
       this.lightningFlashEnergy = 0;
       this.lightningSecondPulseTimer = -1;
@@ -253,27 +361,66 @@ export class Atmosphere {
     }
   }
 
-  public update(delta: number, elapsed: number, cameraPos: THREE.Vector3): void {
-    const isStorm = this.currentPreset === 'STORM';
+  public update(
+    delta: number,
+    elapsed: number,
+    cameraPos: THREE.Vector3,
+    aircraftVel?: THREE.Vector3
+  ): void {
+    const isStorm = this.isStormy();
+    const isNightStorm = this.currentPreset === 'N-STORM';
 
-    // Smooth rain curtain fade-in/out and follow camera smoothly
+    // Keep night starfield dome centered on camera so stars sit cleanly at infinity
+    if (this.nightSkyGroup.visible) {
+      this.nightSkyGroup.position.set(cameraPos.x, Math.max(0, cameraPos.y * 0.2), cameraPos.z);
+    }
+
+    // Smooth rain curtain fade-in/out and follow camera + tilt streaks realistically with airspeed
     const targetRain = isStorm ? 1 : 0;
-    this.rainOpacity += (targetRain - this.rainOpacity) * Math.min(1, delta * 3.2);
+    this.rainOpacity += (targetRain - this.rainOpacity) * Math.min(1, delta * 3.4);
     this.rainGroup.visible = this.rainOpacity > 0.01;
 
     if (this.rainGroup.visible) {
       this.rainGroup.position.set(cameraPos.x, Math.max(cameraPos.y, 12), cameraPos.z);
-      this.rainMaterial.uniforms['uTime'].value = elapsed;
-      this.rainMaterial.uniforms['uOpacity'].value = this.rainOpacity;
-      this.rainMaterial.uniforms['uFlash'].value = this.lightningFlashEnergy;
+
+      // Base storm wind vector + realistic relative airflow tilt from aircraft airspeed
+      let wx = -11.5;
+      let wy = -38.0;
+      let wz = -6.0;
+      if (aircraftVel) {
+        const speed = aircraftVel.length();
+        if (speed > 5) {
+          // Clamp airflow streak contribution so high-speed rain stays taut & dramatic
+          const factor = Math.min(speed * 0.28, 82) / speed;
+          wx -= aircraftVel.x * factor;
+          wy -= aircraftVel.y * factor * 0.55;
+          wz -= aircraftVel.z * factor;
+        }
+      }
+      this.rainWindVec.set(wx, wy, wz);
+
+      // Subtle floodlight proximity boost near the CVN-76 flight deck in N-STORM
+      const deckDist = Math.hypot(cameraPos.x, cameraPos.z);
+      const deckGlow = isNightStorm ? THREE.MathUtils.clamp(1.0 - deckDist / 260, 0, 1) * 0.35 : 0;
+
+      for (const mat of this.rainMaterials) {
+        mat.uniforms['uTime'].value = elapsed;
+        mat.uniforms['uOpacity'].value = this.rainOpacity;
+        mat.uniforms['uFlash'].value = this.lightningFlashEnergy;
+        mat.uniforms['uNight'].value = isNightStorm ? 1.0 : 0.0;
+        mat.uniforms['uDeckGlow'].value = deckGlow;
+        (mat.uniforms['uWindVec'].value as THREE.Vector3).copy(this.rainWindVec);
+      }
     }
 
-    // Storm lightning simulation
+    // Storm / Night-Storm lightning simulation
     if (isStorm) {
       this.lightningCooldown -= delta;
       if (this.lightningCooldown <= 0) {
         this.triggerLightningStrike();
-        this.lightningCooldown = 4.8 + Math.random() * 7.2;
+        this.lightningCooldown = isNightStorm
+          ? 3.8 + Math.random() * 5.6
+          : 4.8 + Math.random() * 7.2;
       }
 
       if (this.lightningSecondPulseTimer >= 0) {
@@ -288,22 +435,23 @@ export class Atmosphere {
       }
 
       if (this.lightningFlashEnergy > 0.001) {
-        this.lightningFlashEnergy *= Math.exp(-delta * 7.8);
+        this.lightningFlashEnergy *= Math.exp(-delta * (isNightStorm ? 6.8 : 7.8));
       } else {
         this.lightningFlashEnergy = 0;
       }
 
-      this.lightningLight.intensity = this.lightningFlashEnergy * 4.4;
+      // Stark blue-white lightning flood in N-STORM vs dramatic storm flash in day STORM
+      this.lightningLight.intensity = this.lightningFlashEnergy * (isNightStorm ? 6.8 : 4.4);
       this.scene.backgroundIntensity =
-        this.baseBgIntensity + this.lightningFlashEnergy * 0.42;
+        this.baseBgIntensity + this.lightningFlashEnergy * (isNightStorm ? 0.56 : 0.42);
       this.scene.environmentIntensity =
-        this.baseEnvIntensity + this.lightningFlashEnergy * 0.34;
+        this.baseEnvIntensity + this.lightningFlashEnergy * (isNightStorm ? 0.48 : 0.34);
     }
   }
 
   public triggerLightningStrike(): void {
     const distanceNorm = Math.random(); // 0 = near overhead, 1 = distant squall
-    const strength = THREE.MathUtils.lerp(1.0, 0.42, distanceNorm);
+    const strength = THREE.MathUtils.lerp(1.0, 0.48, distanceNorm);
 
     const azimuth = Math.random() * Math.PI * 2;
     this.lightningLight.position.set(
@@ -314,10 +462,10 @@ export class Atmosphere {
 
     this.lightningFlashEnergy = strength;
 
-    // 65% chance of realistic double-flicker restrike
-    if (Math.random() < 0.65) {
-      this.lightningSecondPulseTimer = 0.09 + Math.random() * 0.11;
-      this.lightningSecondPulseStrength = strength * (0.55 + Math.random() * 0.35);
+    // 70% chance of realistic double-flicker restrike
+    if (Math.random() < 0.7) {
+      this.lightningSecondPulseTimer = 0.085 + Math.random() * 0.11;
+      this.lightningSecondPulseStrength = strength * (0.58 + Math.random() * 0.36);
     }
 
     this.callbacks.onLightningStrike?.(distanceNorm);
@@ -378,18 +526,147 @@ export class Atmosphere {
   }
 
   /**
-   * Builds a fine, soft, wind-swept rain curtain around the camera using
-   * GPU-animated quads with tapered alpha so streaks feel atmospheric and cinematic.
+   * Builds a crisp upper-hemisphere starfield dome (1,600 stars, 1 draw call)
+   * plus a subtle soft-glow moon disc aligned with the NIGHT moonlight key light.
    */
-  private buildRainCurtain(): THREE.ShaderMaterial {
-    const dropCount = 3400;
+  private buildNightSkyDome(): THREE.Mesh {
+    const starCount = 1600;
+    const positions = new Float32Array(starCount * 3);
+    const colors = new Float32Array(starCount * 3);
+    const sizes = new Float32Array(starCount);
+
+    let seed = 7618;
+    const rand = () => {
+      seed = (seed * 16807) % 2147483647;
+      return (seed - 1) / 2147483646;
+    };
+
+    const radius = 14800;
+    for (let i = 0; i < starCount; i++) {
+      // Upper hemisphere cleanly above horizon (elevation 3°..89°)
+      const u = rand();
+      const sinEl = 0.055 + Math.pow(u, 0.78) * 0.945;
+      const cosEl = Math.sqrt(Math.max(0, 1 - sinEl * sinEl));
+      const az = rand() * Math.PI * 2;
+
+      positions[i * 3 + 0] = Math.cos(az) * cosEl * radius;
+      positions[i * 3 + 1] = sinEl * radius;
+      positions[i * 3 + 2] = Math.sin(az) * cosEl * radius;
+
+      // Natural stellar color variation (crisp blue-white, pure white, faint warm gold)
+      const tint = rand();
+      const bright = 0.45 + Math.pow(rand(), 2.2) * 0.55;
+      if (tint < 0.35) {
+        colors[i * 3 + 0] = 0.76 * bright;
+        colors[i * 3 + 1] = 0.88 * bright;
+        colors[i * 3 + 2] = 1.0 * bright;
+      } else if (tint < 0.85) {
+        colors[i * 3 + 0] = 0.94 * bright;
+        colors[i * 3 + 1] = 0.96 * bright;
+        colors[i * 3 + 2] = 1.0 * bright;
+      } else {
+        colors[i * 3 + 0] = 1.0 * bright;
+        colors[i * 3 + 1] = 0.9 * bright;
+        colors[i * 3 + 2] = 0.74 * bright;
+      }
+
+      sizes[i] = 1.2 + Math.pow(rand(), 3.0) * 2.8;
+    }
+
+    const starGeo = new THREE.BufferGeometry();
+    starGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    starGeo.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+    starGeo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+
+    const starMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      fog: false,
+      blending: THREE.AdditiveBlending,
+      vertexShader: /* glsl */ `
+        attribute vec3 aColor;
+        attribute float aSize;
+        varying vec3 vColor;
+        void main() {
+          vColor = aColor;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = aSize;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec3 vColor;
+        void main() {
+          vec2 c = gl_PointCoord - vec2(0.5);
+          float d = length(c) * 2.0;
+          if (d > 1.0) discard;
+          float a = pow(1.0 - d, 1.8);
+          gl_FragColor = vec4(vColor, a);
+        }
+      `,
+    });
+
+    const stars = new THREE.Points(starGeo, starMat);
+    stars.frustumCulled = false;
+    stars.renderOrder = -2;
+    this.nightSkyGroup.add(stars);
+
+    // Soft glowing moon disc aligned with NIGHT directional moonlight
+    const moonCanvas = document.createElement('canvas');
+    moonCanvas.width = 128;
+    moonCanvas.height = 128;
+    const mCtx = moonCanvas.getContext('2d');
+    if (mCtx) {
+      const halo = mCtx.createRadialGradient(64, 64, 14, 64, 64, 62);
+      halo.addColorStop(0, 'rgba(232, 242, 255, 1.0)');
+      halo.addColorStop(0.28, 'rgba(216, 232, 255, 0.92)');
+      halo.addColorStop(0.42, 'rgba(135, 178, 235, 0.28)');
+      halo.addColorStop(1, 'rgba(90, 140, 210, 0.0)');
+      mCtx.fillStyle = halo;
+      mCtx.fillRect(0, 0, 128, 128);
+    }
+    const moonTex = new THREE.CanvasTexture(moonCanvas);
+    moonTex.colorSpace = THREE.SRGBColorSpace;
+    const moonMat = new THREE.MeshBasicMaterial({
+      map: moonTex,
+      transparent: true,
+      depthWrite: false,
+      fog: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    });
+    const moonMesh = new THREE.Mesh(new THREE.PlaneGeometry(1150, 1150), moonMat);
+    moonMesh.frustumCulled = false;
+    moonMesh.renderOrder = -1;
+    // Billboard orientation updated gently toward origin (sufficient at 13.5 km)
+    moonMesh.lookAt(0, 0, 0);
+    this.nightSkyGroup.add(moonMesh);
+
+    return moonMesh;
+  }
+
+  /**
+   * Builds one GPU-animated storm rain curtain layer with dynamic wind-velocity tilt,
+   * floodlight catch in N-STORM, and electric blue-white lightning illumination.
+   */
+  private buildRainLayer(opts: {
+    dropCount: number;
+    spreadXZ: number;
+    spreadY: number;
+    minClearance: number;
+    streakWidth: number;
+    lengthMin: number;
+    lengthMax: number;
+    fadeNear: number;
+    fadeMid: number;
+    fadeFarStart: number;
+    fadeFarEnd: number;
+    alphaScale: number;
+  }): THREE.ShaderMaterial {
+    const { dropCount, spreadXZ, spreadY, minClearance } = opts;
     const positions = new Float32Array(dropCount * 4 * 3);
     const seeds = new Float32Array(dropCount * 4 * 4);
     const uvs = new Float32Array(dropCount * 4 * 2);
     const indices = new Uint32Array(dropCount * 6);
-
-    const spreadXZ = 115;
-    const spreadY = 68;
 
     for (let i = 0; i < dropCount; i++) {
       const rx = (Math.random() - 0.5) * spreadXZ;
@@ -398,14 +675,15 @@ export class Atmosphere {
 
       // Avoid streaks clipping right inside the camera lens
       const radialDist = Math.hypot(rx, rz);
-      const scaleOut = radialDist < 5.5 ? 5.5 / Math.max(radialDist, 0.4) : 1.0;
+      const scaleOut =
+        radialDist < minClearance ? minClearance / Math.max(radialDist, 0.3) : 1.0;
       const x = rx * scaleOut;
       const z = rz * scaleOut;
 
       const phase = Math.random();
-      const speed = 0.8 + Math.random() * 0.55;
-      const length = 1.15 + Math.random() * 1.45;
-      const alphaVar = 0.35 + Math.random() * 0.65;
+      const speed = 0.85 + Math.random() * 0.65;
+      const length = opts.lengthMin + Math.random() * (opts.lengthMax - opts.lengthMin);
+      const alphaVar = 0.42 + Math.random() * 0.58;
 
       const vBase = i * 4;
       const corners: [number, number][] = [
@@ -454,10 +732,25 @@ export class Atmosphere {
         uTime: { value: 0 },
         uOpacity: { value: 0 },
         uFlash: { value: 0 },
+        uNight: { value: 0 },
+        uDeckGlow: { value: 0 },
+        uWindVec: { value: this.rainWindVec.clone() },
+        uBoxXZ: { value: spreadXZ },
+        uBoxY: { value: spreadY },
+        uWidth: { value: opts.streakWidth },
+        uFadeParams: {
+          value: new THREE.Vector4(opts.fadeNear, opts.fadeMid, opts.fadeFarStart, opts.fadeFarEnd),
+        },
+        uAlphaScale: { value: opts.alphaScale },
       },
       vertexShader: /* glsl */ `
         attribute vec4 aSeed;
         uniform float uTime;
+        uniform vec3 uWindVec;
+        uniform float uBoxXZ;
+        uniform float uBoxY;
+        uniform float uWidth;
+        uniform vec4 uFadeParams;
         varying vec2 vUv;
         varying float vAlpha;
 
@@ -468,28 +761,33 @@ export class Atmosphere {
           float streakLen = aSeed.z;
           float alphaVar = aSeed.w;
 
-          float boxH = 68.0;
-          float fall = mod(phase * boxH + uTime * 34.0 * speed, boxH);
-          vec3 wind = vec3(-10.5, -34.0, -5.2);
-          vec3 windDir = normalize(wind);
+          float windMag = max(length(uWindVec), 1.0);
+          vec3 windDir = uWindVec / windMag;
+          float speedBoost = clamp(windMag / 38.0, 1.0, 2.35);
 
+          vec3 drift = uWindVec * (uTime * speed * 0.92) + vec3(0.0, -phase * uBoxY, 0.0);
           vec3 basePos = position;
-          basePos.y = (boxH * 0.5) - fall;
-          // Gentle horizontal wind drift wrapped smoothly
-          basePos.x = mod(basePos.x + 57.5 - fall * 0.28, 115.0) - 57.5;
-          basePos.z = mod(basePos.z + 57.5 - fall * 0.14, 115.0) - 57.5;
+          float halfXZ = uBoxXZ * 0.5;
+          float halfY = uBoxY * 0.5;
+          basePos.x = mod(basePos.x + drift.x + halfXZ, uBoxXZ) - halfXZ;
+          basePos.y = mod(basePos.y + drift.y + halfY, uBoxY) - halfY;
+          basePos.z = mod(basePos.z + drift.z + halfXZ, uBoxXZ) - halfXZ;
 
-          // Billboard width perpendicular to camera & streak direction
+          // Billboard width perpendicular to camera & dynamic wind-tilted streak direction
           vec4 worldCenter = modelMatrix * vec4(basePos, 1.0);
           vec3 toCam = normalize(cameraPosition - worldCenter.xyz);
-          vec3 rightVec = normalize(cross(toCam, windDir));
+          vec3 rightVec = cross(toCam, windDir);
+          float rLen = length(rightVec);
+          rightVec = rLen > 0.001 ? rightVec / rLen : vec3(1.0, 0.0, 0.0);
 
-          float width = 0.024;
-          vec3 offset = rightVec * ((uv.x - 0.5) * width) + windDir * ((uv.y - 0.5) * streakLen);
+          float lenFinal = streakLen * speedBoost;
+          vec3 offset = rightVec * ((uv.x - 0.5) * uWidth) + windDir * ((uv.y - 0.5) * lenFinal);
           vec3 finalPos = basePos + offset;
 
           float dist = length(cameraPosition - (modelMatrix * vec4(finalPos, 1.0)).xyz);
-          float distFade = smoothstep(3.0, 12.0, dist) * (1.0 - smoothstep(42.0, 76.0, dist));
+          float distFade =
+            smoothstep(uFadeParams.x, uFadeParams.y, dist) *
+            (1.0 - smoothstep(uFadeParams.z, uFadeParams.w, dist));
           vAlpha = alphaVar * distFade;
 
           gl_Position = projectionMatrix * modelViewMatrix * vec4(finalPos, 1.0);
@@ -498,19 +796,28 @@ export class Atmosphere {
       fragmentShader: /* glsl */ `
         uniform float uOpacity;
         uniform float uFlash;
+        uniform float uNight;
+        uniform float uDeckGlow;
+        uniform float uAlphaScale;
         varying vec2 vUv;
         varying float vAlpha;
 
         void main() {
-          // Soft tapered streak profile (thin core, gentle vertical tail)
           float edgeX = 1.0 - abs(vUv.x * 2.0 - 1.0);
-          float coreX = pow(clamp(edgeX, 0.0, 1.0), 1.6);
-          float fadeY = smoothstep(0.0, 0.25, vUv.y) * smoothstep(1.0, 0.65, vUv.y);
-          float alpha = coreX * fadeY * vAlpha * uOpacity * (0.28 + uFlash * 0.18);
+          float coreX = pow(clamp(edgeX, 0.0, 1.0), 1.45);
+          float fadeY = smoothstep(0.0, 0.22, vUv.y) * smoothstep(1.0, 0.62, vUv.y);
+
+          float nightAlphaBoost = mix(1.0, 0.92 + uDeckGlow * 0.55 + uFlash * 0.95, uNight);
+          float alpha = coreX * fadeY * vAlpha * uOpacity * (uAlphaScale * nightAlphaBoost + uFlash * 0.26);
           if (alpha < 0.004) discard;
 
-          vec3 rainColor = mix(vec3(0.56, 0.68, 0.80), vec3(0.86, 0.93, 1.0), clamp(uFlash, 0.0, 1.0));
-          gl_FragColor = vec4(rainColor, alpha);
+          vec3 dayStormCol = vec3(0.68, 0.78, 0.88);
+          vec3 nightStormCol = mix(vec3(0.32, 0.46, 0.64), vec3(0.76, 0.68, 0.56), uDeckGlow);
+          vec3 baseCol = mix(dayStormCol, nightStormCol, uNight);
+          vec3 flashCol = vec3(0.88, 0.95, 1.0);
+          vec3 rainColor = mix(baseCol, flashCol, clamp(uFlash * 1.15, 0.0, 1.0));
+
+          gl_FragColor = vec4(rainColor, min(alpha, 0.85));
         }
       `,
     });
