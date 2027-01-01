@@ -279,6 +279,7 @@ export class Overlay {
   private hpEl!: HTMLElement;
   private flipJetBtn!: HTMLButtonElement;
   private stormFlashBtn!: HTMLButtonElement;
+  private ctrlInvertPitchBtn!: HTMLButtonElement;
 
   private lastMenuOpen = false;
   private lastSessionStarted = false;
@@ -617,6 +618,7 @@ export class Overlay {
     this.stormFlashBtn.className = 'rt-cam-btn';
     this.stormFlashBtn.textContent = '[L] BLITZ';
     this.stormFlashBtn.title = 'Blitz & verzögerten Donner auslösen (STORM / N-STORM)';
+    this.stormFlashBtn.style.display = 'none';
     this.attachUiAudio(this.stormFlashBtn);
     this.stormFlashBtn.addEventListener('click', () => {
       this.stormFlashBtn.blur();
@@ -1547,7 +1549,10 @@ export class Overlay {
             <div class="rt-hangar-kicker">CVN-76 // REFERENZ</div>
             <h3>STEUERUNG &amp; TASTENBELEGUNG</h3>
           </div>
-          <button type="button" class="rt-hangar-back rt-ctrl-close">&larr; ZURÜCK [ESC]</button>
+          <div class="rt-ctrl-head-actions">
+            <button type="button" class="rt-hangar-back rt-ctrl-pitch">[I] PITCH: NORM</button>
+            <button type="button" class="rt-hangar-back rt-ctrl-close">&larr; ZURÜCK [ESC]</button>
+          </div>
         </div>
         <div class="rt-ctrl-modal-grid">
           <div class="rt-ctrl-col">
@@ -1578,6 +1583,14 @@ export class Overlay {
         </div>
       </div>
     `;
+    this.ctrlInvertPitchBtn = ctrlModal.querySelector('.rt-ctrl-pitch') as HTMLButtonElement;
+    this.attachUiAudio(this.ctrlInvertPitchBtn);
+    this.ctrlInvertPitchBtn.addEventListener('click', () => {
+      this.ctrlInvertPitchBtn.blur();
+      const inv = this.engine.toggleInvertPitch();
+      this.ctrlInvertPitchBtn.textContent = inv ? '[I] PITCH: INVERT' : '[I] PITCH: NORM';
+      this.ctrlInvertPitchBtn.classList.toggle('is-active', inv);
+    });
     const closeCtrlBtn = ctrlModal.querySelector('.rt-ctrl-close') as HTMLButtonElement;
     this.attachUiAudio(closeCtrlBtn);
     closeCtrlBtn.addEventListener('click', () => this.setControlsModalOpen(false));
@@ -1997,6 +2010,9 @@ export class Overlay {
     }
 
     this.f3ToggleButton.classList.toggle('is-active', this.telemetryVisible);
+    const invPitch = snap.flight.invertPitch;
+    this.ctrlInvertPitchBtn.textContent = invPitch ? '[I] PITCH: INVERT' : '[I] PITCH: NORM';
+    this.ctrlInvertPitchBtn.classList.toggle('is-active', invPitch);
     this.stormFlashBtn.style.display =
       snap.weather === 'STORM' || snap.weather === 'N-STORM' ? 'inline-flex' : 'none';
     const isTgp = snap.cameraMode === 'TGP';
@@ -2094,7 +2110,7 @@ export class Overlay {
       return;
     }
 
-    if (event.key === '?') {
+    if (event.key === '?' || (event.key === '/' && !event.ctrlKey && !event.metaKey)) {
       event.preventDefault();
       this.setControlsModalOpen(!this.controlsModalOpen);
       return;

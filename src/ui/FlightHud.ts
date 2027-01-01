@@ -96,11 +96,8 @@ export class FlightHud {
   private readonly canopyDrops: CanopyRainDrop[] = [];
   private readonly fontCache = new Map<number, string>();
 
-  private readonly cheatWrapper: HTMLElement;
-  private readonly cheatToggleBtn: HTMLButtonElement;
-  private readonly cheatBody: HTMLElement;
-  private readonly invertStatusBtn: HTMLButtonElement;
-  private cheatOpen = false;
+  private readonly controlsDock: HTMLElement;
+  private readonly controlsToggleBtn: HTMLButtonElement;
 
   private cssW = 1;
   private cssH = 1;
@@ -166,96 +163,22 @@ export class FlightHud {
     this.ctx = this.canvas.getContext('2d');
     hostRoot.appendChild(this.canvas);
 
-    // Compact collapsible controls cheat-sheet in bottom-right corner
-    this.cheatWrapper = document.createElement('aside');
-    this.cheatWrapper.className = 'rt-panel rt-controls-sheet';
+    // Compact bottom-right dock for unified [?] STEUERUNG modal (owned by Overlay.ts)
+    this.controlsDock = document.createElement('aside');
+    this.controlsDock.className = 'rt-controls-dock';
 
-    const headerRow = document.createElement('div');
-    headerRow.className = 'rt-controls-header';
-
-    this.cheatToggleBtn = document.createElement('button');
-    this.cheatToggleBtn.type = 'button';
-    this.cheatToggleBtn.className = 'rt-cam-btn rt-controls-toggle';
-    this.cheatToggleBtn.textContent = '[?] STEUERUNG';
-    this.cheatToggleBtn.addEventListener('click', () => {
-      this.cheatToggleBtn.blur();
-      if (this.actions.onOpenControls) {
-        this.actions.onOpenControls();
-      } else {
-        this.toggleCheatSheet();
-      }
+    this.controlsToggleBtn = document.createElement('button');
+    this.controlsToggleBtn.type = 'button';
+    this.controlsToggleBtn.className = 'rt-cam-btn rt-controls-toggle';
+    this.controlsToggleBtn.textContent = '[?] STEUERUNG';
+    this.controlsToggleBtn.title = 'Steuerung & Tastenbelegung öffnen ([?])';
+    this.controlsToggleBtn.addEventListener('click', () => {
+      this.controlsToggleBtn.blur();
+      this.actions.onOpenControls?.();
     });
-    headerRow.appendChild(this.cheatToggleBtn);
-    this.cheatWrapper.appendChild(headerRow);
+    this.controlsDock.appendChild(this.controlsToggleBtn);
+    hostRoot.appendChild(this.controlsDock);
 
-    this.cheatBody = document.createElement('div');
-    this.cheatBody.className = 'rt-controls-body is-collapsed';
-    this.cheatBody.innerHTML = `
-      <div class="rt-ctrl-grid">
-        <span>Throttle</span><strong>Wheel / Shift / Ctrl / &plusmn;</strong>
-        <span>Throttle IDLE (0%)</span><strong>Backspace</strong>
-        <span>Cat 1 Launch (&ge;85% AB)</span><strong>Space</strong>
-        <span>Fire Weapon (Air)</span><strong>Space (Hold: Gun/Zuni)</strong>
-        <span>Weapon Cycle</span><strong>Tab / U &middot; 6 Wpns (+ZUNI)</strong>
-        <span>AIM-9X (IR Close / Look)</span><strong>6 km &middot; JHMCS</strong>
-        <span>AIM-120 (Radar Long / [T])</span><strong>18 km &middot; BVR</strong>
-        <span>HARPOON (Anti-Ship)</span><strong>24 km &middot; Sea-Skim</strong>
-        <span>MK-83 (CCIP Bombs)</span><strong>Dive &middot; Green CCIP</strong>
-        <span>ZUNI 127mm Rockets</span><strong>Ripple &middot; Rocket CCIP</strong>
-        <span>Aim Lock / Unlock (Pt Track)</span><strong>T</strong>
-        <span>ACLS Carrier Autoland</span><strong>P (&le;4 NM, Checklist OK)</strong>
-        <span>Flares / Chaff (96 &middot; 16 Bursts)</span><strong>C</strong>
-        <span>Missions Briefing</span><strong>J</strong>
-        <span>Wingman (Form Up / Engage)</span><strong>Y</strong>
-        <span>Toggle Bandits</span><strong>K</strong>
-        <span>Toggle Naval Fleet</span><strong>N</strong>
-        <span>Cycle View (Cockpit/Chase/TGP)</span><strong>V</strong>
-        <span>LITENING FLIR Pod</span><strong>5 &middot; Auto-Level</strong>
-        <span>TGP Zoom (1X&ndash;22X)</span><strong>Z (in TGP)</strong>
-        <span>FLIR WHOT / BHOT</span><strong>I (in TGP)</strong>
-        <span>SAM / AAM Defense</span><strong>&lt;2.0 NM + Break + [C]</strong>
-        <span>Free-Look / Ptr-Lock</span><strong>Mouse Drag / X</strong>
-        <span>Center View</span><strong>Dbl-Click / MMB / 0</strong>
-        <span>Pitch (Nose Up/Dn)</span><strong>S / W &nbsp;(&darr;/&uarr;)</strong>
-        <span>Roll / Yaw</span><strong>A / D &middot; Q / E</strong>
-        <span>Gear (1.8s) / Flaps</span><strong>G / F</strong>
-        <span>Tailhook / Airbrake</span><strong>H / B</strong>
-        <span>Invert Pitch / Reset</span><strong>I / R</strong>
-        <span>Main Menu / &Uuml;bungsplatz</span><strong>Esc</strong>
-        <span>Hide/Show Top Panel</span><strong>O</strong>
-        <span>Cameras</span><strong>1&ndash;5</strong>
-      </div>
-    `;
-
-    const quickBar = document.createElement('div');
-    quickBar.className = 'rt-ctrl-quick';
-
-    this.invertStatusBtn = document.createElement('button');
-    this.invertStatusBtn.type = 'button';
-    this.invertStatusBtn.className = 'rt-btn rt-btn-compact';
-    this.invertStatusBtn.textContent = '[I] Pitch: NORM';
-    this.invertStatusBtn.addEventListener('click', () => {
-      this.invertStatusBtn.blur();
-      const inv = this.actions.onToggleInvertPitch();
-      this.syncInvertButton(inv);
-    });
-
-    const resetBtn = document.createElement('button');
-    resetBtn.type = 'button';
-    resetBtn.className = 'rt-btn rt-btn-compact';
-    resetBtn.textContent = '[R] CAT 1';
-    resetBtn.addEventListener('click', () => {
-      resetBtn.blur();
-      this.actions.onResetCat1();
-    });
-
-    quickBar.appendChild(this.invertStatusBtn);
-    quickBar.appendChild(resetBtn);
-    this.cheatBody.appendChild(quickBar);
-    this.cheatWrapper.appendChild(this.cheatBody);
-    hostRoot.appendChild(this.cheatWrapper);
-
-    window.addEventListener('keydown', this.handleKeyDown);
     this.resize(window.innerWidth, window.innerHeight);
   }
 
@@ -269,12 +192,7 @@ export class FlightHud {
 
   public setMenuHidden(hidden: boolean): void {
     this.canvas.style.display = hidden ? 'none' : '';
-    this.cheatWrapper.classList.toggle('is-hidden', hidden);
-    if (hidden) {
-      this.cheatOpen = false;
-      this.cheatBody.classList.add('is-collapsed');
-      this.cheatToggleBtn.classList.remove('is-active');
-    }
+    this.controlsDock.classList.toggle('is-hidden', hidden);
   }
 
   private getFont(weight: 600 | 700, sizePx: number): string {
@@ -289,16 +207,9 @@ export class FlightHud {
     return cached;
   }
 
-  public toggleCheatSheet(): void {
-    this.cheatOpen = !this.cheatOpen;
-    this.cheatBody.classList.toggle('is-collapsed', !this.cheatOpen);
-    this.cheatToggleBtn.classList.toggle('is-active', this.cheatOpen);
-  }
-
   public dispose(): void {
-    window.removeEventListener('keydown', this.handleKeyDown);
     this.canvas.remove();
-    this.cheatWrapper.remove();
+    this.controlsDock.remove();
   }
 
   /**
@@ -322,8 +233,6 @@ export class FlightHud {
   ): void {
     const ctx = this.ctx;
     if (!ctx) return;
-
-    this.syncInvertButton(flight.invertPitch);
 
     ctx.save();
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
@@ -3734,26 +3643,4 @@ export class FlightHud {
     ctx.fillText(text, this.cssW * 0.5, y + 12.5);
     ctx.restore();
   }
-
-  private syncInvertButton(invertPitch: boolean): void {
-    const label = `[I] Pitch: ${invertPitch ? 'INVERT' : 'NORM'}`;
-    if (this.invertStatusBtn.textContent !== label) {
-      this.invertStatusBtn.textContent = label;
-      this.invertStatusBtn.classList.toggle('is-active', invertPitch);
-    }
-  }
-
-  private handleKeyDown = (event: KeyboardEvent): void => {
-    const target = event.target as HTMLElement | null;
-    if (
-      target &&
-      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
-    ) {
-      return;
-    }
-    if (event.key === '?' || (event.key === '/' && !event.ctrlKey && !event.metaKey)) {
-      event.preventDefault();
-      this.toggleCheatSheet();
-    }
-  };
 }

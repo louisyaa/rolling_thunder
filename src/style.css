@@ -542,7 +542,7 @@ body,
   bottom: var(--hud-pad);
   left: var(--hud-pad);
   z-index: 6;
-  max-width: calc(100vw - 24px);
+  max-width: calc(100vw - 168px);
   pointer-events: auto;
   background: var(--aaa-surface);
   border: 1px solid var(--aaa-border);
@@ -555,14 +555,24 @@ body,
 .rt-cam-group {
   display: flex;
   align-items: stretch;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.rt-cam-group::-webkit-scrollbar {
+  display: none;
 }
 
 .rt-cam-btn {
   appearance: none;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
   border: none;
-  border-right: 1px solid rgba(226, 236, 248, 0.08);
+  border-left: 1px solid rgba(226, 236, 248, 0.08);
   border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--aaa-steel);
@@ -571,14 +581,14 @@ body,
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  padding: 7px 10px 5px;
+  padding: 7px 9px 5px;
   line-height: 1.2;
   white-space: nowrap;
   transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
 }
 
-.rt-cam-btn:last-child {
-  border-right: none;
+.rt-cam-btn:first-child {
+  border-left: none;
 }
 
 .rt-cam-btn:hover {
@@ -590,6 +600,37 @@ body,
   color: var(--aaa-bone);
   background: rgba(240, 165, 40, 0.12);
   border-bottom-color: var(--aaa-amber);
+}
+
+/* ─── Bottom-Right [?] STEUERUNG Dock (Matches Bottom-Left Strip) ─── */
+.rt-controls-dock {
+  position: fixed;
+  bottom: var(--hud-pad);
+  right: var(--hud-pad);
+  z-index: 6;
+  pointer-events: auto;
+  background: var(--aaa-surface);
+  border: 1px solid var(--aaa-border);
+  border-right: 2px solid var(--aaa-amber);
+  border-radius: 0;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.42);
+}
+
+.rt-controls-toggle {
+  border-left: none !important;
+  color: var(--aaa-bone);
+}
+
+.rt-controls-toggle:hover {
+  color: var(--aaa-amber);
+  background: rgba(240, 165, 40, 0.12);
+}
+
+.rt-hud button {
+  font-family: inherit;
+  color: inherit;
 }
 
 /* Full-viewport 2D F/A-18E Collimated Flight HUD canvas */
@@ -796,19 +837,30 @@ body,
   }
 }
 
-.rt-btn-menu-open {
-  color: var(--aaa-amber);
-  border-color: rgba(232, 168, 56, 0.42);
+.rt-cmd-opt {
+  color: var(--aaa-bone);
 }
 
-.rt-btn-menu-open:hover {
+.rt-ctrl-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.rt-ctrl-pitch.is-active {
   border-color: var(--aaa-amber);
-  background: rgba(232, 168, 56, 0.12);
+  background: rgba(240, 165, 40, 0.16);
+  color: var(--aaa-amber);
 }
 
-.rt-btn-rnd {
-  color: #7dd3fc;
-  border-color: rgba(125, 211, 252, 0.35);
+.rt-ctrl-close {
+  white-space: nowrap;
+}
+
+.rt-ctrl-col,
+.rt-debrief-meta {
+  min-width: 0;
 }
 
 /* ─── Full-Viewport Menu Root (Zero Scrollbars, Generous Margins, Atmospheric Gradient) ─── */
