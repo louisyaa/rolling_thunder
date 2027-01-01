@@ -21,6 +21,8 @@ const HUD_AIM9X = '#d9ff4d';
 const HUD_AIM120 = '#38e8ff';
 const HUD_HARPOON = '#ff9e2c';
 const HUD_MK83 = '#ffd166';
+const HUD_CCIP_GREEN = '#39ff7a';
+const HUD_CCIP_OUTLINE = 'rgba(0, 0, 0, 0.85)';
 const JHMCS_ARC_ANGLES = [0, Math.PI * 0.5, Math.PI, Math.PI * 1.5] as const;
 
 // Static normalized outer-corner canopy crack segments (strictly within outer ~14% corners)
@@ -186,32 +188,35 @@ export class FlightHud {
     this.cheatBody.innerHTML = `
       <div class="rt-ctrl-grid">
         <span>Throttle</span><strong>Wheel / Shift / Ctrl / &plusmn;</strong>
-        <span>MIL (84%) / IDLE</span><strong>X / Z</strong>
+        <span>Throttle IDLE (0%)</span><strong>Backspace</strong>
         <span>Cat 1 Launch (&ge;85% AB)</span><strong>Space</strong>
-        <span>Fire Weapon (Air)</span><strong>Space</strong>
-        <span>Weapon Cycle</span><strong>Tab / U &middot; 5 Wpns</strong>
+        <span>Fire Weapon (Air)</span><strong>Space (Hold: Gun/Zuni)</strong>
+        <span>Weapon Cycle</span><strong>Tab / U &middot; 6 Wpns (+ZUNI)</strong>
         <span>AIM-9X (IR Close / Look)</span><strong>6 km &middot; JHMCS</strong>
         <span>AIM-120 (Radar Long / [T])</span><strong>18 km &middot; BVR</strong>
-        <span>HARPOON (4&times; Anti-Ship)</span><strong>24 km &middot; Sea-Skim</strong>
-        <span>MK-83 (8&times; CCIP Bombs)</span><strong>Dive &middot; CCIP</strong>
+        <span>HARPOON (Anti-Ship)</span><strong>24 km &middot; Sea-Skim</strong>
+        <span>MK-83 (CCIP Bombs)</span><strong>Dive &middot; Green CCIP</strong>
+        <span>ZUNI 127mm Rockets</span><strong>Ripple &middot; Rocket CCIP</strong>
         <span>Aim Lock / Unlock (Pt Track)</span><strong>T</strong>
+        <span>ACLS Carrier Autoland</span><strong>P (&le;4 NM, Checklist OK)</strong>
         <span>Flares / Chaff (96 &middot; 16 Bursts)</span><strong>C</strong>
         <span>Missions Briefing</span><strong>J</strong>
         <span>Wingman (Form Up / Engage)</span><strong>Y</strong>
-        <span>Toggle Bandits (&infin; Ammo)</span><strong>K</strong>
+        <span>Toggle Bandits</span><strong>K</strong>
         <span>Toggle Naval Fleet</span><strong>N</strong>
         <span>Cycle View (Cockpit/Chase/TGP)</span><strong>V</strong>
         <span>LITENING FLIR Pod</span><strong>5 &middot; Auto-Level</strong>
         <span>TGP Zoom (1X&ndash;22X)</span><strong>Z (in TGP)</strong>
         <span>FLIR WHOT / BHOT</span><strong>I (in TGP)</strong>
         <span>SAM / AAM Defense</span><strong>&lt;2.0 NM + Break + [C]</strong>
-        <span>Free-Look / Ptr-Lock</span><strong>Mouse Drag / P</strong>
+        <span>Free-Look / Ptr-Lock</span><strong>Mouse Drag / X</strong>
         <span>Center View</span><strong>Dbl-Click / MMB / 0</strong>
         <span>Pitch (Nose Up/Dn)</span><strong>S / W &nbsp;(&darr;/&uarr;)</strong>
         <span>Roll / Yaw</span><strong>A / D &middot; Q / E</strong>
         <span>Gear (1.8s) / Flaps</span><strong>G / F</strong>
         <span>Tailhook / Airbrake</span><strong>H / B</strong>
         <span>Invert Pitch / Reset</span><strong>I / R</strong>
+        <span>Main Menu / &Uuml;bungsplatz</span><strong>Esc</strong>
         <span>Hide/Show Top Panel</span><strong>O</strong>
         <span>Cameras</span><strong>1&ndash;5</strong>
       </div>
@@ -255,6 +260,16 @@ export class FlightHud {
     this.dpr = Math.min(window.devicePixelRatio || 1, 1.5);
     this.canvas.width = Math.floor(this.cssW * this.dpr);
     this.canvas.height = Math.floor(this.cssH * this.dpr);
+  }
+
+  public setMenuHidden(hidden: boolean): void {
+    this.canvas.style.display = hidden ? 'none' : '';
+    this.cheatWrapper.classList.toggle('is-hidden', hidden);
+    if (hidden) {
+      this.cheatOpen = false;
+      this.cheatBody.classList.add('is-collapsed');
+      this.cheatToggleBtn.classList.remove('is-active');
+    }
   }
 
   private getFont(weight: 600 | 700, sizePx: number): string {
@@ -683,14 +698,17 @@ export class FlightHud {
             : combat.weaponMode === 'AIM-120'
               ? `120 BVR ${inf ? '∞' : combat.aim120Ammo}`
               : combat.weaponMode === 'HARPOON'
-                ? `HARP ${combat.harpoonAmmo}`
-                : `MK83 ${combat.mk83Ammo}`;
+                ? `HARP ${inf ? '∞' : combat.harpoonAmmo}`
+                : combat.weaponMode === 'MK-83'
+                  ? `MK83 ${inf ? '∞' : combat.mk83Ammo}`
+                  : `ZUNI ${inf ? '∞' : combat.zuniAmmo}`;
       const isEmpty =
         (combat.weaponMode === 'GUN' && !inf && combat.gunAmmo === 0) ||
         (combat.weaponMode === 'AIM-9X' && !inf && combat.aim9xAmmo === 0) ||
         (combat.weaponMode === 'AIM-120' && !inf && combat.aim120Ammo === 0) ||
-        (combat.weaponMode === 'HARPOON' && combat.harpoonAmmo === 0) ||
-        (combat.weaponMode === 'MK-83' && combat.mk83Ammo === 0);
+        (combat.weaponMode === 'HARPOON' && !inf && combat.harpoonAmmo === 0) ||
+        (combat.weaponMode === 'MK-83' && !inf && combat.mk83Ammo === 0) ||
+        (combat.weaponMode === 'ZUNI' && !inf && combat.zuniAmmo === 0);
       ctx.fillStyle = isEmpty ? HUD_RED : this.getWeaponAccentColor(combat.weaponMode);
       const shipTag =
         combat.fleetEnabled || combat.shipsSunkCount > 0 ? `  ·  SHP ${combat.shipsSunkCount}` : '';
@@ -771,6 +789,7 @@ export class FlightHud {
     if (mode === 'AIM-120') return HUD_AIM120;
     if (mode === 'HARPOON') return HUD_HARPOON;
     if (mode === 'MK-83') return HUD_MK83;
+    if (mode === 'ZUNI') return HUD_CCIP_GREEN;
     return HUD_GREEN;
   }
 
@@ -1165,8 +1184,8 @@ export class FlightHud {
       let wText = '';
       let cue = '';
       if (combat.weaponMode === 'HARPOON') {
-        wText = `HARPOON ${combat.harpoonAmmo}`;
-        cue = combat.harpoonAmmo === 0 ? 'EMPTY' : combat.shipShootCue ? 'SHOOT' : 'NO LOCK';
+        wText = `HARPOON ${inf ? '∞' : combat.harpoonAmmo}`;
+        cue = !inf && combat.harpoonAmmo === 0 ? 'EMPTY' : combat.shipShootCue ? 'SHOOT' : 'NO LOCK';
       } else if (combat.weaponMode === 'AIM-120') {
         wText = `AIM-120 ${inf ? '∞' : combat.aim120Ammo}`;
         cue = !inf && combat.aim120Ammo === 0 ? 'EMPTY' : combat.shootCue ? 'SHOOT' : 'SEARCH';
@@ -1174,8 +1193,11 @@ export class FlightHud {
         wText = `AIM-9X ${inf ? '∞' : combat.aim9xAmmo}`;
         cue = !inf && combat.aim9xAmmo === 0 ? 'EMPTY' : combat.shootCue ? 'SHOOT' : 'SLAVED';
       } else if (combat.weaponMode === 'MK-83') {
-        wText = `MK-83 ${combat.mk83Ammo}`;
-        cue = combat.mk83Ammo === 0 ? 'EMPTY' : 'CCIP';
+        wText = `MK-83 ${inf ? '∞' : combat.mk83Ammo}`;
+        cue = !inf && combat.mk83Ammo === 0 ? 'EMPTY' : 'CCIP';
+      } else if (combat.weaponMode === 'ZUNI') {
+        wText = `ZUNI ${inf ? '∞' : combat.zuniAmmo}`;
+        cue = !inf && combat.zuniAmmo === 0 ? 'EMPTY' : 'ROCKET CCIP';
       } else {
         wText = `GUN ${inf ? '∞' : combat.gunAmmo}`;
         cue = combat.shootCue ? 'IN RNG' : 'STBY';
@@ -1868,7 +1890,6 @@ export class FlightHud {
     ctx.textAlign = 'left';
     if (combat) {
       const inf = combat.infiniteAmmo;
-      const isNaval = combat.weaponMode === 'HARPOON' || combat.weaponMode === 'MK-83';
       const wAmmo =
         combat.weaponMode === 'GUN'
           ? combat.gunAmmo
@@ -1878,7 +1899,9 @@ export class FlightHud {
               ? combat.aim120Ammo
               : combat.weaponMode === 'HARPOON'
                 ? combat.harpoonAmmo
-                : combat.mk83Ammo;
+                : combat.weaponMode === 'MK-83'
+                  ? combat.mk83Ammo
+                  : combat.zuniAmmo;
       const wText =
         combat.weaponMode === 'GUN'
           ? `GUN ${inf ? '∞' : wAmmo}`
@@ -1887,12 +1910,14 @@ export class FlightHud {
             : combat.weaponMode === 'AIM-120'
               ? `120 BVR ${inf ? '∞' : wAmmo}`
               : combat.weaponMode === 'HARPOON'
-                ? `HARP ${wAmmo}`
-                : `MK83 ${wAmmo}`;
+                ? `HARP ${inf ? '∞' : wAmmo}`
+                : combat.weaponMode === 'MK-83'
+                  ? `MK83 ${inf ? '∞' : wAmmo}`
+                  : `ZUNI ${inf ? '∞' : wAmmo}`;
       ctx.fillStyle =
-        (!inf || isNaval) && wAmmo === 0
+        !inf && wAmmo === 0
           ? HUD_RED
-          : (!inf || isNaval) && wAmmo <= 1 && combat.weaponMode !== 'GUN'
+          : !inf && wAmmo <= 1 && combat.weaponMode !== 'GUN'
             ? HUD_AMBER
             : this.getWeaponAccentColor(combat.weaponMode);
       ctx.fillText(wText, lx, by - 40 * s);
@@ -2098,6 +2123,92 @@ export class FlightHud {
     ctx.restore();
   }
 
+  private drawAclsChecklist(
+    ctx: CanvasRenderingContext2D,
+    flight: FlightStateSnapshot
+  ): void {
+    const bw = 208;
+    const bh = 96;
+    const bx = this.cssW - bw - 18;
+    const by = Math.max(150, Math.round(this.cssH * 0.44));
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(4, 14, 10, 0.78)';
+    ctx.fillRect(bx, by, bw, bh);
+    ctx.strokeStyle = flight.aclsEngaged
+      ? HUD_CYAN
+      : flight.aclsReady
+        ? HUD_CCIP_GREEN
+        : 'rgba(43, 255, 110, 0.45)';
+    ctx.lineWidth = flight.aclsReady || flight.aclsEngaged ? 1.8 : 1.1;
+    ctx.strokeRect(bx, by, bw, bh);
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.font = this.getFont(700, 10);
+    ctx.fillStyle = flight.aclsEngaged
+      ? HUD_CYAN
+      : flight.aclsReady
+        ? HUD_CCIP_GREEN
+        : HUD_GREEN_SOFT;
+    ctx.fillText(
+      flight.aclsEngaged ? 'ACLS MODE I · ENGAGED' : 'ACLS MODE I CHECKLIST',
+      bx + 10,
+      by + 8
+    );
+
+    const rows: [boolean, string][] = [
+      [flight.aclsGearHookOk, 'GEAR + HOOK DOWN'],
+      [flight.aclsSpeedOk, 'SPEED < 220 KTS'],
+      [flight.aclsAltOk, 'ALT 150–2500 FT'],
+      [flight.aclsCorridorOk, 'CORRIDOR 0.5–3.8 NM'],
+    ];
+    ctx.font = this.getFont(600, 9.5);
+    for (let i = 0; i < rows.length; i++) {
+      const [ok, label] = rows[i];
+      const ry = by + 27 + i * 16;
+      ctx.fillStyle = ok ? HUD_CCIP_GREEN : HUD_AMBER;
+      ctx.fillText(ok ? '[OK]' : '[--]', bx + 10, ry);
+      ctx.fillStyle = ok ? 'rgba(220, 255, 232, 0.95)' : 'rgba(220, 230, 224, 0.72)';
+      ctx.fillText(label, bx + 42, ry);
+    }
+    ctx.restore();
+  }
+
+  private drawDeckServiceBar(
+    ctx: CanvasRenderingContext2D,
+    y: number,
+    remainingSec: number,
+    progress: number
+  ): void {
+    const bw = 340;
+    const bh = 32;
+    const bx = this.cssW * 0.5 - bw * 0.5;
+    ctx.save();
+    ctx.fillStyle = 'rgba(4, 14, 12, 0.86)';
+    ctx.fillRect(bx, y, bw, bh);
+    ctx.strokeStyle = HUD_CCIP_GREEN;
+    ctx.lineWidth = 1.4;
+    ctx.strokeRect(bx, y, bw, bh);
+
+    ctx.fillStyle = 'rgba(57, 255, 122, 0.18)';
+    ctx.fillRect(bx + 2, y + 2, Math.max(0, (bw - 4) * progress), bh - 4);
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = this.getFont(700, 10.5);
+    ctx.fillStyle = HUD_CCIP_GREEN;
+    ctx.fillText(
+      `DECK SERVICE: REARMING & REPAIRING — ${Math.ceil(remainingSec)}S`,
+      this.cssW * 0.5,
+      y + 12
+    );
+    ctx.font = this.getFont(600, 8.5);
+    ctx.fillStyle = 'rgba(210, 245, 225, 0.78)';
+    ctx.fillText('PRESS [R] TO SKIP TO CAT 1', this.cssW * 0.5, y + 24);
+    ctx.restore();
+  }
+
   private drawBanner(
     ctx: CanvasRenderingContext2D,
     text: string,
@@ -2150,27 +2261,13 @@ export class FlightHud {
     const bannerY = Math.max(46, Math.min(frame.top - 22, 118));
 
     if (flight.phase === 'CRASHED') {
-      const title =
-        flight.crashReason === 'MISSILE'
-          ? 'SHOT DOWN — MISSILE IMPACT'
-          : flight.crashReason === 'GUNFIRE'
-            ? 'AIRCRAFT DESTROYED — SHOT DOWN (GUNS)'
-            : flight.crashReason === 'OCEAN'
-              ? 'SPLASHED IN OCEAN'
-              : flight.crashReason === 'ISLAND'
-                ? 'CARRIER ISLAND COLLISION'
-                : flight.crashReason === 'COLLISION'
-                  ? 'MID-AIR COLLISION'
-                  : 'CARRIER DECK IMPACT';
-      this.drawBanner(
-        ctx,
-        title,
-        'AIRFRAME DESTROYED  ·  PRESS [R] TO RESET ON CATAPULT 1',
-        HUD_RED,
-        this.cssH * 0.44,
-        1
-      );
+      // Replaced by animated GTA-style HTML/CSS destruction overlay in Overlay.ts
       return;
+    }
+
+    // Compact ACLS Mode I 4-item approach checklist (<= 4.0 NM from CVN-76)
+    if (flight.aclsInRange && flight.phase === 'AIRBORNE' && !flight.onDeck) {
+      this.drawAclsChecklist(ctx, flight);
     }
 
     const hpVal = Math.round(flight.playerHealth);
@@ -2255,7 +2352,7 @@ export class FlightHud {
         this.drawBanner(
           ctx,
           'CAT 1 HOOKED — HOLD [SHIFT] / WHEEL TO >=85% AB',
-          `THROTTLE ${Math.round(flight.throttle * 100)}%  ·  [X] 84% MIL  ·  [SPACE] LAUNCH`,
+          `THROTTLE ${Math.round(flight.throttle * 100)}%  ·  [BACKSPACE] IDLE  ·  [SPACE] LAUNCH`,
           HUD_GREEN_SOFT,
           bannerY,
           0.92
@@ -2279,20 +2376,54 @@ export class FlightHud {
           : flight.trappedWire === 1
             ? '1-WIRE (LOW) — SAFE RECOVERY'
             : `${flight.trappedWire}-WIRE — GOOD RECOVERY`;
-      this.drawBanner(
-        ctx,
-        `TRAPPED — ${flight.trappedWire} WIRE!`,
-        `${grade}  ·  REARM & REPAIR COMPLETE  ·  [R] CAT 1`,
-        HUD_CYAN,
-        bannerY,
-        1
-      );
+      if (flight.deckServiceActive && flight.deckServiceDuration > 0) {
+        const rem = Math.max(0, flight.deckServiceTimer);
+        const pct = THREE.MathUtils.clamp(1 - rem / flight.deckServiceDuration, 0, 1);
+        this.drawBanner(
+          ctx,
+          `TRAPPED — ${flight.trappedWire} WIRE!  (${grade})`,
+          null,
+          HUD_CYAN,
+          bannerY,
+          1
+        );
+        this.drawDeckServiceBar(ctx, bannerY + 42, rem, pct);
+      } else {
+        this.drawBanner(
+          ctx,
+          `TRAPPED — ${flight.trappedWire} WIRE!`,
+          `${grade}  ·  REARM & REPAIR COMPLETE  ·  [R] CAT 1`,
+          HUD_CYAN,
+          bannerY,
+          1
+        );
+      }
     } else if (flight.bolterTimer > 0) {
       drewPrimaryBanner = true;
       this.drawBanner(ctx, 'BOLTER! BOLTER! — APPLY FULL POWER', null, HUD_AMBER, bannerY, pulse);
     } else if (flight.stallWarning) {
       drewPrimaryBanner = true;
       this.drawBanner(ctx, 'STALL WARNING — LOWER NOSE / ADD POWER', null, HUD_RED, bannerY, pulse);
+    } else if (flight.aclsEngaged) {
+      drewPrimaryBanner = true;
+      this.drawBanner(
+        ctx,
+        'ACLS MODE I ENGAGED',
+        '3.5° GLIDESLOPE TO WIRE #3  ·  [P] OR STICK FOR WAVE-OFF',
+        HUD_CYAN,
+        bannerY,
+        1
+      );
+    } else if (flight.aclsReady) {
+      drewPrimaryBanner = true;
+      this.drawBanner(
+        ctx,
+        'ACLS READY — PRESS [P] AUTOLAND',
+        'ALL 4 APPROACH CHECKS GREEN',
+        HUD_CCIP_GREEN,
+        bannerY,
+        pulse
+      );
     }
 
     let bannerOffset = drewPrimaryBanner ? 54 : 0;
@@ -2681,7 +2812,7 @@ export class FlightHud {
         ctx.fillText('24 KM SEA-SKIM', boreX, boreY + br + 5 * s);
       }
     } else if (combat.weaponMode === 'MK-83' && combat.ccipValid && !isJhmcs) {
-      // Authentic CCIP Bomb Fall Line descending from velocity vector to live impact point
+      // High-contrast HUD Phosphor Green (#39ff7a) CCIP Bomb Fall Line with dark under-stroke outline
       const fpmX = this.lastVelVecX;
       const fpmY = this.lastVelVecY;
       this.tmpWorldPt.set(combat.ccipImpactPos.x, combat.ccipImpactPos.y, combat.ccipImpactPos.z);
@@ -2705,46 +2836,59 @@ export class FlightHud {
         iy >= frame.top + pad &&
         iy <= frame.bottom - pad;
 
-      ctx.strokeStyle = HUD_MK83;
-      ctx.fillStyle = HUD_MK83;
-      ctx.shadowColor = 'rgba(255, 209, 102, 0.58)';
-      ctx.shadowBlur = 5;
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = HUD_CCIP_GREEN;
 
       if (onGlass) {
-        // Solid Bomb Fall Line from velocity vector to live CCIP impact pipper
-        ctx.lineWidth = 1.6 * s;
-        ctx.setLineDash([]);
-        ctx.beginPath();
-        ctx.moveTo(fpmX, fpmY + 7 * s);
-        ctx.lineTo(ix, iy);
-        ctx.stroke();
-
-        // Crisp CCIP Impact Cross & Pipper Circle
         const pr = 12 * s;
+        const drawMk83Path = () => {
+          ctx.beginPath();
+          ctx.moveTo(fpmX, fpmY + 7 * s);
+          ctx.lineTo(ix, iy);
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(ix, iy, pr, 0, Math.PI * 2);
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.moveTo(ix - pr - 6 * s, iy);
+          ctx.lineTo(ix - pr + 3 * s, iy);
+          ctx.moveTo(ix + pr - 3 * s, iy);
+          ctx.lineTo(ix + pr + 6 * s, iy);
+          ctx.moveTo(ix, iy - pr - 6 * s);
+          ctx.lineTo(ix, iy - pr + 3 * s);
+          ctx.moveTo(ix, iy + pr - 3 * s);
+          ctx.lineTo(ix, iy + pr + 6 * s);
+          ctx.stroke();
+        };
+
+        ctx.setLineDash([]);
+        ctx.strokeStyle = HUD_CCIP_OUTLINE;
+        ctx.lineWidth = 3.85 * s;
+        drawMk83Path();
+        ctx.strokeStyle = HUD_CCIP_GREEN;
         ctx.lineWidth = 1.85 * s;
-        ctx.beginPath();
-        ctx.arc(ix, iy, pr, 0, Math.PI * 2);
-        ctx.stroke();
+        drawMk83Path();
 
         ctx.beginPath();
-        ctx.moveTo(ix - pr - 6 * s, iy);
-        ctx.lineTo(ix - pr + 3 * s, iy);
-        ctx.moveTo(ix + pr - 3 * s, iy);
-        ctx.lineTo(ix + pr + 6 * s, iy);
-        ctx.moveTo(ix, iy - pr - 6 * s);
-        ctx.lineTo(ix, iy - pr + 3 * s);
-        ctx.moveTo(ix, iy + pr - 3 * s);
-        ctx.lineTo(ix, iy + pr + 6 * s);
-        ctx.stroke();
-
+        ctx.arc(ix, iy, 2.5 * s, 0, Math.PI * 2);
+        ctx.fillStyle = HUD_CCIP_OUTLINE;
+        ctx.fill();
         ctx.beginPath();
-        ctx.arc(ix, iy, 2.2 * s, 0, Math.PI * 2);
+        ctx.arc(ix, iy, 1.8 * s, 0, Math.PI * 2);
+        ctx.fillStyle = HUD_CCIP_GREEN;
         ctx.fill();
 
-        ctx.font = this.getFont(700, Math.max(8, Math.round(9 * s)));
+        const lbl = `CCIP ${combat.ccipTimeOfFlight.toFixed(1)}S`;
+        ctx.font = this.getFont(700, Math.max(8, Math.round(9.5 * s)));
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
-        ctx.fillText(`CCIP ${combat.ccipTimeOfFlight.toFixed(1)}S`, ix, iy + pr + 7 * s);
+        ctx.strokeStyle = HUD_CCIP_OUTLINE;
+        ctx.lineWidth = 3.0 * s;
+        ctx.strokeText(lbl, ix, iy + pr + 7 * s);
+        ctx.fillStyle = HUD_CCIP_GREEN;
+        ctx.fillText(lbl, ix, iy + pr + 7 * s);
       } else {
         // Dashed Bomb Fall Line down toward bottom edge of HUD glass (pitch down onto target!)
         const dx = ix - fpmX;
@@ -2754,25 +2898,121 @@ export class FlightHud {
         const ex = THREE.MathUtils.clamp(fpmX + dx * frac, frame.left + 20 * s, frame.right - 20 * s);
         const ey = fpmY + dy * frac;
 
-        ctx.lineWidth = 1.5 * s;
         ctx.setLineDash([6 * s, 5 * s]);
+        ctx.strokeStyle = HUD_CCIP_OUTLINE;
+        ctx.lineWidth = 3.6 * s;
+        ctx.beginPath();
+        ctx.moveTo(fpmX, fpmY + 7 * s);
+        ctx.lineTo(ex, ey);
+        ctx.stroke();
+        ctx.strokeStyle = HUD_CCIP_GREEN;
+        ctx.lineWidth = 1.6 * s;
         ctx.beginPath();
         ctx.moveTo(fpmX, fpmY + 7 * s);
         ctx.lineTo(ex, ey);
         ctx.stroke();
         ctx.setLineDash([]);
 
-        // Horizontal delay/solution cue bar near bottom of line
+        ctx.strokeStyle = HUD_CCIP_OUTLINE;
+        ctx.lineWidth = 4.0 * s;
+        ctx.beginPath();
+        ctx.moveTo(ex - 14 * s, ey);
+        ctx.lineTo(ex + 14 * s, ey);
+        ctx.stroke();
+        ctx.strokeStyle = HUD_CCIP_GREEN;
         ctx.lineWidth = 2.0 * s;
         ctx.beginPath();
         ctx.moveTo(ex - 14 * s, ey);
         ctx.lineTo(ex + 14 * s, ey);
         ctx.stroke();
 
+        ctx.font = this.getFont(700, Math.max(8, Math.round(9.5 * s)));
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.strokeStyle = HUD_CCIP_OUTLINE;
+        ctx.lineWidth = 3.0 * s;
+        ctx.strokeText('CCIP ↓', ex, ey + 4 * s);
+        ctx.fillStyle = HUD_CCIP_GREEN;
+        ctx.fillText('CCIP ↓', ex, ey + 4 * s);
+      }
+    } else if (combat.weaponMode === 'ZUNI' && combat.zuniCcipValid && !isJhmcs) {
+      // High-contrast HUD Phosphor Green (#39ff7a) LAU-10 ZUNI 127mm Rocket CCIP Pipper
+      this.tmpWorldPt.set(
+        combat.zuniCcipImpactPos.x,
+        combat.zuniCcipImpactPos.y,
+        combat.zuniCcipImpactPos.z
+      );
+      this.tmpInvCamQuat.copy(camera.quaternion).invert();
+      this.tmpCamLocal.copy(this.tmpWorldPt).sub(camera.position).applyQuaternion(this.tmpInvCamQuat);
+
+      if (this.tmpCamLocal.z < -1.0) {
+        this.tmpProj.copy(this.tmpWorldPt).project(camera);
+        let ix = (this.tmpProj.x * 0.5 + 0.5) * this.cssW;
+        let iy = (-this.tmpProj.y * 0.5 + 0.5) * this.cssH;
+        const pad = 16 * s;
+        ix = THREE.MathUtils.clamp(ix, frame.left + pad, frame.right - pad);
+        iy = THREE.MathUtils.clamp(iy, frame.top + pad, frame.bottom - pad);
+
+        const pr = 11 * s;
+        const drawZuniPath = () => {
+          ctx.beginPath();
+          ctx.arc(ix, iy, pr, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(ix - pr - 5 * s, iy);
+          ctx.lineTo(ix - pr + 3 * s, iy);
+          ctx.moveTo(ix + pr - 3 * s, iy);
+          ctx.lineTo(ix + pr + 5 * s, iy);
+          ctx.moveTo(ix, iy - pr - 5 * s);
+          ctx.lineTo(ix, iy - pr + 3 * s);
+          ctx.moveTo(ix, iy + pr - 3 * s);
+          ctx.lineTo(ix, iy + pr + 5 * s);
+          ctx.stroke();
+        };
+
+        ctx.shadowBlur = 0;
+        if (Math.hypot(ix - boreX, iy - boreY) > 18 * s) {
+          ctx.setLineDash([4 * s, 4 * s]);
+          ctx.strokeStyle = HUD_CCIP_OUTLINE;
+          ctx.lineWidth = 3.0 * s;
+          ctx.beginPath();
+          ctx.moveTo(boreX, boreY);
+          ctx.lineTo(ix, iy);
+          ctx.stroke();
+          ctx.strokeStyle = HUD_CCIP_GREEN;
+          ctx.lineWidth = 1.15 * s;
+          ctx.beginPath();
+          ctx.moveTo(boreX, boreY);
+          ctx.lineTo(ix, iy);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        ctx.strokeStyle = HUD_CCIP_OUTLINE;
+        ctx.lineWidth = 3.85 * s;
+        drawZuniPath();
+        ctx.strokeStyle = HUD_CCIP_GREEN;
+        ctx.lineWidth = 1.85 * s;
+        drawZuniPath();
+
+        ctx.beginPath();
+        ctx.arc(ix, iy, 2.4 * s, 0, Math.PI * 2);
+        ctx.fillStyle = HUD_CCIP_OUTLINE;
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(ix, iy, 1.7 * s, 0, Math.PI * 2);
+        ctx.fillStyle = HUD_CCIP_GREEN;
+        ctx.fill();
+
+        const rngLabel = `ZUNI ${Math.round(combat.zuniCcipRangeM)}M`;
         ctx.font = this.getFont(700, Math.max(8, Math.round(9 * s)));
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
-        ctx.fillText('CCIP ↓', ex, ey + 4 * s);
+        ctx.strokeStyle = HUD_CCIP_OUTLINE;
+        ctx.lineWidth = 3.0 * s;
+        ctx.strokeText(rngLabel, ix, iy + pr + 6 * s);
+        ctx.fillStyle = HUD_CCIP_GREEN;
+        ctx.fillText(rngLabel, ix, iy + pr + 6 * s);
       }
     }
     ctx.restore();
@@ -2948,7 +3188,7 @@ export class FlightHud {
         this.projectTargetPoint(sh.x, sh.y, sh.z, camera, frame, minX, maxX, minY, maxY, halfW, halfH, fcx, fcy);
         const distNm = camera.position.distanceTo(this.tmpWorldPt) / 1852;
         const isLocked =
-          (combat.weaponMode === 'HARPOON' || combat.weaponMode === 'MK-83') &&
+          (combat.weaponMode === 'HARPOON' || combat.weaponMode === 'MK-83' || combat.weaponMode === 'ZUNI') &&
           combat.lockedShipId === sh.id;
         const pCol = this.getShipPriorityColor(sh.shipClass);
         const dispCode = sh.shipClass === 'CARGO' ? 'CARGO' : sh.code;

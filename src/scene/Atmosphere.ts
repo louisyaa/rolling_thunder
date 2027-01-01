@@ -114,6 +114,22 @@ const PRESET_CONFIGS: Record<WeatherPreset, PresetConfig> = {
     fogDensity: 0.000095,
     fallbackBgColor: 0x040b16,
   },
+  'N-CLOUD': {
+    hdri: 'storm',
+    exposure: 0.62,
+    backgroundIntensity: 0.015,
+    environmentIntensity: 0.045,
+    sunColor: 0x354861,
+    sunIntensity: 0.055,
+    sunAzimuthDeg: 215,
+    sunElevationDeg: 28,
+    hemiSkyColor: 0x131f33,
+    hemiGroundColor: 0x020509,
+    hemiIntensity: 0.15,
+    fogColor: 0x040810,
+    fogDensity: 0.00046,
+    fallbackBgColor: 0x040810,
+  },
   'N-STORM': {
     hdri: 'storm',
     exposure: 0.76,
@@ -166,6 +182,7 @@ export class Atmosphere {
 
   // Clear NIGHT starfield dome + moon disc
   private readonly nightSkyGroup = new THREE.Group();
+  private readonly overcastDeckGroup = new THREE.Group();
   private readonly moonMesh: THREE.Mesh;
 
   // Upgraded ~3.5x denser dual-layer GPU rain curtain (6,500 close + 5,500 mid-distance)
@@ -177,6 +194,7 @@ export class Atmosphere {
   // Pre-warm visibility save/restore
   private prewarmSavedRainVis = false;
   private prewarmSavedNightVis = false;
+  private prewarmSavedOvercastVis = false;
 
   // Storm / Night-Storm lightning state
   private lightningCooldown = 5.5;
@@ -229,6 +247,11 @@ export class Atmosphere {
     this.nightSkyGroup.visible = false;
     this.scene.add(this.nightSkyGroup);
 
+    // Thick dark overcast cloud deck for N-CLOUD (1 draw call, obscures stars & moon)
+    this.overcastDeckGroup.visible = false;
+    this.overcastDeckGroup.add(this.buildOvercastCloudDeck());
+    this.scene.add(this.overcastDeckGroup);
+
     // Dual-layer high-density GPU storm rain (~12,000 streaks, 2 draw calls)
     this.rainMaterials.push(
       this.buildRainLayer({
@@ -277,6 +300,14 @@ export class Atmosphere {
     return this.rainGroup;
   }
 
+  public getNightSkyGroup(): THREE.Group {
+    return this.nightSkyGroup;
+  }
+
+  public getOvercastDeckGroup(): THREE.Group {
+    return this.overcastDeckGroup;
+  }
+
   public getSunDirection(): THREE.Vector3 {
     return this.sunDirection;
   }
@@ -286,7 +317,11 @@ export class Atmosphere {
   }
 
   public isNight(): boolean {
-    return this.currentPreset === 'NIGHT' || this.currentPreset === 'N-STORM';
+    return (
+      this.currentPreset === 'NIGHT' ||
+      this.currentPreset === 'N-CLOUD' ||
+      this.currentPreset === 'N-STORM'
+    );
   }
 
   public getStormFactor(): number {
@@ -301,11 +336,14 @@ export class Atmosphere {
     if (prewarm) {
       this.prewarmSavedRainVis = this.rainGroup.visible;
       this.prewarmSavedNightVis = this.nightSkyGroup.visible;
+      this.prewarmSavedOvercastVis = this.overcastDeckGroup.visible;
       this.rainGroup.visible = true;
       this.nightSkyGroup.visible = true;
+      this.overcastDeckGroup.visible = true;
     } else {
       this.rainGroup.visible = this.prewarmSavedRainVis;
       this.nightSkyGroup.visible = this.prewarmSavedNightVis;
+      this.overcastDeckGroup.visible = this.prewarmSavedOvercastVis;
     }
   }
 
@@ -345,8 +383,9 @@ export class Atmosphere {
     this.fog.color.setHex(cfg.fogColor);
     this.fog.density = this.flirMode ? cfg.fogDensity * 0.25 : cfg.fogDensity;
 
-    // Show crisp starfield & moon strictly in clear NIGHT mode
+    // Show crisp starfield & moon strictly in clear NIGHT mode; thick overcast deck in N-CLOUD
     this.nightSkyGroup.visible = preset === 'NIGHT';
+    this.overcastDeckGroup.visible = preset === 'N-CLOUD';
     this.moonMesh.position.copy(this.sunDirection).multiplyScalar(13500);
 
     // Apply cached HDRI immediately or fall back cleanly while loading
@@ -385,6 +424,9 @@ export class Atmosphere {
     // Keep night starfield dome centered on camera so stars sit cleanly at infinity
     if (this.nightSkyGroup.visible) {
       this.nightSkyGroup.position.set(cameraPos.x, Math.max(0, cameraPos.y * 0.2), cameraPos.z);
+    }
+    if (this.overcastDeckGroup.visible) {
+      this.overcastDeckGroup.position.set(cameraPos.x, 0, cameraPos.z);
     }
 
     // Smooth rain curtain fade-in/out and follow camera + tilt streaks realistically with airspeed
@@ -541,6 +583,68 @@ export class Atmosphere {
    * Builds a crisp upper-hemisphere starfield dome (1,600 stars, 1 draw call)
    * plus a subtle soft-glow moon disc aligned with the NIGHT moonlight key light.
    */
+  /**
+   * Builds a thick, dark procedural overcast cloud ceiling (1 draw call, pure GLSL noise)
+   * used exclusively in N-CLOUD mode to obscure stars/moon and deepen night ambience.
+   */
+  private buildOvercastCloudDeck(): THREE.Mesh {
+    const geo = new THREE.PlaneGeometry(36000, 36000, 1, 1);
+    geo.rotateX(Math.PI / 2);
+    const mat = new THREE.ShaderMaterial({
+      side: THREE.DoubleSide,
+      transparent: true,
+      depthWrite: false,
+      fog: true,
+      uniforms: THREE.UniformsUtils.merge([
+        THREE.UniformsLib.fog,
+        {},
+      ]),
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        #include <fog_pars_vertex>
+        void main() {
+          vUv = uv;
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          gl_Position = projectionMatrix * mvPosition;
+          #include <fog_vertex>
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec2 vUv;
+        #include <fog_pars_fragment>
+
+        float hash2(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+
+        float noise2(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          float a = hash2(i);
+          float b = hash2(i + vec2(1.0, 0.0));
+          float c = hash2(i + vec2(0.0, 1.0));
+          float d = hash2(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+
+        void main() {
+          vec2 p = vUv * 18.0;
+          float n = noise2(p) * 0.55 + noise2(p * 2.1 + 3.7) * 0.30 + noise2(p * 4.3 - 1.4) * 0.15;
+          float edgeFade = 1.0 - smoothstep(0.32, 0.49, length(vUv - vec2(0.5)));
+          vec3 col = mix(vec3(0.015, 0.025, 0.045), vec3(0.055, 0.082, 0.125), n);
+          gl_FragColor = vec4(col, edgeFade * 0.94);
+          #include <fog_fragment>
+        }
+      `,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.y = 1400;
+    mesh.frustumCulled = false;
+    mesh.renderOrder = -2;
+    return mesh;
+  }
+
   private buildNightSkyDome(): THREE.Mesh {
     const starCount = 1600;
     const positions = new Float32Array(starCount * 3);
@@ -843,6 +947,16 @@ export class Atmosphere {
   }
 
   public dispose(): void {
+    this.overcastDeckGroup.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        obj.geometry.dispose();
+        if (Array.isArray(obj.material)) {
+          obj.material.forEach((m) => m.dispose());
+        } else {
+          obj.material.dispose();
+        }
+      }
+    });
     this.pmremGenerator.dispose();
     for (const entry of this.hdriCache.values()) {
       entry.background.dispose();

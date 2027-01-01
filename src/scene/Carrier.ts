@@ -144,7 +144,7 @@ export class Carrier {
 
   public setWeather(preset: WeatherPreset): void {
     const isNightStorm = preset === 'N-STORM';
-    const isNight = preset === 'NIGHT';
+    const isNight = preset === 'NIGHT' || preset === 'N-CLOUD';
     const isWetStorm = preset === 'STORM' || isNightStorm;
     const isDarkNight = isNight || isNightStorm;
     const isDawn = preset === 'DAWN';

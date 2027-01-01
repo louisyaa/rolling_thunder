@@ -1292,11 +1292,13 @@ export class Cockpit {
     label: string,
     color: string,
     selected: boolean,
-    empty: boolean
+    empty: boolean,
+    colsInRow: 3 | 4 = 3
   ): void {
-    const cw = 148;
+    const gap = colsInRow === 4 ? 8 : 9;
+    const cw = colsInRow === 4 ? 108 : 146;
     const ch = 23;
-    const bx = 28 + colIdx * (cw + 6);
+    const bx = 28 + colIdx * (cw + gap);
     const by = 345 + rowIdx * (ch + 4);
     const strokeCol = empty ? '#ff4d4d' : selected ? color : '#214d31';
     ctx.fillStyle = selected
@@ -1308,7 +1310,9 @@ export class Cockpit {
             ? 'rgba(255, 158, 44, 0.18)'
             : color === '#ffd166'
               ? 'rgba(255, 209, 102, 0.18)'
-              : 'rgba(43, 255, 110, 0.16)'
+              : color === '#39ff7a'
+                ? 'rgba(57, 255, 122, 0.18)'
+                : 'rgba(43, 255, 110, 0.16)'
       : 'rgba(10, 26, 15, 0.55)';
     ctx.fillRect(bx, by, cw, ch);
     ctx.strokeStyle = strokeCol;
@@ -1423,21 +1427,23 @@ export class Cockpit {
     ctx.fillStyle = flight.fuelPct < 20 ? '#ff4d4d' : '#2bff6e';
     ctx.fillRect(31, 327, Math.round(450 * (flight.fuelPct / 100)), 12);
 
-    // Live Ordnance / Stores Strip (2×3 grid; HARP & MK83 are strictly finite even in Bandits ∞ mode)
+    // Live Ordnance / Stores Strip (4+3 grid; honors infiniteAmmo across all stores)
     const inf = Boolean(combat?.infiniteAmmo);
     const wMode = combat?.weaponMode ?? 'GUN';
     const gunCount = inf ? '∞' : String(combat?.gunAmmo ?? 578);
     const a9Count = inf ? '∞' : String(combat?.aim9xAmmo ?? 4);
     const a120Count = inf ? '∞' : String(combat?.aim120Ammo ?? 4);
-    const harpCount = combat?.harpoonAmmo ?? 4;
-    const mk83Count = combat?.mk83Ammo ?? 8;
+    const zuniCount = inf ? '∞' : String(combat?.zuniAmmo ?? 16);
+    const harpCount = inf ? '∞' : String(combat?.harpoonAmmo ?? 4);
+    const mk83Count = inf ? '∞' : String(combat?.mk83Ammo ?? 8);
     const flrCount = inf ? '∞' : String(combat?.flares ?? 96);
-    this.drawCompactStoreCell(ctx, 0, 0, `GUN ${gunCount}`, '#2bff6e', wMode === 'GUN', !inf && (combat?.gunAmmo ?? 1) === 0);
-    this.drawCompactStoreCell(ctx, 1, 0, `9X ${a9Count}`, '#d9ff4d', wMode === 'AIM-9X', !inf && (combat?.aim9xAmmo ?? 1) === 0);
-    this.drawCompactStoreCell(ctx, 2, 0, `120 ${a120Count}`, '#38e8ff', wMode === 'AIM-120', !inf && (combat?.aim120Ammo ?? 1) === 0);
-    this.drawCompactStoreCell(ctx, 0, 1, `HARP ${harpCount}`, '#ff9e2c', wMode === 'HARPOON', harpCount === 0);
-    this.drawCompactStoreCell(ctx, 1, 1, `MK83 ${mk83Count}`, '#ffd166', wMode === 'MK-83', mk83Count === 0);
-    this.drawCompactStoreCell(ctx, 2, 1, `FLR ${flrCount}`, '#ffbe3b', false, !inf && (combat?.flares ?? 1) === 0);
+    this.drawCompactStoreCell(ctx, 0, 0, `GUN ${gunCount}`, '#2bff6e', wMode === 'GUN', !inf && (combat?.gunAmmo ?? 1) === 0, 4);
+    this.drawCompactStoreCell(ctx, 1, 0, `9X ${a9Count}`, '#d9ff4d', wMode === 'AIM-9X', !inf && (combat?.aim9xAmmo ?? 1) === 0, 4);
+    this.drawCompactStoreCell(ctx, 2, 0, `120 ${a120Count}`, '#38e8ff', wMode === 'AIM-120', !inf && (combat?.aim120Ammo ?? 1) === 0, 4);
+    this.drawCompactStoreCell(ctx, 3, 0, `ZUNI ${zuniCount}`, '#39ff7a', wMode === 'ZUNI', !inf && (combat?.zuniAmmo ?? 1) === 0, 4);
+    this.drawCompactStoreCell(ctx, 0, 1, `HARP ${harpCount}`, '#ff9e2c', wMode === 'HARPOON', !inf && (combat?.harpoonAmmo ?? 1) === 0, 3);
+    this.drawCompactStoreCell(ctx, 1, 1, `MK83 ${mk83Count}`, '#ffd166', wMode === 'MK-83', !inf && (combat?.mk83Ammo ?? 1) === 0, 3);
+    this.drawCompactStoreCell(ctx, 2, 1, `FLR ${flrCount}`, '#ffbe3b', false, !inf && (combat?.flares ?? 1) === 0, 3);
 
     // Configuration Status Blocks (GEAR TRANS/DN/UP, FLAPS, HOOK, SPDBRK)
     const gearState = flight.gearTransit
@@ -1454,34 +1460,42 @@ export class Cockpit {
     const combatFooter = Boolean(
       !flight.stallWarning &&
       !flight.engineFire &&
+      !flight.deckServiceActive &&
+      !flight.aclsEngaged &&
       !flight.trappedWire &&
       !(flight.phase === 'DECK_READY' && flight.throttle >= 0.85) &&
       (combat?.combatEnabled || combat?.fleetEnabled)
     );
     ctx.fillStyle = flight.stallWarning || flight.engineFire
       ? '#ff4d4d'
-      : combat?.fleetEnabled && !combat?.combatEnabled
-        ? '#ff9e2c'
-        : combatFooter
-          ? '#d9ff4d'
-          : '#2bff6e';
+      : flight.aclsEngaged || flight.deckServiceActive
+        ? '#38e8ff'
+        : combat?.fleetEnabled && !combat?.combatEnabled
+          ? '#ff9e2c'
+          : combatFooter
+            ? '#d9ff4d'
+            : '#2bff6e';
     ctx.font = MFD_FONTS.b17;
     ctx.textAlign = 'center';
     const footerMsg = flight.engineFire
       ? `!! R ENG FIRE — AIRFRAME ${Math.round(flight.playerHealth)}% !!`
-      : flight.stallWarning
-        ? '!! STALL WARNING — ADD POWER !!'
-        : flight.trappedWire
-          ? `ARRESTED — WIRE ${flight.trappedWire} // PRESS [R] CAT 1`
-          : flight.phase === 'DECK_READY' && flight.throttle >= 0.85
-            ? 'CAT 1 ARMED — PRESS [SPACE] TO LAUNCH'
-            : combat?.combatEnabled && combat?.fleetEnabled
-              ? `AIR+SEA OPS  |  SPL ${combat.splashCount}  |  SHIPS ${combat.shipsSunkCount}`
-              : combat?.fleetEnabled
-                ? `NAVAL STRIKE  |  SHIPS SUNK ${combat.shipsSunkCount}`
-                : combat?.combatEnabled
-                  ? `COMBAT MODE (∞ AMMO)   |   SPLASH ${combat.splashCount}`
-                  : `PITCH: ${flight.invertPitch ? 'INVERTED [I]' : 'NORMAL [I]'}   |   [R] RESET CAT 1`;
+      : flight.deckServiceActive
+        ? `DECK SERVICE: REARM & REPAIR ${Math.ceil(flight.deckServiceTimer)}S`
+        : flight.aclsEngaged
+          ? 'ACLS MODE I AUTOLAND ENGAGED'
+          : flight.stallWarning
+            ? '!! STALL WARNING — ADD POWER !!'
+            : flight.trappedWire
+              ? `ARRESTED — WIRE ${flight.trappedWire} // PRESS [R] CAT 1`
+              : flight.phase === 'DECK_READY' && flight.throttle >= 0.85
+                ? 'CAT 1 ARMED — PRESS [SPACE] TO LAUNCH'
+                : combat?.combatEnabled && combat?.fleetEnabled
+                  ? `AIR+SEA OPS  |  SPL ${combat.splashCount}  |  SHIPS ${combat.shipsSunkCount}`
+                  : combat?.fleetEnabled
+                    ? `NAVAL STRIKE  |  SHIPS SUNK ${combat.shipsSunkCount}`
+                    : combat?.combatEnabled
+                      ? `COMBAT MODE  |  SPLASH ${combat.splashCount}`
+                      : `PITCH: ${flight.invertPitch ? 'INVERTED [I]' : 'NORMAL [I]'}   |   [R] RESET CAT 1`;
     ctx.fillText(footerMsg, W * 0.5, 468);
   }
 

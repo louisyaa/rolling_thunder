@@ -26,13 +26,25 @@ import type {
   TgpFlirMode,
   TgpHudState,
   TgpZoomIndex,
+  TrainingConfig,
   WeatherPreset,
   WingmanOrder,
 } from '../types';
 import { FlightHud, type FreeLookHudContext } from '../ui/FlightHud';
 
-const WEATHER_ORDER: WeatherPreset[] = ['NOON', 'GOLDEN', 'DAWN', 'STORM', 'NIGHT', 'N-STORM'];
+const WEATHER_ORDER: WeatherPreset[] = ['NOON', 'GOLDEN', 'DAWN', 'STORM', 'NIGHT', 'N-CLOUD', 'N-STORM'];
 const SEA_ORDER: SeaState[] = ['CALM', 'MOD', 'ROUGH'];
+const DEFAULT_TRAINING_CONFIG: TrainingConfig = {
+  startMode: 'CAT1',
+  gunAmmo: 578,
+  aim9xAmmo: 4,
+  aim120Ammo: 4,
+  harpoonAmmo: 4,
+  mk83Ammo: 8,
+  zuniAmmo: 16,
+  flares: 96,
+  infiniteAmmo: false,
+};
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
 const TGP_ZOOM_LEVELS = [
@@ -145,6 +157,11 @@ export class Engine {
   private playerDestroyed = false;
   private preCrashCameraMode: CameraMode | null = null;
   private destructionElapsed = 0;
+  private destructionSlowMoTimer = 0;
+  private menuOpen = true;
+  private sessionStarted = false;
+  private menuOrbitAngle = 0.55;
+  private trainingConfig: TrainingConfig = { ...DEFAULT_TRAINING_CONFIG };
   private readonly tmpOrbitEuler = new THREE.Euler(0, 0, 0, 'YXZ');
   private readonly tmpOrbitQuat = new THREE.Quaternion();
   private readonly tmpOrbitYawQuat = new THREE.Quaternion();
@@ -268,18 +285,34 @@ export class Engine {
       },
       onWireTrap: (wireNumber) => {
         this.jetAudio.playWireTrap();
+        const preHp = this.flightPhysics.getPlayerHealth();
+        const preFire = this.flightPhysics.isEngineOnFire();
+        const serviceSec = this.weaponsSystem.computeDeckServiceSeconds(preHp, preFire);
+        const mResult = this.missionManager.handleWireTrap(wireNumber);
+        if (mResult === 'COMPLETED') {
+          this.hornetFleet.setEngineFire(false);
+          this.weaponsSystem.replenishAll();
+          this.weaponsSystem.syncPlayerHealth(100, false);
+        } else {
+          this.flightPhysics.startDeckService(serviceSec);
+          this.hornetFleet.setEngineFire(false);
+        }
+        this.emitTelemetryNow();
+      },
+      onDeckServiceComplete: () => {
         this.hornetFleet.setEngineFire(false);
         this.weaponsSystem.replenishAll();
         this.weaponsSystem.syncPlayerHealth(100, false);
-        const mResult = this.missionManager.handleWireTrap(wireNumber);
-        if (mResult === 'REARMED') {
-          this.weaponsSystem.setNavalNotice(
-            'REARM & REPAIR COMPLETE — LAUNCH TO CONTINUE',
-            'SUCCESS',
-            3.6
-          );
-        }
+        this.flightPhysics.resetToCat1();
+        this.weaponsSystem.setNavalNotice(
+          'REARM & REPAIR COMPLETE — CAT 1 READY',
+          'SUCCESS',
+          3.6
+        );
         this.emitTelemetryNow();
+      },
+      onRequestRestart: () => {
+        this.restartSortie();
       },
       onCrash: (reason) => {
         this.triggerPlayerDestruction(reason, this.flightPhysics.position);
@@ -289,6 +322,8 @@ export class Engine {
           this.missionManager.recordAirframeLoss();
         }
         this.playerDestroyed = false;
+        this.destructionSlowMoTimer = 0;
+        this.canvasElement.classList.remove('is-destroyed-fx');
         this.hornetFleet.playerGroup.visible = true;
         this.hornetFleet.setEngineFire(false);
         this.jetAudio?.reset();
@@ -325,6 +360,9 @@ export class Engine {
       onBanditDestroyed: (pos) => {
         this.weaponsSystem.spawnExplosion(pos, 1.0);
         this.jetAudio.playExplosion(pos, this.camera.position, 1.0);
+        if (!this.playerDestroyed) {
+          this.jetAudio.playKillConfirm();
+        }
         this.missionManager.recordBanditDestroyed();
       },
       onEmitSmoke: (pos, vel, dark) => {
@@ -344,12 +382,17 @@ export class Engine {
       onHarpoonIntercepted: (slotIndex) => {
         this.weaponsSystem.interceptHarpoon(slotIndex);
       },
-      onShipDamaged: (hitPos) => {
-        this.weaponsSystem.spawnHitSparks(hitPos, this.tmpCarrierPos);
+      onShipDamaged: (hitPos, isMajor) => {
+        if (isMajor) {
+          this.weaponsSystem.spawnHitSparks(hitPos, this.tmpCarrierPos);
+        }
       },
       onShipSunk: (pos, shipName, shipClass) => {
         this.weaponsSystem.spawnShipSinkingBlast(pos, shipName);
         this.jetAudio.playNavalExplosion(pos, this.camera.position, 1.5, true);
+        if (!this.playerDestroyed) {
+          this.jetAudio.playKillConfirm();
+        }
         this.missionManager.recordShipSunk(shipClass);
       },
       onShipSecondaryBlast: (pos) => {
@@ -392,6 +435,10 @@ export class Engine {
       onBombDrop: () => {
         this.jetAudio.playBombRelease();
         this.flightPhysics.applyExternalShake(0.24);
+      },
+      onZuniLaunch: () => {
+        this.jetAudio.playZuniLaunch();
+        this.flightPhysics.applyExternalShake(0.16);
       },
       onFlarePop: () => {
         this.jetAudio.playFlarePop();
@@ -473,26 +520,31 @@ export class Engine {
     this.cockpit = new Cockpit();
     this.scene.add(this.cockpit.group);
 
-    // Exclude heavy combat VFX, naval wake/fire VFX, allied wake/AB VFX, rain curtains, 3D cockpit & deck steam from the 256px Water reflection pass
+    // Exclude heavy combat VFX, naval wake/fire VFX, allied wake/AB VFX, rain curtains, night starfield, overcast deck, 3D cockpit & deck steam from the 256px Water reflection pass
     this.ocean.setReflectionExcludedObjects([
       this.weaponsSystem.group,
       this.enemyFleetManager.vfxGroup,
       this.alliedForces.vfxGroup,
       this.atmosphere.getRainGroup(),
+      this.atmosphere.getNightSkyGroup(),
+      this.atmosphere.getOvercastDeckGroup(),
       this.cockpit.group,
       this.flightPhysics.effectsGroup,
     ]);
 
     this.flightHud = new FlightHud(hudRoot, {
       onToggleInvertPitch: () => this.toggleInvertPitch(),
-      onResetCat1: () => this.resetToCat1(),
+      onResetCat1: () => this.restartSortie(),
     });
     this.flightHud.resize(this.viewportW, this.viewportH);
+    this.flightHud.setMenuHidden(true);
 
-    // Initial deck height sync, weather calibration, and starting Cockpit [1] view on Cat 1
+    // Initial deck height sync, randomized weather/sea, and configured training loadout
     this.handleDeckHeightChange(this.carrier.getDeckHeight());
-    this.setWeather('NOON');
-    this.setSeaState('MOD');
+    this.rollRandomWeather();
+    this.weaponsSystem.applyTrainingConfig(this.trainingConfig);
+    this.flightPhysics.setInputEnabled(false);
+    this.weaponsSystem.setInputEnabled(false);
 
     // Sync initial aircraft & cockpit placement on Catapult 1 before setting initial camera
     this.flightPhysics.update(0.016, this.carrierMotionGroup);
@@ -557,7 +609,115 @@ export class Engine {
       },
       mission: this.missionManager.getSnapshot(),
       wingmanOrder: this.alliedForces.getWingmanOrder(),
+      menuOpen: this.menuOpen,
+      sessionStarted: this.sessionStarted,
+      trainingConfig: this.trainingConfig,
     };
+  }
+
+  public isMenuOpen(): boolean {
+    return this.menuOpen;
+  }
+
+  public isSessionStarted(): boolean {
+    return this.sessionStarted;
+  }
+
+  public getTrainingConfig(): TrainingConfig {
+    return { ...this.trainingConfig };
+  }
+
+  public rollRandomWeather(): { weather: WeatherPreset; seaState: SeaState } {
+    const weather = WEATHER_ORDER[Math.floor(Math.random() * WEATHER_ORDER.length)];
+    let seaPool: SeaState[];
+    if (weather === 'STORM' || weather === 'N-STORM') {
+      seaPool = ['MOD', 'ROUGH'];
+    } else if (weather === 'N-CLOUD') {
+      seaPool = ['MOD', 'ROUGH'];
+    } else {
+      seaPool = SEA_ORDER;
+    }
+    const seaState = seaPool[Math.floor(Math.random() * seaPool.length)];
+    this.setWeather(weather);
+    this.setSeaState(seaState);
+    this.emitTelemetryNow();
+    return { weather, seaState };
+  }
+
+  public openMainMenu(): void {
+    this.menuOpen = true;
+    this.exitPointerLockSafe();
+    this.flightPhysics.setInputEnabled(false);
+    this.weaponsSystem.setInputEnabled(false);
+    this.flightHud.setMenuHidden(true);
+    this.emitTelemetryNow();
+  }
+
+  public resumeFromMainMenu(): void {
+    if (!this.sessionStarted || this.playerDestroyed) return;
+    this.menuOpen = false;
+    this.flightPhysics.setInputEnabled(true);
+    this.weaponsSystem.setInputEnabled(true);
+    this.flightHud.setMenuHidden(false);
+    this.emitTelemetryNow();
+  }
+
+  public startTrainingGround(cfg: TrainingConfig): void {
+    this.trainingConfig = { ...cfg };
+    this.missionManager.abortToFreeFlight();
+    this.enemyFleetManager.stopFleetSilent();
+    this.enemyManager.stopAllSilent();
+    this.weaponsSystem.setFleetMode(false);
+    this.weaponsSystem.setCombatMode(false);
+
+    this.playerDestroyed = false;
+    this.destructionSlowMoTimer = 0;
+    this.canvasElement.classList.remove('is-destroyed-fx');
+    this.hornetFleet.playerGroup.visible = true;
+    this.hornetFleet.setEngineFire(false);
+
+    this.sessionStarted = true;
+    this.menuOpen = false;
+    this.weaponsSystem.applyTrainingConfig(this.trainingConfig);
+    if (this.trainingConfig.startMode === 'AIRBORNE') {
+      this.flightPhysics.spawnAirborneOverCarrier();
+    } else {
+      this.flightPhysics.resetToCat1();
+    }
+    this.setCameraMode('COCKPIT');
+    this.flightPhysics.setInputEnabled(true);
+    this.weaponsSystem.setInputEnabled(true);
+    this.flightHud.setMenuHidden(false);
+    this.emitTelemetryNow();
+  }
+
+  public restartSortie(): void {
+    this.playerDestroyed = false;
+    this.destructionSlowMoTimer = 0;
+    this.canvasElement.classList.remove('is-destroyed-fx');
+    this.menuOpen = false;
+    this.flightPhysics.setInputEnabled(true);
+    this.weaponsSystem.setInputEnabled(true);
+    this.flightHud.setMenuHidden(false);
+
+    if (this.missionManager.isMissionActive()) {
+      this.flightPhysics.resetToCat1();
+    } else {
+      this.weaponsSystem.applyTrainingConfig(this.trainingConfig);
+      if (this.trainingConfig.startMode === 'AIRBORNE') {
+        this.flightPhysics.spawnAirborneOverCarrier();
+      } else {
+        this.flightPhysics.resetToCat1();
+      }
+    }
+    this.emitTelemetryNow();
+  }
+
+  public toggleAclsAutoland(): void {
+    const res = this.flightPhysics.toggleAclsAutoland();
+    this.jetAudio.playWeaponSelectClick();
+    this.weaponsSystem.setNavalNotice(res.message, res.engaged ? 'SUCCESS' : 'INFO', 2.4);
+    this.emitTelemetryNow();
   }
 
   public getCameraMode(): CameraMode {
@@ -939,7 +1099,9 @@ export class Engine {
     if (this.playerDestroyed) return;
     this.playerDestroyed = true;
     this.destructionElapsed = 0;
+    this.destructionSlowMoTimer = 2.4;
     this.destructionOrigin.copy(impactPos ?? this.flightPhysics.position);
+    this.canvasElement.classList.add('is-destroyed-fx');
 
     this.flightPhysics.enterDestroyedState(reason);
     this.preCrashCameraMode = this.cameraMode;
@@ -963,6 +1125,7 @@ export class Engine {
 
     this.jetAudio.playExplosion(this.destructionOrigin, this.camera.position, 1.45);
     this.jetAudio.playCrash(reason === 'OCEAN');
+    this.jetAudio.playDestructionFailSting();
 
     if (this.cameraMode !== 'TOWER') {
       this.controls.enabled = false;
@@ -1545,6 +1708,16 @@ export class Engine {
       const delta = Math.min(rawDelta, 0.05);
       this.elapsed += delta;
 
+      let simDelta = delta;
+      if (this.playerDestroyed) {
+        if (this.destructionSlowMoTimer > 0) {
+          this.destructionSlowMoTimer = Math.max(0, this.destructionSlowMoTimer - delta);
+          simDelta = delta * 0.28;
+        } else {
+          simDelta = delta * 0.65;
+        }
+      }
+
       // 1. Update carrier ocean swell motion first so deck transforms are fresh for flight physics
       const motion = this.ocean.sampleCarrierMotion(this.elapsed);
       this.carrierMotionGroup.position.y = motion.heave;
@@ -1552,44 +1725,79 @@ export class Engine {
       this.carrierMotionGroup.rotation.z = motion.rollRad;
       this.carrierMotionGroup.updateMatrixWorld(true);
 
-      // 2. Step F/A-18E flight dynamics, catapult stroke, hydraulic gear, deck collision & arresting wires
-      this.flightPhysics.update(delta, this.carrierMotionGroup);
-      this.syncPlayerTransform();
-      const flight = this.flightPhysics.getSnapshot();
-
       const weather = this.atmosphere.getPreset();
       const darkFactor =
         weather === 'N-STORM'
           ? 1.0
-          : weather === 'NIGHT'
-            ? 0.92
-            : weather === 'STORM'
-              ? 0.85
-              : weather === 'DAWN'
-                ? 0.65
-                : weather === 'GOLDEN'
-                  ? 0.35
-                  : 0.0;
+          : weather === 'N-CLOUD'
+            ? 0.96
+            : weather === 'NIGHT'
+              ? 0.92
+              : weather === 'STORM'
+                ? 0.85
+                : weather === 'DAWN'
+                  ? 0.65
+                  : weather === 'GOLDEN'
+                    ? 0.35
+                    : 0.0;
+
+      // While Main Menu is open, keep ocean/carrier/atmosphere alive with a smooth hero camera vista
+      if (this.menuOpen) {
+        this.carrier.update(delta, this.elapsed);
+        this.hornetFleet.update(this.elapsed, darkFactor, weather);
+        this.deckCrew.update(delta, this.elapsed, darkFactor);
+        if (!this.sessionStarted) {
+          this.menuOrbitAngle += delta * 0.065;
+          const deckY = this.carrier.getDeckHeight();
+          this.tmpCarrierPos
+            .set(0, deckY + 6, -52)
+            .applyMatrix4(this.carrierMotionGroup.matrixWorld);
+          const radius = 168;
+          this.camera.position.set(
+            this.tmpCarrierPos.x + Math.sin(this.menuOrbitAngle) * radius,
+            deckY + 38 + Math.sin(this.elapsed * 0.25) * 4,
+            this.tmpCarrierPos.z - Math.cos(this.menuOrbitAngle) * radius
+          );
+          this.camera.up.set(0, 1, 0);
+          this.camera.lookAt(this.tmpCarrierPos);
+          this.camera.fov = 48;
+          this.camera.updateProjectionMatrix();
+          this.camera.updateMatrixWorld(true);
+          this.cockpit.setVisible(false);
+        }
+        this.atmosphere.update(delta, this.elapsed, this.camera.position);
+        const lFlash = this.atmosphere.getLightningFlashEnergy();
+        this.ocean.recenter(this.camera.position.x, this.camera.position.z);
+        this.ocean.update(delta, this.elapsed, this.atmosphere.getSunDirection(), lFlash);
+        this.renderer.render(this.scene, this.camera);
+        this.updatePerfTelemetry(rawDelta);
+        return;
+      }
+
+      // 2. Step F/A-18E flight dynamics, catapult stroke, hydraulic gear, deck collision & arresting wires
+      this.flightPhysics.update(simDelta, this.carrierMotionGroup);
+      this.syncPlayerTransform();
+      const flight = this.flightPhysics.getSnapshot();
 
       // 3. Update carrier radar, deck crew, parked Hornet lights & lock cockpit transform BEFORE camera
-      this.carrier.update(delta, this.elapsed);
+      this.carrier.update(simDelta, this.elapsed);
       this.hornetFleet.update(this.elapsed, darkFactor, weather);
-      this.deckCrew.update(delta, this.elapsed, darkFactor);
+      this.deckCrew.update(simDelta, this.elapsed, darkFactor);
       this.cockpit.syncTransform(this.flightPhysics.position, this.flightPhysics.quaternion);
 
       // 4. Update active camera mode (Cockpit / Chase / Orbit / Pri-Fly Tower / TGP)
-      this.updateActiveCamera(delta, flight);
+      this.updateActiveCamera(simDelta, flight);
       this.camera.matrixWorldInverse.copy(this.camera.matrixWorld).invert();
 
       // 5. Update atmosphere rain/lightning centered on camera (tilted by airspeed) & sample live flash
-      this.atmosphere.update(delta, this.elapsed, this.camera.position, this.flightPhysics.velocity);
+      this.atmosphere.update(simDelta, this.elapsed, this.camera.position, this.flightPhysics.velocity);
       const lightningFlash = this.atmosphere.getLightningFlashEnergy();
 
       // 6. Infinite Ocean (20km x 20km recentered on player XZ) + Player Hornet effects (AB, gear, lights, Mach cone)
       this.ocean.recenter(this.flightPhysics.position.x, this.flightPhysics.position.z);
-      this.ocean.update(delta, this.elapsed, this.atmosphere.getSunDirection(), lightningFlash);
+      this.ocean.update(simDelta, this.elapsed, this.atmosphere.getSunDirection(), lightningFlash);
       this.hornetFleet.updatePlayerEffects(
-        delta,
+        simDelta,
         this.elapsed,
         flight.throttle,
         flight.afterburner,
@@ -1615,7 +1823,7 @@ export class Engine {
         .applyMatrix4(this.carrierMotionGroup.matrixWorld);
 
       this.enemyManager.update(
-        delta,
+        simDelta,
         this.elapsed,
         this.flightPhysics.position,
         this.flightPhysics.velocity,
@@ -1628,7 +1836,7 @@ export class Engine {
         this.weaponsSystem.getLockedBanditId()
       );
       this.enemyFleetManager.update(
-        delta,
+        simDelta,
         this.elapsed,
         this.flightPhysics.position,
         this.flightPhysics.velocity,
@@ -1642,7 +1850,7 @@ export class Engine {
         this.weaponsSystem.getMissileSlots()
       );
       this.alliedForces.update(
-        delta,
+        simDelta,
         this.elapsed,
         this.tmpCarrierPos,
         this.flightPhysics.position,
@@ -1654,7 +1862,7 @@ export class Engine {
         darkFactor
       );
       this.weaponsSystem.update(
-        delta,
+        simDelta,
         this.elapsed,
         flight.phase,
         this.flightPhysics.position,
@@ -1675,7 +1883,7 @@ export class Engine {
         this.viewportH
       );
       const justCompleted = this.missionManager.update(
-        delta,
+        simDelta,
         this.enemyFleetManager.getAliveCount(),
         this.enemyManager.getAliveCount(),
         this.enemyManager.getWaveNumber()
@@ -1873,23 +2081,26 @@ export class Engine {
       );
 
       // 11. Track smoothed FPS & emit telemetry ~4 times per second
-      this.fpsAccumTime += rawDelta;
-      this.fpsFrameCount += 1;
-      if (this.fpsAccumTime >= 0.35) {
-        this.currentFps = Math.round(this.fpsFrameCount / Math.max(this.fpsAccumTime, 0.001));
-        this.currentFrameMs = Number(((this.fpsAccumTime / this.fpsFrameCount) * 1000).toFixed(1));
-        this.fpsAccumTime = 0;
-        this.fpsFrameCount = 0;
-      }
-
-      if (this.elapsed - this.lastTelemetryEmit >= 0.25) {
-        this.lastTelemetryEmit = this.elapsed;
-        this.emitTelemetryNow();
-      }
+      this.updatePerfTelemetry(rawDelta);
     };
 
     this.clock.start();
     tick();
+  }
+
+  private updatePerfTelemetry(rawDelta: number): void {
+    this.fpsAccumTime += rawDelta;
+    this.fpsFrameCount += 1;
+    if (this.fpsAccumTime >= 0.35) {
+      this.currentFps = Math.round(this.fpsFrameCount / Math.max(this.fpsAccumTime, 0.001));
+      this.currentFrameMs = Number(((this.fpsAccumTime / this.fpsFrameCount) * 1000).toFixed(1));
+      this.fpsAccumTime = 0;
+      this.fpsFrameCount = 0;
+    }
+    if (this.elapsed - this.lastTelemetryEmit >= 0.25) {
+      this.lastTelemetryEmit = this.elapsed;
+      this.emitTelemetryNow();
+    }
   }
 
   private emitTelemetryNow(): void {

@@ -41,12 +41,17 @@ const OCEAN_PRESETS: Record<WeatherPreset, OceanPresetStyle> = {
   },
   NIGHT: {
     waterColor: 0x020812,
-    sunColor: 0x99c4f8,
+    sunColor: 0x1e324a,
     baseDistortion: 3.1,
+  },
+  'N-CLOUD': {
+    waterColor: 0x01040a,
+    sunColor: 0x111b29,
+    baseDistortion: 4.5,
   },
   'N-STORM': {
     waterColor: 0x010409,
-    sunColor: 0x435d7a,
+    sunColor: 0x182536,
     baseDistortion: 6.8,
   },
 };
@@ -214,7 +219,9 @@ export class Ocean {
     const baseWake =
       this.weather === 'N-STORM'
         ? 0.14
-        : this.weather === 'NIGHT'
+        : this.weather === 'N-CLOUD'
+          ? 0.13
+          : this.weather === 'NIGHT'
           ? 0.24
           : this.weather === 'STORM'
             ? 0.36

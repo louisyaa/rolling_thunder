@@ -342,7 +342,7 @@ export class HornetFleet {
    * and staggered red tail anti-collision beacons for atmospheric NIGHT / N-STORM / DAWN ops.
    */
   public update(elapsed: number, darkFactor: number, weather: WeatherPreset = 'NOON'): void {
-    const isNight = weather === 'NIGHT' || weather === 'N-STORM';
+    const isNight = weather === 'NIGHT' || weather === 'N-CLOUD' || weather === 'N-STORM';
     const isSlimeOn = weather === 'DAWN' || isNight;
     const navOpacity = isNight ? 0.96 : weather === 'STORM' || weather === 'DAWN' ? 0.65 : 0.16;
 
@@ -1227,7 +1227,7 @@ export class HornetFleet {
     gearProgress: number,
     weather: WeatherPreset
   ): void {
-    const isNight = weather === 'NIGHT' || weather === 'N-STORM';
+    const isNight = weather === 'NIGHT' || weather === 'N-CLOUD' || weather === 'N-STORM';
     const isLowLight = isNight || weather === 'DAWN' || weather === 'STORM';
     const nightBoost = isNight ? 1.0 : weather === 'DAWN' || weather === 'STORM' ? 0.78 : 0.34;
 
@@ -1267,9 +1267,9 @@ export class HornetFleet {
       mat.visible = strobeAlpha > 0.01;
     }
 
-    // 4. Lime-Green "Slime Lights" formation strips (ON in DAWN, NIGHT, N-STORM)
+    // 4. Lime-Green "Slime Lights" formation strips (ON in DAWN, NIGHT, N-CLOUD, N-STORM)
     const slimeAlpha =
-      weather === 'N-STORM'
+      weather === 'N-STORM' || weather === 'N-CLOUD'
         ? 0.98
         : weather === 'NIGHT'
           ? 0.92
@@ -1289,7 +1289,7 @@ export class HornetFleet {
     this.exteriorLights.landingLightGroup.visible = !this.inCockpitView && showLandingLight;
     if (showLandingLight) {
       const spotStrength =
-        weather === 'N-STORM'
+        weather === 'N-STORM' || weather === 'N-CLOUD'
           ? 68
           : weather === 'NIGHT'
             ? 56
@@ -1299,7 +1299,7 @@ export class HornetFleet {
                 ? 24
                 : 0;
       const beamAlpha =
-        weather === 'N-STORM'
+        weather === 'N-STORM' || weather === 'N-CLOUD'
           ? 0.26
           : weather === 'NIGHT'
             ? 0.2

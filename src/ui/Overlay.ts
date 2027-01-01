@@ -7,6 +7,7 @@ import type {
   MissionArchetype,
   SeaState,
   TelemetrySnapshot,
+  TrainingConfig,
   WeatherPreset,
 } from '../types';
 
@@ -16,6 +17,7 @@ const WEATHER_PRESETS: WeatherPreset[] = [
   'DAWN',
   'STORM',
   'NIGHT',
+  'N-CLOUD',
   'N-STORM',
 ];
 const SEA_STATES: SeaState[] = ['CALM', 'MOD', 'ROUGH'];
@@ -95,6 +97,34 @@ export class Overlay {
   private debriefRearmsEl!: HTMLElement;
   private debriefDismissed = false;
 
+  // Phase 5A Main Menu (Übungsplatz) & GTA Destruction Overlay
+  private mainMenuEl!: HTMLElement;
+  private menuResumeBtn!: HTMLButtonElement;
+  private menuWeatherBadge!: HTMLElement;
+  private menuDraftConfig: TrainingConfig = {
+    startMode: 'CAT1',
+    gunAmmo: 578,
+    aim9xAmmo: 4,
+    aim120Ammo: 4,
+    harpoonAmmo: 4,
+    mk83Ammo: 8,
+    zuniAmmo: 16,
+    flares: 96,
+    infiniteAmmo: false,
+  };
+  private menuStartCat1Btn!: HTMLButtonElement;
+  private menuStartAirBtn!: HTMLButtonElement;
+  private menuInfBtn!: HTMLButtonElement;
+  private menuGunBtns = new Map<number, HTMLButtonElement>();
+  private menuZuniBtns = new Map<number, HTMLButtonElement>();
+  private menuFlareBtns = new Map<number, HTMLButtonElement>();
+  private menuStepValEls = new Map<string, HTMLElement>();
+  private lastMenuOpen = false;
+  private lastSessionStarted = false;
+
+  private destroyOverlayEl!: HTMLElement;
+  private destroySubEl!: HTMLElement;
+
   private fpsEl!: HTMLElement;
   private frameEl!: HTMLElement;
   private drawEl!: HTMLElement;
@@ -144,11 +174,17 @@ export class Overlay {
       </div>
       <div class="rt-header-right">
         <span class="rt-phase">CVN-76 // FREE FLIGHT</span>
+        <button type="button" class="rt-btn-collapse rt-btn-menu-open" title="Open Main Menu / Übungsplatz ([Esc])">MENU</button>
         <button type="button" class="rt-btn-collapse" title="Hide top-left settings panel ([O])" aria-label="Hide top-left settings panel">&minus; [O]</button>
       </div>
     `;
     this.phaseEl = header.querySelector('.rt-phase') as HTMLElement;
-    const collapseBtn = header.querySelector('.rt-btn-collapse') as HTMLButtonElement;
+    const menuOpenBtn = header.querySelector('.rt-btn-menu-open') as HTMLButtonElement;
+    menuOpenBtn.addEventListener('click', () => {
+      menuOpenBtn.blur();
+      this.engine.openMainMenu();
+    });
+    const collapseBtn = header.querySelectorAll('.rt-btn-collapse')[1] as HTMLButtonElement;
     collapseBtn.addEventListener('click', () => {
       collapseBtn.blur();
       this.toggleTopPanel();
@@ -190,6 +226,16 @@ export class Overlay {
       this.weatherButtons.set(preset, btn);
       weatherGroup.appendChild(btn);
     }
+    const rndBtn = document.createElement('button');
+    rndBtn.type = 'button';
+    rndBtn.className = 'rt-btn rt-btn-rnd';
+    rndBtn.textContent = 'RND';
+    rndBtn.title = 'Roll random sky preset & matching sea state';
+    rndBtn.addEventListener('click', () => {
+      rndBtn.blur();
+      this.engine.rollRandomWeather();
+    });
+    weatherGroup.appendChild(rndBtn);
     weatherRow.appendChild(weatherGroup);
     topLeft.appendChild(weatherRow);
 
@@ -539,7 +585,304 @@ export class Overlay {
     hud.appendChild(bottomLeft);
     hud.appendChild(mModal);
     hud.appendChild(dModal);
+    this.buildMainMenu(hud);
+    this.buildDestroyOverlay(hud);
     this.root.appendChild(hud);
+  }
+
+  private buildMainMenu(hud: HTMLElement): void {
+    const overlay = document.createElement('div');
+    overlay.className = 'rt-main-menu';
+    this.mainMenuEl = overlay;
+
+    const shell = document.createElement('div');
+    shell.className = 'rt-menu-shell';
+
+    const topBar = document.createElement('div');
+    topBar.className = 'rt-menu-topbar';
+    topBar.innerHTML = `
+      <div class="rt-menu-brand">
+        <span class="rt-dot"></span>
+        <div>
+          <div class="rt-menu-title">ROLLING THUNDER</div>
+          <div class="rt-menu-sub">CVN-76 CARRIER OPS // F/A-18E SUPER HORNET</div>
+        </div>
+      </div>
+      <div class="rt-menu-top-actions">
+        <span class="rt-menu-weather-badge">SKY: --</span>
+        <button type="button" class="rt-btn rt-menu-resume is-hidden">WEITERFLIEGEN [ESC]</button>
+      </div>
+    `;
+    this.menuWeatherBadge = topBar.querySelector('.rt-menu-weather-badge') as HTMLElement;
+    this.menuResumeBtn = topBar.querySelector('.rt-menu-resume') as HTMLButtonElement;
+    this.menuResumeBtn.addEventListener('click', () => {
+      this.menuResumeBtn.blur();
+      this.engine.resumeFromMainMenu();
+    });
+    shell.appendChild(topBar);
+
+    const grid = document.createElement('div');
+    grid.className = 'rt-menu-grid';
+
+    // Card 1: ÜBUNGSPLATZ (Training Ground Configurator)
+    const trainCard = document.createElement('section');
+    trainCard.className = 'rt-menu-card rt-menu-card-primary';
+
+    const trainHead = document.createElement('div');
+    trainHead.className = 'rt-menu-card-head';
+    trainHead.innerHTML = `
+      <span class="rt-menu-card-tag">TRAINING</span>
+      <h2>ÜBUNGSPLATZ</h2>
+      <p>Freier Test- &amp; Waffenflug mit anpassbarer Bewaffnung und Startposition.</p>
+    `;
+    trainCard.appendChild(trainHead);
+
+    // Start Position toggle
+    const posRow = document.createElement('div');
+    posRow.className = 'rt-menu-section';
+    const posLbl = document.createElement('div');
+    posLbl.className = 'rt-menu-label';
+    posLbl.textContent = 'STARTPOSITION';
+    posRow.appendChild(posLbl);
+
+    const posGroup = document.createElement('div');
+    posGroup.className = 'rt-seg-group';
+    this.menuStartCat1Btn = document.createElement('button');
+    this.menuStartCat1Btn.type = 'button';
+    this.menuStartCat1Btn.className = 'rt-seg-btn';
+    this.menuStartCat1Btn.textContent = 'CVN-76 CAT 1';
+    this.menuStartCat1Btn.addEventListener('click', () => {
+      this.menuDraftConfig.startMode = 'CAT1';
+      this.syncMenuDraftUI();
+    });
+
+    this.menuStartAirBtn = document.createElement('button');
+    this.menuStartAirBtn.type = 'button';
+    this.menuStartAirBtn.className = 'rt-seg-btn';
+    this.menuStartAirBtn.textContent = 'AIRBORNE (+1 KM OVER CARRIER)';
+    this.menuStartAirBtn.addEventListener('click', () => {
+      this.menuDraftConfig.startMode = 'AIRBORNE';
+      this.syncMenuDraftUI();
+    });
+    posGroup.append(this.menuStartCat1Btn, this.menuStartAirBtn);
+    posRow.appendChild(posGroup);
+    trainCard.appendChild(posRow);
+
+    // Custom Weapon Loadout & Ammo grid
+    const loadRow = document.createElement('div');
+    loadRow.className = 'rt-menu-section';
+    const loadLbl = document.createElement('div');
+    loadLbl.className = 'rt-menu-label';
+    loadLbl.textContent = 'BEWAFFNUNG & MUNITION';
+    loadRow.appendChild(loadLbl);
+
+    const loadGrid = document.createElement('div');
+    loadGrid.className = 'rt-loadout-grid';
+
+    const makePillRow = (
+      label: string,
+      values: number[],
+      map: Map<number, HTMLButtonElement>,
+      getVal: () => number,
+      setVal: (v: number) => void,
+      fmt?: (v: number) => string
+    ) => {
+      const row = document.createElement('div');
+      row.className = 'rt-loadout-row';
+      const lbl = document.createElement('span');
+      lbl.className = 'rt-loadout-name';
+      lbl.textContent = label;
+      const grp = document.createElement('div');
+      grp.className = 'rt-pill-group';
+      for (const v of values) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'rt-pill-btn';
+        b.textContent = fmt ? fmt(v) : String(v);
+        b.addEventListener('click', () => {
+          setVal(v);
+          this.syncMenuDraftUI();
+        });
+        b.classList.toggle('is-active', getVal() === v);
+        map.set(v, b);
+        grp.appendChild(b);
+      }
+      row.append(lbl, grp);
+      loadGrid.appendChild(row);
+    };
+
+    const makeStepperRow = (
+      key: string,
+      label: string,
+      min: number,
+      max: number,
+      getVal: () => number,
+      setVal: (v: number) => void
+    ) => {
+      const row = document.createElement('div');
+      row.className = 'rt-loadout-row';
+      const lbl = document.createElement('span');
+      lbl.className = 'rt-loadout-name';
+      lbl.textContent = label;
+      const st = document.createElement('div');
+      st.className = 'rt-stepper';
+      const minus = document.createElement('button');
+      minus.type = 'button';
+      minus.className = 'rt-step-btn';
+      minus.textContent = '−';
+      minus.addEventListener('click', () => {
+        setVal(Math.max(min, getVal() - 1));
+        this.syncMenuDraftUI();
+      });
+      const valEl = document.createElement('span');
+      valEl.className = 'rt-step-val';
+      valEl.textContent = String(getVal());
+      this.menuStepValEls.set(key, valEl);
+      const plus = document.createElement('button');
+      plus.type = 'button';
+      plus.className = 'rt-step-btn';
+      plus.textContent = '+';
+      plus.addEventListener('click', () => {
+        setVal(Math.min(max, getVal() + 1));
+        this.syncMenuDraftUI();
+      });
+      st.append(minus, valEl, plus);
+      row.append(lbl, st);
+      loadGrid.appendChild(row);
+    };
+
+    makePillRow('M61A2 GUN', [0, 578], this.menuGunBtns, () => this.menuDraftConfig.gunAmmo, (v) => {
+      this.menuDraftConfig.gunAmmo = v;
+    });
+    makeStepperRow('aim9x', 'AIM-9X', 0, 8, () => this.menuDraftConfig.aim9xAmmo, (v) => {
+      this.menuDraftConfig.aim9xAmmo = v;
+    });
+    makeStepperRow('aim120', 'AIM-120', 0, 8, () => this.menuDraftConfig.aim120Ammo, (v) => {
+      this.menuDraftConfig.aim120Ammo = v;
+    });
+    makeStepperRow('harpoon', 'AGM-84 HARPOON', 0, 6, () => this.menuDraftConfig.harpoonAmmo, (v) => {
+      this.menuDraftConfig.harpoonAmmo = v;
+    });
+    makeStepperRow('mk83', 'MK-83 BOMBS', 0, 12, () => this.menuDraftConfig.mk83Ammo, (v) => {
+      this.menuDraftConfig.mk83Ammo = v;
+    });
+    makePillRow('ZUNI 127MM ROCKETS', [0, 8, 16, 32], this.menuZuniBtns, () => this.menuDraftConfig.zuniAmmo, (v) => {
+      this.menuDraftConfig.zuniAmmo = v;
+    });
+    makePillRow(
+      'FLARES',
+      [48, 96, 144],
+      this.menuFlareBtns,
+      () => this.menuDraftConfig.flares,
+      (v) => {
+        this.menuDraftConfig.flares = v;
+      },
+      (v) => `${v}`
+    );
+
+    loadRow.appendChild(loadGrid);
+    trainCard.appendChild(loadRow);
+
+    // Infinite Ammo switch
+    const infRow = document.createElement('div');
+    infRow.className = 'rt-menu-inf-row';
+    this.menuInfBtn = document.createElement('button');
+    this.menuInfBtn.type = 'button';
+    this.menuInfBtn.className = 'rt-inf-toggle';
+    this.menuInfBtn.addEventListener('click', () => {
+      this.menuDraftConfig.infiniteAmmo = !this.menuDraftConfig.infiniteAmmo;
+      this.syncMenuDraftUI();
+    });
+    infRow.appendChild(this.menuInfBtn);
+    trainCard.appendChild(infRow);
+
+    const hint = document.createElement('div');
+    hint.className = 'rt-menu-hint';
+    hint.textContent = 'Im Flug jederzeit per [K] BANDITS & [N] FLEET zuschaltbar. [Backspace] = IDLE · [P] = ACLS Autoland.';
+    trainCard.appendChild(hint);
+
+    const launchBtn = document.createElement('button');
+    launchBtn.type = 'button';
+    launchBtn.className = 'rt-btn-launch-cta';
+    launchBtn.textContent = 'STARTEN';
+    launchBtn.addEventListener('click', () => {
+      launchBtn.blur();
+      this.engine.startTrainingGround({ ...this.menuDraftConfig });
+    });
+    trainCard.appendChild(launchBtn);
+
+    // Card 2: MISSIONEN (Phase 5B Preview Card)
+    const missionCard = document.createElement('section');
+    missionCard.className = 'rt-menu-card rt-menu-card-preview';
+    missionCard.innerHTML = `
+      <div class="rt-menu-card-head">
+        <span class="rt-menu-preview-badge">COMING NEXT</span>
+        <h2>MISSIONEN</h2>
+        <p class="rt-menu-preview-sub">PHASE 5B: KAMPFGRUPPEN, STAFFELN &amp; MISSIONEN</p>
+      </div>
+      <ul class="rt-menu-preview-list">
+        <li>Alliierte Kampfgruppen mit Aegis-Geleitschutz (USS BARRY DDG-52)</li>
+        <li>KI-Flügelmann-Staffeln (VIPER 2) mit [Y] Formation / Angriff</li>
+        <li>Dynamische See-, Luft- und Nacht-Sturm-Einsätze mit Bewertung</li>
+        <li>Mehrere Sorties mit Trägerlandung &amp; Deck-Service</li>
+      </ul>
+      <div class="rt-menu-preview-foot">IN VORBEREITUNG · PHASE 5B</div>
+    `;
+
+    grid.append(trainCard, missionCard);
+    shell.appendChild(grid);
+    overlay.appendChild(shell);
+    hud.appendChild(overlay);
+    this.syncMenuDraftUI();
+  }
+
+  private syncMenuDraftUI(): void {
+    const c = this.menuDraftConfig;
+    this.menuStartCat1Btn.classList.toggle('is-active', c.startMode === 'CAT1');
+    this.menuStartAirBtn.classList.toggle('is-active', c.startMode === 'AIRBORNE');
+    for (const [v, b] of this.menuGunBtns.entries()) b.classList.toggle('is-active', c.gunAmmo === v);
+    for (const [v, b] of this.menuZuniBtns.entries()) b.classList.toggle('is-active', c.zuniAmmo === v);
+    for (const [v, b] of this.menuFlareBtns.entries()) b.classList.toggle('is-active', c.flares === v);
+    const setText = (k: string, v: number) => {
+      const el = this.menuStepValEls.get(k);
+      if (el) el.textContent = String(v);
+    };
+    setText('aim9x', c.aim9xAmmo);
+    setText('aim120', c.aim120Ammo);
+    setText('harpoon', c.harpoonAmmo);
+    setText('mk83', c.mk83Ammo);
+    this.menuInfBtn.classList.toggle('is-on', c.infiniteAmmo);
+    this.menuInfBtn.textContent = c.infiniteAmmo
+      ? 'UNBEGRENZTE MUNITION: AN'
+      : 'UNBEGRENZTE MUNITION: AUS';
+  }
+
+  private buildDestroyOverlay(hud: HTMLElement): void {
+    const el = document.createElement('div');
+    el.className = 'rt-destroy-overlay is-hidden';
+    el.innerHTML = `
+      <div class="rt-destroy-band">
+        <div class="rt-destroy-title">FLUGZEUG ZERST&Ouml;RT</div>
+        <div class="rt-destroy-sub">TOTALVERLUST</div>
+        <div class="rt-destroy-actions">
+          <button type="button" class="rt-destroy-btn rt-destroy-retry">[R] ERNEUT STARTEN</button>
+          <button type="button" class="rt-destroy-btn rt-destroy-menu">HAUPTMEN&Uuml;</button>
+        </div>
+      </div>
+    `;
+    this.destroySubEl = el.querySelector('.rt-destroy-sub') as HTMLElement;
+    const retryBtn = el.querySelector('.rt-destroy-retry') as HTMLButtonElement;
+    retryBtn.addEventListener('click', () => {
+      retryBtn.blur();
+      this.engine.restartSortie();
+    });
+    const menuBtn = el.querySelector('.rt-destroy-menu') as HTMLButtonElement;
+    menuBtn.addEventListener('click', () => {
+      menuBtn.blur();
+      this.engine.openMainMenu();
+    });
+    this.destroyOverlayEl = el;
+    hud.appendChild(el);
   }
 
   private toggleMissionBriefing(): void {
@@ -634,6 +977,36 @@ export class Overlay {
       this.audioButton.textContent = '[M] AUDIO ON';
       this.audioButton.title = 'Jet & Storm Audio Active — Click or press [M] to mute';
       this.audioButton.classList.add('rt-btn-audio-on');
+    }
+
+    const menuOpen = Boolean(snap.menuOpen);
+    const sessionStarted = Boolean(snap.sessionStarted);
+    const isCrashed = snap.flight.phase === 'CRASHED';
+    this.lastMenuOpen = menuOpen;
+    this.lastSessionStarted = sessionStarted;
+
+    this.mainMenuEl.classList.toggle('is-hidden', !menuOpen);
+    this.menuWeatherBadge.textContent = `SKY: ${snap.weather} · SEA: ${snap.seaState}`;
+    this.menuResumeBtn.classList.toggle('is-hidden', !sessionStarted || isCrashed);
+    this.topLeftPanel.classList.toggle('is-hidden', menuOpen || this.topPanelCollapsed);
+    this.menuCollapsedPill.classList.toggle('is-hidden', menuOpen || !this.topPanelCollapsed);
+
+    const showDestroy = isCrashed && !menuOpen;
+    this.destroyOverlayEl.classList.toggle('is-hidden', !showDestroy);
+    if (showDestroy) {
+      const reasonText =
+        snap.flight.crashReason === 'MISSILE'
+          ? 'ABGESCHOSSEN — RAKETENTREFFER'
+          : snap.flight.crashReason === 'GUNFIRE'
+            ? 'ABGESCHOSSEN — BORDKANONE'
+            : snap.flight.crashReason === 'OCEAN'
+              ? 'AUFPRALL AUF DEM MEER'
+              : snap.flight.crashReason === 'ISLAND'
+                ? 'KOLLISION MIT TRÄGERINSEL'
+                : snap.flight.crashReason === 'COLLISION'
+                  ? 'KOLLISION IN DER LUFT'
+                  : 'HARTER DECKAUFPRALL';
+      this.destroySubEl.textContent = reasonText;
     }
 
     const mission = snap.mission;
@@ -803,38 +1176,61 @@ export class Overlay {
       return;
     }
 
-    switch (event.key.toLowerCase()) {
-      case 'escape':
-        if (this.missionBriefingOpen) {
-          event.preventDefault();
-          this.closeMissionBriefing();
-        } else if (!this.debriefModal.classList.contains('is-hidden')) {
-          event.preventDefault();
-          this.debriefDismissed = true;
-          this.debriefModal.classList.add('is-hidden');
-        }
-        break;
-      case '1':
+    const k = event.key.toLowerCase();
+    if (k === 'escape') {
+      event.preventDefault();
+      if (this.missionBriefingOpen) {
+        this.closeMissionBriefing();
+      } else if (!this.debriefModal.classList.contains('is-hidden')) {
+        this.debriefDismissed = true;
+        this.debriefModal.classList.add('is-hidden');
+      } else if (this.lastMenuOpen && this.lastSessionStarted) {
+        this.engine.resumeFromMainMenu();
+      } else {
+        this.engine.openMainMenu();
+      }
+      return;
+    }
+
+    if (k === 'm') {
+      this.engine.toggleAudioMute();
+      return;
+    }
+
+    // Ignore flight/camera hotkeys while Main Menu overlay is open
+    if (this.lastMenuOpen) return;
+
+    switch (event.code) {
+      case 'Digit1':
         this.engine.setCameraMode('COCKPIT');
-        break;
-      case '2':
+        return;
+      case 'Digit2':
         this.engine.setCameraMode('CHASE');
-        break;
-      case '3':
+        return;
+      case 'Digit3':
         this.engine.setCameraMode('ORBIT');
-        break;
-      case '4':
+        return;
+      case 'Digit4':
         this.engine.setCameraMode('TOWER');
-        break;
-      case '5':
+        return;
+      case 'Digit5':
         this.engine.setCameraMode('TGP');
+        return;
+      default:
         break;
+    }
+
+    switch (k) {
       case 'v':
         event.preventDefault();
         this.engine.cycleQuickCamera();
         break;
-      case 'p':
+      case 'x':
         this.engine.togglePointerLock();
+        break;
+      case 'p':
+        event.preventDefault();
+        this.engine.toggleAclsAutoland();
         break;
       case 'y':
         event.preventDefault();
@@ -858,9 +1254,6 @@ export class Overlay {
         break;
       case '0':
         this.engine.recenterFreeLook();
-        break;
-      case 'm':
-        this.engine.toggleAudioMute();
         break;
       case 'l':
         this.engine.triggerLightningTest();

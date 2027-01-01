@@ -19,6 +19,9 @@ export interface FlightEventCallbacks {
   onBolter?: () => void;
   onCrash?: (reason: DestructionReason) => void;
   onReset?: () => void;
+  onAclsStateChange?: (engaged: boolean, reason?: string) => void;
+  onDeckServiceComplete?: () => void;
+  onRequestRestart?: () => void;
 }
 
 interface PuffParticle {
@@ -140,6 +143,19 @@ export class FlightPhysics {
   private externalShake = 0;
   private tgpModeActive = false;
   private attitudeHoldEngaged = false;
+  private inputEnabled = true;
+
+  // ACLS Mode I carrier autoland & dynamic deck rearm/repair timer
+  private aclsInRange = false;
+  private aclsGearHookOk = false;
+  private aclsSpeedOk = false;
+  private aclsAltOk = false;
+  private aclsCorridorOk = false;
+  private aclsReady = false;
+  private aclsEngaged = false;
+  private deckServiceActive = false;
+  private deckServiceTimer = 0;
+  private deckServiceDuration = 0;
 
   // Particle pools (1 draw call each: catapult steam + ocean splash)
   private readonly steamPool: PuffParticle[] = [];
@@ -159,6 +175,11 @@ export class FlightPhysics {
   private readonly tmpInvMat4 = new THREE.Matrix4();
   private readonly tmpQuat = new THREE.Quaternion();
   private readonly tmpQuat2 = new THREE.Quaternion();
+  private readonly tmpAclsQuat = new THREE.Quaternion();
+  private readonly tmpAclsEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  private readonly tmpWire3World = new THREE.Vector3();
+  private readonly tmpCarrotWorld = new THREE.Vector3();
+  private readonly tmpAclsToCarrot = new THREE.Vector3();
   private readonly tmpVecA = new THREE.Vector3();
   private readonly tmpVecB = new THREE.Vector3();
   private readonly tmpVecC = new THREE.Vector3();
@@ -209,6 +230,16 @@ export class FlightPhysics {
     rollInput: 0,
     yawInput: 0,
     attitudeHold: false,
+    aclsInRange: false,
+    aclsGearHookOk: false,
+    aclsSpeedOk: false,
+    aclsAltOk: false,
+    aclsCorridorOk: false,
+    aclsReady: false,
+    aclsEngaged: false,
+    deckServiceActive: false,
+    deckServiceTimer: 0,
+    deckServiceDuration: 0,
   };
 
   constructor(carrier: Carrier, callbacks: FlightEventCallbacks = {}) {
@@ -386,6 +417,16 @@ export class FlightPhysics {
     return this.invertPitch;
   }
 
+  public setInputEnabled(enabled: boolean): void {
+    this.inputEnabled = enabled;
+    if (!enabled) {
+      this.heldKeys.clear();
+      this.smoothPitchInput = 0;
+      this.smoothRollInput = 0;
+      this.smoothYawInput = 0;
+    }
+  }
+
   public setTgpMode(active: boolean): void {
     this.tgpModeActive = active;
     if (!active) {
@@ -404,6 +445,9 @@ export class FlightPhysics {
     }
     if (this.onDeck) return;
     this.gearDown = !this.gearDown;
+    if (!this.gearDown && this.aclsEngaged) {
+      this.disengageAcls('GEAR RAISED');
+    }
     this.callbacks.onMechanicalToggle?.('gear', this.gearDown);
   }
 
@@ -415,6 +459,9 @@ export class FlightPhysics {
   public toggleHook(): void {
     if (this.phase === 'TRAPPED') return;
     this.hookDown = !this.hookDown;
+    if (!this.hookDown && this.aclsEngaged) {
+      this.disengageAcls('HOOK RAISED');
+    }
     this.callbacks.onMechanicalToggle?.('hook', this.hookDown);
   }
 
@@ -423,11 +470,44 @@ export class FlightPhysics {
     this.callbacks.onMechanicalToggle?.('brake', this.airbrake);
   }
 
+  public toggleAclsAutoland(): { engaged: boolean; message: string } {
+    if (this.aclsEngaged) {
+      this.disengageAcls('MANUAL WAVE-OFF');
+      return { engaged: false, message: 'ACLS DISENGAGED' };
+    }
+    if (this.phase !== 'AIRBORNE' || this.onDeck) {
+      return { engaged: false, message: 'ACLS UNAVAILABLE ON DECK' };
+    }
+    if (!this.aclsReady) {
+      return { engaged: false, message: 'ACLS CHECKLIST INCOMPLETE' };
+    }
+    this.aclsEngaged = true;
+    this.flapsDown = true;
+    this.airbrake = false;
+    this.callbacks.onAclsStateChange?.(true);
+    return { engaged: true, message: 'ACLS MODE I ENGAGED' };
+  }
+
+  private disengageAcls(reason: string): void {
+    if (!this.aclsEngaged) return;
+    this.aclsEngaged = false;
+    this.callbacks.onAclsStateChange?.(false, reason);
+  }
+
+  public startDeckService(durationSec: number): void {
+    this.deckServiceDuration = Math.max(3.0, Math.min(30.0, durationSec));
+    this.deckServiceTimer = this.deckServiceDuration;
+    this.deckServiceActive = true;
+  }
+
   public setThrottlePreset(level: 'IDLE' | 'MIL' | 'AB'): void {
     if (this.phase === 'CRASHED') return;
     this.throttle = level === 'IDLE' ? 0.0 : level === 'MIL' ? 0.84 : 1.0;
     this.milDetentHold = 0;
     this.milDetentCleared = this.throttle > 0.84;
+    if (level === 'AB' && this.aclsEngaged) {
+      this.disengageAcls('FULL AB WAVE-OFF');
+    }
   }
 
   /**
@@ -441,6 +521,9 @@ export class FlightPhysics {
     this.throttle = THREE.MathUtils.clamp(next, 0, 1);
     this.milDetentHold = 0;
     this.milDetentCleared = this.throttle > 0.84;
+    if (this.throttle >= 0.94 && this.aclsEngaged) {
+      this.disengageAcls('AB WAVE-OFF');
+    }
   }
 
   public triggerLaunch(): boolean {
@@ -486,6 +569,10 @@ export class FlightPhysics {
     this.repairBannerTimer = 0;
     this.bolterTimer = 0;
     this.prevAngledHookZ = null;
+    this.aclsEngaged = false;
+    this.deckServiceActive = false;
+    this.deckServiceTimer = 0;
+    this.deckServiceDuration = 0;
     this.velocity.set(0, 0, 0);
     this.aoaDeg = 0;
     this.gLoad = 1.0;
@@ -498,6 +585,65 @@ export class FlightPhysics {
     this.cameraShakeIntensity = 0;
     this.externalShake = 0;
     this.attitudeHoldEngaged = false;
+    this.carrier.setCat1ShuttleZ(CAT1_SHUTTLE_START_Z);
+    this.clearParticles(this.splashPool, this.splashAlphas, this.splashGeo);
+    this.callbacks.onReset?.();
+  }
+
+  /**
+   * Spawns the F/A-18E airborne cleanly at +1,000 m directly above CVN-76 at 320 kts.
+   */
+  public spawnAirborneOverCarrier(): void {
+    this.phase = 'AIRBORNE';
+    this.onDeck = false;
+    this.position.set(0, 1000, 0);
+    this.quaternion.identity();
+    this.velocity.set(0, 0, -320 / MPS_TO_KTS);
+    this.throttle = 0.72;
+    this.milDetentHold = 0;
+    this.milDetentCleared = false;
+    this.rpm = 0.84;
+    this.fuelPct = 86.0;
+    this.gearDown = false;
+    this.gearProgress = 0.0;
+    this.flapsDown = false;
+    this.hookDown = false;
+    this.airbrake = false;
+    this.stallWarning = false;
+    this.catTimer = 0;
+    this.catProgress = 1.0;
+    this.launchBlockedTimer = 0;
+    this.trappedWire = null;
+    this.trapSpeedMps = 0;
+    this.trapElapsed = 0;
+    this.crashReason = null;
+    this.playerHealth = MAX_PLAYER_HEALTH;
+    this.hitInvulnTimer = 0;
+    this.gunHitGraceTimer = 0;
+    this.engineFire = false;
+    this.repairBannerTimer = 0;
+    this.bolterTimer = 0;
+    this.prevAngledHookZ = null;
+    this.aclsEngaged = false;
+    this.deckServiceActive = false;
+    this.deckServiceTimer = 0;
+    this.deckServiceDuration = 0;
+    this.aoaDeg = 1.5;
+    this.gLoad = 1.0;
+    this.airspeedKts = 320;
+    this.mach = (320 / MPS_TO_KTS) / 336.3;
+    this.prevMach = this.mach;
+    this.transonicFactor = 0;
+    this.justBrokeMach1 = false;
+    this.machBreakCooldown = 0;
+    this.cameraGOffset = 0;
+    this.cameraShakeIntensity = 0;
+    this.externalShake = 0;
+    this.attitudeHoldEngaged = false;
+    this.heldKeys.clear();
+    this.smoothPitchInput = 0;
+    this.smoothRollInput = 0;
+    this.smoothYawInput = 0;
     this.carrier.setCat1ShuttleZ(CAT1_SHUTTLE_START_Z);
     this.clearParticles(this.splashPool, this.splashAlphas, this.splashGeo);
     this.callbacks.onReset?.();
@@ -546,6 +692,16 @@ export class FlightPhysics {
     s.rollInput = this.smoothRollInput;
     s.yawInput = this.smoothYawInput;
     s.attitudeHold = this.attitudeHoldEngaged;
+    s.aclsInRange = this.aclsInRange;
+    s.aclsGearHookOk = this.aclsGearHookOk;
+    s.aclsSpeedOk = this.aclsSpeedOk;
+    s.aclsAltOk = this.aclsAltOk;
+    s.aclsCorridorOk = this.aclsCorridorOk;
+    s.aclsReady = this.aclsReady;
+    s.aclsEngaged = this.aclsEngaged;
+    s.deckServiceActive = this.deckServiceActive;
+    s.deckServiceTimer = this.deckServiceTimer;
+    s.deckServiceDuration = this.deckServiceDuration;
     return s;
   }
 
@@ -844,6 +1000,38 @@ export class FlightPhysics {
     // High-speed G-limiter tapers raw pitch rate gently at > 420 KTS
     const highSpeedDamp = speedKts > 380 ? THREE.MathUtils.clamp(380 / speedKts, 0.52, 1.0) : 1.0;
 
+    // ACLS Mode I carrier autoland disengage check (any manual stick, AB, or raising gear/hook)
+    let aclsActiveThisStep = this.aclsEngaged && !this.onDeck;
+    if (aclsActiveThisStep) {
+      const manualOverride =
+        Math.abs(this.smoothPitchInput) >= 0.08 ||
+        Math.abs(this.smoothRollInput) >= 0.08 ||
+        this.throttle >= 0.94 ||
+        !this.gearDown ||
+        !this.hookDown;
+      if (manualOverride) {
+        this.disengageAcls('MANUAL WAVE-OFF');
+        aclsActiveThisStep = false;
+      } else {
+        const sinA = Math.sin(ANGLED_DECK_YAW_RAD);
+        const cosA = Math.cos(ANGLED_DECK_YAW_RAD);
+        this.tmpWire3World
+          .set(
+            ANGLED_DECK_ORIGIN_X + ARRESTING_WIRE_LOCAL_Z[2] * sinA,
+            deckY,
+            ANGLED_DECK_ORIGIN_Z + ARRESTING_WIRE_LOCAL_Z[2] * cosA
+          )
+          .applyMatrix4(carrierMatrix);
+        const relX = this.position.x - this.tmpWire3World.x;
+        const relZ = this.position.z - this.tmpWire3World.z;
+        const aftDistM = relX * sinA + relZ * cosA;
+        if (aftDistM < -90) {
+          this.disengageAcls('OVERSHOOT / BOLTER');
+          aclsActiveThisStep = false;
+        }
+      }
+    }
+
     if (this.onDeck) {
       // Rolling on carrier deck (bolter rollout / takeoff roll / braking)
       const yawRate = -this.smoothYawInput * 0.45 * THREE.MathUtils.clamp(speed / 25, 0, 1);
@@ -859,6 +1047,55 @@ export class FlightPhysics {
         this.velocity.y = Math.max(this.velocity.y, 4.5);
         this.onDeck = false;
       }
+    } else if (aclsActiveThisStep) {
+      // Smooth ACLS Mode I 3.5° glideslope & centerline guidance directly into Wire #3 (~136 kts)
+      this.stallWarning = false;
+      this.attitudeHoldEngaged = true;
+      const sinA = Math.sin(ANGLED_DECK_YAW_RAD);
+      const cosA = Math.cos(ANGLED_DECK_YAW_RAD);
+      const relX = this.position.x - this.tmpWire3World.x;
+      const relZ = this.position.z - this.tmpWire3World.z;
+      const aftDistM = relX * sinA + relZ * cosA;
+      const dToTd = Math.max(0, aftDistM - 4.5);
+      const carrotDist = Math.max(0, dToTd - THREE.MathUtils.clamp(dToTd * 0.36, 75, 420));
+      const carrotLocalZ = 30.5 + carrotDist;
+      const glideslopeTan = Math.tan(3.5 * DEG_TO_RAD);
+      const carrotY = deckY + (dToTd <= 35 ? -0.35 : carrotDist * glideslopeTan);
+
+      this.tmpCarrotWorld
+        .set(
+          ANGLED_DECK_ORIGIN_X + carrotLocalZ * sinA,
+          carrotY,
+          ANGLED_DECK_ORIGIN_Z + carrotLocalZ * cosA
+        )
+        .applyMatrix4(carrierMatrix);
+
+      this.tmpAclsToCarrot.subVectors(this.tmpCarrotWorld, this.position);
+      const hDist = Math.hypot(this.tmpAclsToCarrot.x, this.tmpAclsToCarrot.z);
+      const desYaw = Math.atan2(-this.tmpAclsToCarrot.x, -this.tmpAclsToCarrot.z);
+      const curYaw = Math.atan2(-this.tmpFwd.x, -this.tmpFwd.z);
+      let yawErr = desYaw - curYaw;
+      while (yawErr > Math.PI) yawErr -= Math.PI * 2;
+      while (yawErr < -Math.PI) yawErr += Math.PI * 2;
+
+      const gammaDes = THREE.MathUtils.clamp(
+        Math.atan2(this.tmpAclsToCarrot.y, Math.max(hDist, 10)),
+        -6.5 * DEG_TO_RAD,
+        2.5 * DEG_TO_RAD
+      );
+      const desRoll = dToTd < 160 ? 0 : THREE.MathUtils.clamp(yawErr * 1.4, -22 * DEG_TO_RAD, 22 * DEG_TO_RAD);
+      const desPitch = gammaDes + 6.2 * DEG_TO_RAD;
+
+      this.tmpAclsEuler.set(desPitch, desYaw, desRoll, 'YXZ');
+      this.tmpAclsQuat.setFromEuler(this.tmpAclsEuler);
+      this.quaternion.slerp(this.tmpAclsQuat, 1 - Math.exp(-dt * 3.8));
+      this.quaternion.normalize();
+
+      // Autothrottle targeting ~136 kts (70 m/s) on-speed approach
+      const targetSpd = 70.0;
+      const spdErr = targetSpd - speed;
+      this.throttle = THREE.MathUtils.clamp(0.42 + spdErr * 0.028, 0.16, 0.78);
+      this.airbrake = speed > 82;
     } else {
       // Crisp F/A-18E DFCS pitch, roll, and yaw angular rates (plus ~2.5°/s roll torque on Hit 1)
       const pitchRate = this.smoothPitchInput * 1.18 * authority * highSpeedDamp;
@@ -1025,6 +1262,20 @@ export class FlightPhysics {
       this.velocity.setLength(maxSpeedMps);
     }
 
+    // Gentle ACLS glidepath velocity tracking so Wire #3 touchdown is crisp & safe (~4.2 m/s sink)
+    if (aclsActiveThisStep && !this.onDeck) {
+      const carrotLen = this.tmpAclsToCarrot.length();
+      if (carrotLen > 1e-3) {
+        const targetSpd = 70.0;
+        this.tmpVecC.copy(this.tmpAclsToCarrot).divideScalar(carrotLen).multiplyScalar(targetSpd);
+        const blend = 1 - Math.exp(-dt * 2.6);
+        this.velocity.lerp(this.tmpVecC, blend);
+        if (this.velocity.y < -6.2) {
+          this.velocity.y = -6.2;
+        }
+      }
+    }
+
     this.position.addScaledVector(this.velocity, dt);
 
     // Camera feedback: subtle afterburner rumble + stall buffet + transonic Mach 0.98–1.02 buffet + engine fire vib
@@ -1122,6 +1373,7 @@ export class FlightPhysics {
       this.prevAngledHookZ = null;
       if (this.hookDown && this.velocity.length() > 38) {
         this.bolterTimer = 3.0;
+        this.aclsEngaged = false;
         this.callbacks.onBolter?.();
       }
     }
@@ -1180,12 +1432,10 @@ export class FlightPhysics {
     this.trapElapsed = 0;
     this.onDeck = true;
     this.stallWarning = false;
+    this.aclsEngaged = false;
     this.throttle = 0.0;
-    this.playerHealth = MAX_PLAYER_HEALTH;
-    this.engineFire = false;
     this.hitInvulnTimer = 0;
     this.gunHitGraceTimer = 0;
-    this.repairBannerTimer = 4.0;
     this.fuelPct = Math.max(this.fuelPct, 86.0);
 
     // Store carrier-local yaw along the jet's landing track
@@ -1232,6 +1482,19 @@ export class FlightPhysics {
 
     this.tmpFwd.copy(LOCAL_FWD).applyQuaternion(this.quaternion).normalize();
     this.velocity.copy(this.tmpFwd).multiplyScalar(this.trapSpeedMps);
+
+    // Dynamic carrier deck rearm & repair countdown
+    if (this.deckServiceActive) {
+      this.deckServiceTimer = Math.max(0, this.deckServiceTimer - dt);
+      if (this.deckServiceTimer <= 0) {
+        this.deckServiceActive = false;
+        this.playerHealth = MAX_PLAYER_HEALTH;
+        this.engineFire = false;
+        this.fuelPct = 86.0;
+        this.repairBannerTimer = 4.0;
+        this.callbacks.onDeckServiceComplete?.();
+      }
+    }
   }
 
   private triggerCrash(reason: DestructionReason): void {
@@ -1318,6 +1581,51 @@ export class FlightPhysics {
     this.carrierDistanceNm = distMeters * M_TO_NM;
     this.carrierBearingDeg =
       (((Math.atan2(toCarrierX, -toCarrierZ) * RAD_TO_DEG) % 360) + 360) % 360;
+
+    // ACLS Mode I approach checklist (<= 4.0 NM from CVN-76)
+    this.aclsInRange =
+      (this.phase === 'AIRBORNE' && !this.onDeck && this.carrierDistanceNm <= 4.0) ||
+      this.aclsEngaged;
+    if (this.aclsInRange) {
+      const sinA = Math.sin(ANGLED_DECK_YAW_RAD);
+      const cosA = Math.cos(ANGLED_DECK_YAW_RAD);
+      this.tmpWire3World
+        .set(
+          ANGLED_DECK_ORIGIN_X + ARRESTING_WIRE_LOCAL_Z[2] * sinA,
+          deckY,
+          ANGLED_DECK_ORIGIN_Z + ARRESTING_WIRE_LOCAL_Z[2] * cosA
+        )
+        .applyMatrix4(carrierMatrix);
+      const relX = this.position.x - this.tmpWire3World.x;
+      const relZ = this.position.z - this.tmpWire3World.z;
+      const aftDistM = relX * sinA + relZ * cosA;
+      const crossTrackM = relX * cosA - relZ * sinA;
+      const aftFromSternM = aftDistM - 75.0;
+      const corridorAngleDeg = Math.abs(Math.atan2(crossTrackM, Math.max(aftDistM, 1))) * RAD_TO_DEG;
+      const hdgErrDeg = Math.abs((((this.headingDeg - 350.9) + 540) % 360) - 180);
+
+      this.aclsGearHookOk = this.gearDown && this.gearProgress >= 0.95 && this.hookDown;
+      this.aclsSpeedOk = this.airspeedKts < 220;
+      this.aclsAltOk = this.altitudeFt >= 150 && this.altitudeFt <= 2500;
+      this.aclsCorridorOk =
+        aftFromSternM >= 0.5 * 1852 &&
+        aftFromSternM <= 3.8 * 1852 &&
+        corridorAngleDeg <= 38.0 &&
+        hdgErrDeg <= 55.0;
+      this.aclsReady =
+        this.phase === 'AIRBORNE' &&
+        !this.onDeck &&
+        this.aclsGearHookOk &&
+        this.aclsSpeedOk &&
+        this.aclsAltOk &&
+        this.aclsCorridorOk;
+    } else {
+      this.aclsGearHookOk = false;
+      this.aclsSpeedOk = false;
+      this.aclsAltOk = false;
+      this.aclsCorridorOk = false;
+      this.aclsReady = false;
+    }
   }
 
   private spawnOceanSplash(worldX: number, worldZ: number, catastrophic = false): void {
@@ -1589,6 +1897,7 @@ export class FlightPhysics {
   };
 
   private handleKeyDown = (event: KeyboardEvent): void => {
+    if (!this.inputEnabled) return;
     const target = event.target as HTMLElement | null;
     if (
       target &&
@@ -1602,6 +1911,7 @@ export class FlightPhysics {
 
     if (
       event.code === 'Space' ||
+      event.code === 'Backspace' ||
       event.code === 'ArrowUp' ||
       event.code === 'ArrowDown' ||
       event.code === 'ArrowLeft' ||
@@ -1623,33 +1933,40 @@ export class FlightPhysics {
     // Allow Shift/Ctrl throttle keys, ignore OS shortcut combos (Cmd/Alt)
     if (event.metaKey || event.altKey) return;
 
-    switch (event.code) {
-      case 'Space':
-        this.triggerLaunch();
+    // Layout-independent flight/throttle codes
+    if (event.code === 'Space') {
+      this.triggerLaunch();
+      return;
+    }
+    if (event.code === 'Backspace') {
+      if (!event.ctrlKey) this.setThrottlePreset('IDLE');
+      return;
+    }
+
+    // Letter tactical hotkeys use event.key.toLowerCase() so QWERTZ Y/Z match printed keys!
+    if (event.ctrlKey) return;
+    switch (event.key.toLowerCase()) {
+      case 'b':
+        this.toggleAirbrake();
         break;
-      case 'KeyX':
-        if (!event.ctrlKey) this.setThrottlePreset('MIL');
+      case 'g':
+        this.toggleGear();
         break;
-      case 'KeyZ':
-        if (!event.ctrlKey && !this.tgpModeActive) this.setThrottlePreset('IDLE');
+      case 'f':
+        this.toggleFlaps();
         break;
-      case 'KeyB':
-        if (!event.ctrlKey) this.toggleAirbrake();
+      case 'h':
+        this.toggleHook();
         break;
-      case 'KeyG':
-        if (!event.ctrlKey) this.toggleGear();
+      case 'i':
+        if (!this.tgpModeActive) this.toggleInvertPitch();
         break;
-      case 'KeyF':
-        if (!event.ctrlKey) this.toggleFlaps();
-        break;
-      case 'KeyH':
-        if (!event.ctrlKey) this.toggleHook();
-        break;
-      case 'KeyI':
-        if (!event.ctrlKey && !this.tgpModeActive) this.toggleInvertPitch();
-        break;
-      case 'KeyR':
-        if (!event.ctrlKey) this.resetToCat1();
+      case 'r':
+        if (this.callbacks.onRequestRestart) {
+          this.callbacks.onRequestRestart();
+        } else {
+          this.resetToCat1();
+        }
         break;
       default:
         break;

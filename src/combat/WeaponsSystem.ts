@@ -5,6 +5,7 @@ import type {
   EnemyMissileKind,
   FlightPhase,
   RadarMissileBlip,
+  TrainingConfig,
   WeaponMode,
 } from '../types';
 import type { EnemyFleetManager, HarpoonTrackRef } from './EnemyFleetManager';
@@ -14,6 +15,7 @@ export interface WeaponsSystemCallbacks {
   onGunShake: (intensity: number) => void;
   onMissileLaunch: (kind: 'AIM-9X' | 'AIM-120' | 'HARPOON') => void;
   onBombDrop: () => void;
+  onZuniLaunch: () => void;
   onFlarePop: () => void;
   onWeaponSwitch: (mode: WeaponMode) => void;
   onPlayerMissileHit: (damage: number, impactPos: THREE.Vector3) => void;
@@ -29,12 +31,24 @@ export interface WeaponsSystemCallbacks {
 
 interface TracerSlot {
   active: boolean;
+  isPlayer: boolean;
   age: number;
   life: number;
   damage: number;
   pos: THREE.Vector3;
   prevPos: THREE.Vector3;
   vel: THREE.Vector3;
+}
+
+interface ZuniSlot {
+  active: boolean;
+  age: number;
+  life: number;
+  pos: THREE.Vector3;
+  prevPos: THREE.Vector3;
+  vel: THREE.Vector3;
+  dir: THREE.Vector3;
+  smokeAccum: number;
 }
 
 interface EnemyTracerSlot {
@@ -152,24 +166,35 @@ interface DebrisSlot {
   smokeAccum: number;
 }
 
-const WEAPON_ORDER: WeaponMode[] = ['GUN', 'AIM-9X', 'AIM-120', 'HARPOON', 'MK-83'];
+const WEAPON_ORDER: WeaponMode[] = ['GUN', 'AIM-9X', 'AIM-120', 'HARPOON', 'MK-83', 'ZUNI'];
 const MAX_GUN_AMMO = 578;
 const MAX_AIM9X_AMMO = 4;
 const MAX_AIM120_AMMO = 4;
 const MAX_HARPOON_AMMO = 4;
 const MAX_MK83_AMMO = 8;
+const MAX_ZUNI_AMMO = 16;
 const MAX_FLARES = 96;
 
 const MAX_TRACERS = 144;
 const MAX_ENEMY_TRACERS = 180;
 const MAX_MISSILES = 26;
 const MAX_BOMBS = 12;
+const MAX_ZUNIS = 40;
 const MAX_GEYSERS = 6;
 const MAX_FLARE_POOL = 30;
 const MAX_SMOKE = 320;
 const MAX_SPARKS = 180;
 const MAX_EXPLOSIONS = 6;
 const MAX_DEBRIS = 28;
+
+const ZUNI_SPEED_ADD = 720.0;
+const ZUNI_RIPPLE_INTERVAL_S = 0.14;
+const ZUNI_DISPERSION_RAD = 0.5 * (Math.PI / 180);
+const ZUNI_DIRECT_SHIP_DMG = 34;
+const ZUNI_DIRECT_BANDIT_DMG = 45;
+const ZUNI_SPLASH_SHIP_DMG = 14;
+const ZUNI_SPLASH_RADIUS_M = 18.0;
+const VULCAN_SHIP_DMG = 1.5;
 
 const MISSILE_COOLDOWN_S = 0.75;
 const HARPOON_COOLDOWN_S = 0.6;
@@ -192,16 +217,30 @@ const LOCAL_Z_AXIS = new THREE.Vector3(0, 0, -1);
 
 /**
  * Pure-JS, 100% WASM-free, strictly GC-pooled Air-to-Air Weapons, Countermeasures & VFX system:
- * - M61A2 20mm Vulcan Cannon (578 rds or ∞ in Combat Mode, instanced tracers, muzzle flash, EEGS lead pipper)
- * - AIM-9X Sidewinder (4 missiles or ∞ in Combat Mode, JHMCS off-boresight ±70°/6km IR lock, Mach 2.8 / 35G ProNav)
- * - AIM-120 AMRAAM (4 missiles or ∞ in Combat Mode, radar lock ±35°/18km, Mach 3.8 lofted ProNav)
- * - Flares & Chaff ([C], 36 total or ∞ in Combat Mode in 6-flare bursts, golden-white burning cores & missile spoofing)
+ * - M61A2 20mm Vulcan Cannon (578 rds or ∞, instanced tracers, muzzle flash, EEGS lead pipper, ship strafing)
+ * - AIM-9X Sidewinder (JHMCS off-boresight ±70°/6km IR lock, Mach 2.8 / 35G ProNav)
+ * - AIM-120 AMRAAM (radar lock ±35°/18km, Mach 3.8 lofted ProNav)
+ * - AGM-84 Harpoon (sea-skimming anti-ship missile)
+ * - MK-83 1000 lb Iron Bombs (CCIP dive bombing)
+ * - LAU-10 ZUNI 127mm Rockets (ripple fire, ballistic CCIP, ship direct & splash damage)
+ * - Flares & Chaff ([C], 96 default / configurable in 6-flare bursts)
  * - Pooled 3D fireball + shockwave ring explosions, tumbling wreckage debris, shared smoke pool & hit sparks
  */
 export class WeaponsSystem {
   public readonly group = new THREE.Group();
 
   private readonly callbacks: WeaponsSystemCallbacks;
+
+  // Configurable loadout caps (Übungsplatz / Mission defaults)
+  private maxGunAmmo = MAX_GUN_AMMO;
+  private maxAim9xAmmo = MAX_AIM9X_AMMO;
+  private maxAim120Ammo = MAX_AIM120_AMMO;
+  private maxHarpoonAmmo = MAX_HARPOON_AMMO;
+  private maxMk83Ammo = MAX_MK83_AMMO;
+  private maxZuniAmmo = MAX_ZUNI_AMMO;
+  private maxFlares = MAX_FLARES;
+  private trainingInfiniteAmmo = false;
+  private inputEnabled = true;
 
   // Inventory & combat state
   private weaponMode: WeaponMode = 'GUN';
@@ -210,6 +249,7 @@ export class WeaponsSystem {
   private aim120Ammo = MAX_AIM120_AMMO;
   private harpoonAmmo = MAX_HARPOON_AMMO;
   private mk83Ammo = MAX_MK83_AMMO;
+  private zuniAmmo = MAX_ZUNI_AMMO;
   private flares = MAX_FLARES;
   private infiniteAmmo = false;
   private missionFiniteLoadout = false;
@@ -253,10 +293,12 @@ export class WeaponsSystem {
   private gunTracerCounter = 0;
   private missileFireCooldown = 0;
   private bombCooldown = 0;
+  private zuniRippleTimer = 0;
   private stationToggle9x = 0;
   private stationToggle120 = 0;
   private stationToggleHarpoon = 0;
   private stationToggleBomb = 0;
+  private stationToggleZuni = 0;
   private flareCooldown = 0;
   private flareBurstRemaining = 0;
   private flareBurstTimer = 0;
@@ -285,6 +327,10 @@ export class WeaponsSystem {
 
   private readonly bombs: BombSlot[] = [];
   private readonly bombInst: THREE.InstancedMesh;
+
+  private readonly zunis: ZuniSlot[] = [];
+  private readonly zuniBodyInst: THREE.InstancedMesh;
+  private readonly zuniGlowInst: THREE.InstancedMesh;
 
   private readonly geysers: WaterGeyserSlot[] = [];
 
@@ -325,6 +371,7 @@ export class WeaponsSystem {
     enemyTracerCount: 0,
     missileCount: 0,
     bombCount: 0,
+    zuniCount: 0,
     flareCount: 0,
     debrisCount: 0,
     smokeRange: 0,
@@ -377,6 +424,8 @@ export class WeaponsSystem {
     maxHarpoonAmmo: MAX_HARPOON_AMMO,
     mk83Ammo: MAX_MK83_AMMO,
     maxMk83Ammo: MAX_MK83_AMMO,
+    zuniAmmo: MAX_ZUNI_AMMO,
+    maxZuniAmmo: MAX_ZUNI_AMMO,
     flares: MAX_FLARES,
     maxFlares: MAX_FLARES,
     flareCooldown: 0,
@@ -427,6 +476,10 @@ export class WeaponsSystem {
     ccipImpactPos: { x: 0, y: 0, z: 0 },
     ccipTimeOfFlight: 0,
     ccipRangeM: 0,
+    zuniCcipValid: false,
+    zuniCcipImpactPos: { x: 0, y: 0, z: 0 },
+    zuniCcipTimeOfFlight: 0,
+    zuniCcipRangeM: 0,
     irSeekerActive: false,
     irSeekerLocked: false,
     irGimbalLimited: false,
@@ -471,6 +524,7 @@ export class WeaponsSystem {
     for (let i = 0; i < MAX_TRACERS; i++) {
       this.tracers.push({
         active: false,
+        isPlayer: true,
         age: 0,
         life: 2.2,
         damage: 18,
@@ -621,6 +675,52 @@ export class WeaponsSystem {
         vel: new THREE.Vector3(),
         rot: new THREE.Euler(),
         tumbleRate: new THREE.Vector3(),
+      });
+    }
+
+    // 2b2. LAU-10 ZUNI 127mm Unguided Rockets (InstancedMesh body + additive motor flame, 2 draw calls)
+    const zuniBodyGeo = new THREE.CylinderGeometry(0.085, 0.095, 2.55, 8);
+    zuniBodyGeo.rotateX(Math.PI / 2);
+    const zuniBodyMat = new THREE.MeshStandardMaterial({
+      color: 0xcbd5e1,
+      roughness: 0.42,
+      metalness: 0.45,
+    });
+    this.zuniBodyInst = new THREE.InstancedMesh(zuniBodyGeo, zuniBodyMat, MAX_ZUNIS);
+    this.zuniBodyInst.count = 0;
+    this.zuniBodyInst.frustumCulled = false;
+    this.zuniBodyInst.castShadow = false;
+    this.zuniBodyInst.receiveShadow = false;
+    this.group.add(this.zuniBodyInst);
+
+    const zuniGlowGeo = new THREE.ConeGeometry(0.24, 2.8, 8);
+    zuniGlowGeo.rotateX(Math.PI / 2);
+    zuniGlowGeo.translate(0, 0, 2.55);
+    const zuniGlowMat = new THREE.MeshBasicMaterial({
+      color: 0xffc45e,
+      transparent: true,
+      opacity: 0.96,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.zuniGlowInst = new THREE.InstancedMesh(zuniGlowGeo, zuniGlowMat, MAX_ZUNIS);
+    this.zuniGlowInst.count = 0;
+    this.zuniGlowInst.frustumCulled = false;
+    this.zuniGlowInst.castShadow = false;
+    this.zuniGlowInst.receiveShadow = false;
+    this.zuniGlowInst.renderOrder = 14;
+    this.group.add(this.zuniGlowInst);
+
+    for (let i = 0; i < MAX_ZUNIS; i++) {
+      this.zunis.push({
+        active: false,
+        age: 0,
+        life: 11.0,
+        pos: new THREE.Vector3(),
+        prevPos: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        dir: new THREE.Vector3(0, 0, -1),
+        smokeAccum: 0,
       });
     }
 
@@ -1037,6 +1137,7 @@ export class WeaponsSystem {
       s.enemyTracerCount = this.enemyTracerInst.count;
       s.missileCount = this.missileInst.count;
       s.bombCount = this.bombInst.count;
+      s.zuniCount = this.zuniBodyInst.count;
       s.flareCount = this.flareInst.count;
       s.debrisCount = this.debrisInst.count;
       s.smokeRange = this.smokeGeo.drawRange.count;
@@ -1067,6 +1168,14 @@ export class WeaponsSystem {
       this.bombInst.setMatrixAt(0, this.tmpMat4);
       this.bombInst.count = 1;
       this.bombInst.instanceMatrix.needsUpdate = true;
+
+      this.zuniBodyInst.setMatrixAt(0, this.tmpMat4);
+      this.zuniBodyInst.count = 1;
+      this.zuniBodyInst.instanceMatrix.needsUpdate = true;
+
+      this.zuniGlowInst.setMatrixAt(0, this.tmpMat4);
+      this.zuniGlowInst.count = 1;
+      this.zuniGlowInst.instanceMatrix.needsUpdate = true;
 
       this.flareInst.setMatrixAt(0, this.tmpMat4);
       this.flareInst.count = 1;
@@ -1113,6 +1222,8 @@ export class WeaponsSystem {
       this.missileInst.count = s.missileCount;
       this.missileGlowInst.count = s.missileCount;
       this.bombInst.count = s.bombCount;
+      this.zuniBodyInst.count = s.zuniCount;
+      this.zuniGlowInst.count = s.zuniCount;
       this.flareInst.count = s.flareCount;
       this.debrisInst.count = s.debrisCount;
       this.smokeGeo.setDrawRange(0, s.smokeRange);
@@ -1130,6 +1241,53 @@ export class WeaponsSystem {
     }
   }
 
+  public setInputEnabled(enabled: boolean): void {
+    this.inputEnabled = enabled;
+    if (!enabled) {
+      this.triggerHeld = false;
+      this.pendingSingleShot = false;
+      this.pendingTargetCycle = false;
+      this.pendingFlareBurst = false;
+    }
+  }
+
+  public applyTrainingConfig(cfg: TrainingConfig): void {
+    this.maxGunAmmo = cfg.gunAmmo;
+    this.maxAim9xAmmo = cfg.aim9xAmmo;
+    this.maxAim120Ammo = cfg.aim120Ammo;
+    this.maxHarpoonAmmo = cfg.harpoonAmmo;
+    this.maxMk83Ammo = cfg.mk83Ammo;
+    this.maxZuniAmmo = cfg.zuniAmmo;
+    this.maxFlares = cfg.flares;
+    this.trainingInfiniteAmmo = cfg.infiniteAmmo;
+    this.missionFiniteLoadout = false;
+    this.infiniteAmmo = cfg.infiniteAmmo;
+    this.resetOnCat1();
+  }
+
+  public computeDeckServiceSeconds(playerHp: number, engineFire: boolean): number {
+    if (this.infiniteAmmo && playerHp >= 99.9 && !engineFire) {
+      return 3.0;
+    }
+    let sec = 3.0;
+    if (!this.infiniteAmmo) {
+      sec += Math.max(0, this.maxHarpoonAmmo - this.harpoonAmmo) * 1.5;
+      sec += Math.max(0, this.maxAim9xAmmo - this.aim9xAmmo) * 0.7;
+      sec += Math.max(0, this.maxAim120Ammo - this.aim120Ammo) * 0.7;
+      sec += Math.max(0, this.maxMk83Ammo - this.mk83Ammo) * 0.5;
+      sec += Math.max(0, this.maxZuniAmmo - this.zuniAmmo) * 0.15;
+      if (this.flares < this.maxFlares || this.gunAmmo < this.maxGunAmmo) {
+        sec += 1.0;
+      }
+    }
+    if (playerHp <= 50 || engineFire) {
+      sec += 15.0;
+    } else if (playerHp < 100) {
+      sec += 8.0;
+    }
+    return Math.min(30.0, sec);
+  }
+
   public disarmTriggerUntilRelease(): void {
     this.triggerHeld = false;
     this.triggerBlockedFromLaunch = true;
@@ -1137,22 +1295,23 @@ export class WeaponsSystem {
   }
 
   public replenishAll(): void {
-    this.gunAmmo = MAX_GUN_AMMO;
-    this.aim9xAmmo = MAX_AIM9X_AMMO;
-    this.aim120Ammo = MAX_AIM120_AMMO;
-    this.harpoonAmmo = MAX_HARPOON_AMMO;
-    this.mk83Ammo = MAX_MK83_AMMO;
-    this.flares = MAX_FLARES;
+    this.gunAmmo = this.maxGunAmmo;
+    this.aim9xAmmo = this.maxAim9xAmmo;
+    this.aim120Ammo = this.maxAim120Ammo;
+    this.harpoonAmmo = this.maxHarpoonAmmo;
+    this.mk83Ammo = this.maxMk83Ammo;
+    this.zuniAmmo = this.maxZuniAmmo;
+    this.flares = this.maxFlares;
     this.playerHp = 100;
     this.engineFireActive = false;
     this.engineFireSmokeAccum = 0;
   }
 
   private replenishAirToAir(): void {
-    this.gunAmmo = MAX_GUN_AMMO;
-    this.aim9xAmmo = MAX_AIM9X_AMMO;
-    this.aim120Ammo = MAX_AIM120_AMMO;
-    this.flares = MAX_FLARES;
+    this.gunAmmo = this.maxGunAmmo;
+    this.aim9xAmmo = this.maxAim9xAmmo;
+    this.aim120Ammo = this.maxAim120Ammo;
+    this.flares = this.maxFlares;
     this.playerHp = 100;
     this.engineFireActive = false;
     this.engineFireSmokeAccum = 0;
@@ -1273,6 +1432,7 @@ export class WeaponsSystem {
     this.gunTracerCounter = 0;
     this.missileFireCooldown = 0;
     this.bombCooldown = 0;
+    this.zuniRippleTimer = 0;
     this.flareCooldown = 0;
     this.flareBurstRemaining = 0;
     this.flareBurstTimer = 0;
@@ -1310,6 +1470,7 @@ export class WeaponsSystem {
       this.missileBlips[i].enemyKind = null;
     }
     for (let i = 0; i < MAX_BOMBS; i++) this.bombs[i].active = false;
+    for (let i = 0; i < MAX_ZUNIS; i++) this.zunis[i].active = false;
     for (let i = 0; i < MAX_GEYSERS; i++) {
       this.geysers[i].active = false;
       this.geysers[i].column.visible = false;
@@ -1341,6 +1502,8 @@ export class WeaponsSystem {
     this.missileInst.count = 0;
     this.missileGlowInst.count = 0;
     this.bombInst.count = 0;
+    this.zuniBodyInst.count = 0;
+    this.zuniGlowInst.count = 0;
     this.flareInst.count = 0;
     this.debrisInst.count = 0;
     this.flareGlowGeo.setDrawRange(0, 0);
@@ -1510,6 +1673,7 @@ export class WeaponsSystem {
     }
     if (!slot) return;
     slot.active = true;
+    slot.isPlayer = false;
     slot.age = 0;
     slot.life = 2.1;
     slot.damage = damage;
@@ -1669,6 +1833,23 @@ export class WeaponsSystem {
     this.emitSmokePuff(pos, vel, true);
   }
 
+  public spawnVulcanHullSparks(pos: THREE.Vector3, vel: THREE.Vector3): void {
+    for (let i = 0; i < 4; i++) {
+      const sp = this.allocateSparkSlot();
+      if (!sp) break;
+      sp.active = true;
+      sp.age = 0;
+      sp.life = 0.14 + Math.random() * 0.16;
+      sp.pos.copy(pos);
+      sp.vel.set(
+        vel.x * 0.2 + (Math.random() - 0.5) * 90,
+        Math.abs(Math.random() * 65) + 12,
+        vel.z * 0.2 + (Math.random() - 0.5) * 90
+      );
+      sp.size = 1.1 + Math.random() * 1.1;
+    }
+  }
+
   public spawnExplosion(pos: THREE.Vector3, scale = 1.0): void {
     let slot: ExplosionSlot | null = null;
     let oldest = -1;
@@ -1791,7 +1972,7 @@ export class WeaponsSystem {
     this.lastPlayerPhase = playerPhase;
     const tgpActive = cameraMode === 'TGP';
     const isAirborne = playerPhase === 'AIRBORNE';
-    const inf = !this.missionFiniteLoadout && enemyManager.isCombatEnabled();
+    const inf = !this.missionFiniteLoadout && this.trainingInfiniteAmmo;
     this.infiniteAmmo = inf;
 
     // Track evasive break-turn intensity (zero per-frame heap allocations)
@@ -1900,14 +2081,23 @@ export class WeaponsSystem {
           this.firePlayerMissile('AIM-9X', playerPos, playerQuat, playerFwd, playerVel, aimDirWorld, inf);
         } else if (this.weaponMode === 'AIM-120' && this.missileFireCooldown <= 0 && (inf || this.aim120Ammo > 0)) {
           this.firePlayerMissile('AIM-120', playerPos, playerQuat, playerFwd, playerVel, aimDirWorld, inf);
-        } else if (this.weaponMode === 'HARPOON' && this.missileFireCooldown <= 0 && this.harpoonAmmo > 0) {
-          // STRICTLY limited to 4 per sortie even in Bandits ∞ mode!
+        } else if (this.weaponMode === 'HARPOON' && this.missileFireCooldown <= 0 && (inf || this.harpoonAmmo > 0)) {
           this.fireHarpoon(playerPos, playerQuat, playerFwd, playerVel);
-        } else if (this.weaponMode === 'MK-83' && this.bombCooldown <= 0 && this.mk83Ammo > 0) {
-          // STRICTLY limited to 8 per sortie, replenished on carrier trap / [R]
+        } else if (this.weaponMode === 'MK-83' && this.bombCooldown <= 0 && (inf || this.mk83Ammo > 0)) {
           this.fireMk83Bomb(playerPos, playerQuat, playerFwd, playerVel);
         }
       }
+    }
+
+    // LAU-10 ZUNI 127mm Rocket ripple firing (0.14s intervals while holding [Space])
+    if (isAirborne && this.weaponMode === 'ZUNI' && this.triggerHeld && (inf || this.zuniAmmo > 0)) {
+      this.zuniRippleTimer -= dt;
+      while (this.zuniRippleTimer <= 0 && (inf || this.zuniAmmo > 0)) {
+        this.zuniRippleTimer += ZUNI_RIPPLE_INTERVAL_S;
+        this.fireZuniRocket(playerPos, playerQuat, playerFwd, playerVel, inf);
+      }
+    } else {
+      this.zuniRippleTimer = 0;
     }
 
     // 5. Flares & Chaff ([C] 6-flare burst; realistic < 1.5 NM + break-turn coaching)
@@ -1939,12 +2129,13 @@ export class WeaponsSystem {
       }
     }
 
-    // 6. Step tracers, flares, missiles, bombs, engine fire smoke, collisions, explosions, geysers, debris, smoke & sparks
-    this.updateTracers(dt, enemyManager);
+    // 6. Step tracers, flares, missiles, bombs, Zuni rockets, engine fire smoke, collisions, explosions, geysers, debris, smoke & sparks
+    this.updateTracers(dt, enemyManager, fleetManager);
     this.updateEnemyTracers(dt, playerPos, playerPhase);
     this.updateFlares(dt);
     this.updateMissiles(dt, playerPos, playerVel, playerPhase, enemyManager, fleetManager);
     this.updateBombs(dt, fleetManager);
+    this.updateZunis(dt, enemyManager, fleetManager);
 
     // Hit 1 persistent right-engine dark smoke + occasional ember sparks (~20 Hz, zero-alloc)
     if (this.engineFireActive && isAirborne && !this.playerDestroyed) {
@@ -2041,15 +2232,44 @@ export class WeaponsSystem {
       ccipValid = true;
     }
 
+    // 7c. Compute real-time analytical CCIP pipper for LAU-10 ZUNI 127mm rockets
+    let zuniCcipValid = false;
+    if (this.weaponMode === 'ZUNI' && isAirborne) {
+      const py = Math.max(0.5, playerPos.y - 0.5);
+      const v0x = playerVel.x + playerFwd.x * ZUNI_SPEED_ADD;
+      const v0y = playerVel.y + playerFwd.y * ZUNI_SPEED_ADD;
+      const v0z = playerVel.z + playerFwd.z * ZUNI_SPEED_ADD;
+      const disc = v0y * v0y + 2.0 * GRAVITY * py;
+      const tImpact = (v0y + Math.sqrt(Math.max(0, disc))) / GRAVITY;
+      const tEff = tImpact > 0.05 && tImpact <= 10.0 ? tImpact : 2.8;
+      const ix = playerPos.x + v0x * tEff;
+      const iy = tImpact > 0.05 && tImpact <= 10.0 ? 0.2 : Math.max(0.2, py + v0y * tEff - 0.5 * GRAVITY * tEff * tEff);
+      const iz = playerPos.z + v0z * tEff;
+      this.snapshot.zuniCcipTimeOfFlight = tEff;
+      this.snapshot.zuniCcipImpactPos.x = ix;
+      this.snapshot.zuniCcipImpactPos.y = iy;
+      this.snapshot.zuniCcipImpactPos.z = iz;
+      this.snapshot.zuniCcipRangeM = Math.hypot(ix - playerPos.x, iy - playerPos.y, iz - playerPos.z);
+      zuniCcipValid = true;
+    }
+
     // 8. Populate reusable CombatHudSnapshot in-place
     const s = this.snapshot;
     s.weaponMode = this.weaponMode;
     s.gunAmmo = this.gunAmmo;
+    s.maxGunAmmo = this.maxGunAmmo;
     s.aim9xAmmo = this.aim9xAmmo;
+    s.maxAim9xAmmo = this.maxAim9xAmmo;
     s.aim120Ammo = this.aim120Ammo;
+    s.maxAim120Ammo = this.maxAim120Ammo;
     s.harpoonAmmo = this.harpoonAmmo;
+    s.maxHarpoonAmmo = this.maxHarpoonAmmo;
     s.mk83Ammo = this.mk83Ammo;
+    s.maxMk83Ammo = this.maxMk83Ammo;
+    s.zuniAmmo = this.zuniAmmo;
+    s.maxZuniAmmo = this.maxZuniAmmo;
     s.flares = this.flares;
+    s.maxFlares = this.maxFlares;
     s.flareCooldown = this.flareCooldown;
     s.splashCount = enemyManager.getSplashCount();
     s.waveNumber = enemyManager.getWaveNumber();
@@ -2081,6 +2301,7 @@ export class WeaponsSystem {
     s.irSeekerWorldDir.z = aimDirWorld.z;
     s.eegsValid = eegsValid;
     s.ccipValid = ccipValid;
+    s.zuniCcipValid = zuniCcipValid;
     s.nearestThreatIsSam = this.nearestThreatIsSam;
     s.nearestThreatKind = this.nearestThreatKind;
     s.playerBreakingHard = this.playerBreakingHard;
@@ -2185,6 +2406,10 @@ export class WeaponsSystem {
     (this.missileGlowInst.material as THREE.Material).dispose();
     this.bombInst.geometry.dispose();
     (this.bombInst.material as THREE.Material).dispose();
+    this.zuniBodyInst.geometry.dispose();
+    (this.zuniBodyInst.material as THREE.Material).dispose();
+    this.zuniGlowInst.geometry.dispose();
+    (this.zuniGlowInst.material as THREE.Material).dispose();
     this.flareInst.geometry.dispose();
     (this.flareInst.material as THREE.Material).dispose();
     this.debrisInst.geometry.dispose();
@@ -2333,7 +2558,7 @@ export class WeaponsSystem {
     const maxConeDeg = 14.0;
     const coneAxis = cameraMode === 'COCKPIT' ? aimDirWorld : playerFwd;
 
-    if (this.weaponMode === 'HARPOON' || this.weaponMode === 'MK-83') {
+    if (this.weaponMode === 'HARPOON' || this.weaponMode === 'MK-83' || this.weaponMode === 'ZUNI') {
       if (!fleetManager.isFleetEnabled()) {
         this.lockFeedbackText = 'NO TARGET IN RETICLE';
         this.lockFeedbackKind = 'NONE';
@@ -2499,6 +2724,7 @@ export class WeaponsSystem {
       .normalize();
 
     slot.active = true;
+    slot.isPlayer = true;
     slot.age = 0;
     slot.life = 2.2;
     slot.damage = 18;
@@ -2571,9 +2797,11 @@ export class WeaponsSystem {
     playerVel: THREE.Vector3
   ): void {
     const slot = this.allocateMissileSlot();
-    if (!slot || this.harpoonAmmo <= 0) return;
+    if (!slot || (!this.infiniteAmmo && this.harpoonAmmo <= 0)) return;
 
-    this.harpoonAmmo -= 1;
+    if (!this.infiniteAmmo) {
+      this.harpoonAmmo = Math.max(0, this.harpoonAmmo - 1);
+    }
     const side = this.stationToggleHarpoon % 2 === 0 ? -1 : 1;
     this.stationToggleHarpoon += 1;
     this.tmpVecA.set(side * 3.1, 1.35, 0.5).applyQuaternion(playerQuat).add(playerPos);
@@ -2618,7 +2846,9 @@ export class WeaponsSystem {
     }
     if (!slot) return;
 
-    this.mk83Ammo -= 1;
+    if (!this.infiniteAmmo) {
+      this.mk83Ammo = Math.max(0, this.mk83Ammo - 1);
+    }
     const side = this.stationToggleBomb % 2 === 0 ? -1 : 1;
     this.stationToggleBomb += 1;
     this.tmpVecA.set(side * 1.85, -0.5, 0.2).applyQuaternion(playerQuat).add(playerPos);
@@ -2670,8 +2900,65 @@ export class WeaponsSystem {
     slot.smokeAccum = 0;
   }
 
-  private updateTracers(dt: number, enemyManager: EnemyManager): void {
+  private fireZuniRocket(
+    playerPos: THREE.Vector3,
+    playerQuat: THREE.Quaternion,
+    playerFwd: THREE.Vector3,
+    playerVel: THREE.Vector3,
+    infiniteAmmo: boolean
+  ): void {
+    let slot: ZuniSlot | null = null;
+    for (let i = 0; i < MAX_ZUNIS; i++) {
+      if (!this.zunis[i].active) {
+        slot = this.zunis[i];
+        break;
+      }
+    }
+    if (!slot) return;
+
+    if (!infiniteAmmo) {
+      this.zuniAmmo = Math.max(0, this.zuniAmmo - 1);
+    }
+
+    const side = this.stationToggleZuni % 2 === 0 ? -1 : 1;
+    this.stationToggleZuni += 1;
+    this.tmpVecA.set(side * 3.85, 1.35, 1.1).applyQuaternion(playerQuat).add(playerPos);
+
+    // Random ~0.5° dispersion cone around player forward vector (zero heap allocations)
+    this.tmpDir.copy(playerFwd).normalize();
+    if (Math.abs(this.tmpDir.y) < 0.9) {
+      this.tmpVecB.set(0, 1, 0);
+    } else {
+      this.tmpVecB.set(1, 0, 0);
+    }
+    this.tmpVecC.crossVectors(this.tmpDir, this.tmpVecB).normalize();
+    this.tmpVecB.crossVectors(this.tmpVecC, this.tmpDir).normalize();
+    const ang = Math.random() * Math.PI * 2;
+    const rad = Math.tan(Math.random() * ZUNI_DISPERSION_RAD);
+    this.tmpDir
+      .addScaledVector(this.tmpVecC, Math.cos(ang) * rad)
+      .addScaledVector(this.tmpVecB, Math.sin(ang) * rad)
+      .normalize();
+
+    slot.active = true;
+    slot.age = 0;
+    slot.life = 11.0;
+    slot.pos.copy(this.tmpVecA);
+    slot.prevPos.copy(this.tmpVecA);
+    slot.vel.copy(playerVel).addScaledVector(this.tmpDir, ZUNI_SPEED_ADD);
+    slot.dir.copy(slot.vel).normalize();
+    slot.smokeAccum = 0;
+
+    this.callbacks.onZuniLaunch();
+  }
+
+  private updateTracers(
+    dt: number,
+    enemyManager: EnemyManager,
+    fleetManager: EnemyFleetManager
+  ): void {
     const bandits = enemyManager.getBandits();
+    const fleetOn = fleetManager.isFleetEnabled();
     let count = 0;
     this.tmpScale.set(1, 1, 1);
 
@@ -2701,6 +2988,17 @@ export class WeaponsSystem {
         }
       }
       if (hit) continue;
+
+      // M61A2 Vulcan 20mm ship hull strafing damage (1.5 HP/hit + subtle metallic sparks)
+      if (t.isPlayer && fleetOn) {
+        const hitShip = fleetManager.checkHullHit(t.prevPos, t.pos, 1.4, this.tmpHitPt);
+        if (hitShip) {
+          fleetManager.applyDamage(hitShip.id, VULCAN_SHIP_DMG, this.tmpHitPt, false);
+          this.spawnVulcanHullSparks(this.tmpHitPt, hitShip.vel);
+          t.active = false;
+          continue;
+        }
+      }
 
       this.tmpDir.copy(t.vel).normalize();
       this.tmpQuat.setFromUnitVectors(LOCAL_Z_AXIS, this.tmpDir);
@@ -3374,6 +3672,118 @@ export class WeaponsSystem {
     }
   }
 
+  private updateZunis(
+    dt: number,
+    enemyManager: EnemyManager,
+    fleetManager: EnemyFleetManager
+  ): void {
+    const bandits = enemyManager.getBandits();
+    const ships = fleetManager.getShips();
+    const fleetOn = fleetManager.isFleetEnabled();
+    let activeCount = 0;
+    this.tmpScale.set(1, 1, 1);
+
+    for (let i = 0; i < MAX_ZUNIS; i++) {
+      const z = this.zunis[i];
+      if (!z.active) continue;
+      z.age += dt;
+      if (z.age >= z.life) {
+        z.active = false;
+        continue;
+      }
+
+      z.prevPos.copy(z.pos);
+      z.pos.x += z.vel.x * dt;
+      z.pos.y += z.vel.y * dt - 0.5 * GRAVITY * dt * dt;
+      z.pos.z += z.vel.z * dt;
+      z.vel.y -= GRAVITY * dt;
+      if (z.vel.lengthSq() > 1e-4) {
+        z.dir.copy(z.vel).normalize();
+      }
+
+      // White solid-rocket smoke trail during burn
+      if (z.age < 2.2) {
+        z.smokeAccum += dt * 26.0;
+        if (z.smokeAccum >= 1) {
+          z.smokeAccum = Math.min(z.smokeAccum - 1, 0.99);
+          this.emitSmokePuff(z.pos, z.vel, false, 0.55, 3.4, 0.85);
+        }
+      }
+
+      // 1. Direct ship hull OBB hit -> 34 damage
+      if (fleetOn) {
+        const hitShip = fleetManager.checkHullHit(z.prevPos, z.pos, 2.2, this.tmpHitPt);
+        if (hitShip) {
+          fleetManager.applyDamage(hitShip.id, ZUNI_DIRECT_SHIP_DMG, this.tmpHitPt, true);
+          this.spawnExplosion(this.tmpHitPt, 0.78);
+          this.callbacks.onNavalExplosion(this.tmpHitPt, 0.78, false);
+          z.active = false;
+          continue;
+        }
+      }
+
+      // 2. Direct bandit hit -> 45 damage
+      let hitBandit = false;
+      for (let j = 0; j < bandits.length; j++) {
+        const b = bandits[j];
+        if (!b.active) continue;
+        const dSq = this.pointToSegmentDistSq(b.pos, z.prevPos, z.pos, this.tmpHitPt);
+        if (dSq <= 16.0 * 16.0) {
+          enemyManager.applyDamage(b.id, ZUNI_DIRECT_BANDIT_DMG, this.tmpHitPt);
+          this.spawnExplosion(this.tmpHitPt, 0.72);
+          this.callbacks.onNavalExplosion(this.tmpHitPt, 0.65, false);
+          z.active = false;
+          hitBandit = true;
+          break;
+        }
+      }
+      if (hitBandit) continue;
+
+      // 3. Ocean miss -> water geyser + 14 splash damage within 18m of a ship hull OBB
+      if (z.pos.y <= 0.3) {
+        const dy = z.prevPos.y - z.pos.y;
+        const t = dy > 1e-4 ? THREE.MathUtils.clamp((z.prevPos.y - 0.2) / dy, 0, 1) : 1;
+        this.tmpHitPt.lerpVectors(z.prevPos, z.pos, t);
+        this.tmpHitPt.y = 0.2;
+        this.spawnWaterGeyser(this.tmpHitPt, 0.65);
+        this.callbacks.onNavalExplosion(this.tmpHitPt, 0.55, true);
+
+        if (fleetOn) {
+          for (let j = 0; j < ships.length; j++) {
+            const sh = ships[j];
+            if (!sh.active || sh.sinking) continue;
+            const dx = this.tmpHitPt.x - sh.pos.x;
+            const dz = this.tmpHitPt.z - sh.pos.z;
+            const sinH = Math.sin(sh.headingRad);
+            const cosH = Math.cos(sh.headingRad);
+            const localX = dx * cosH + dz * sinH;
+            const localZ = -dx * sinH + dz * cosH;
+            const cx = THREE.MathUtils.clamp(localX, -sh.halfBeam, sh.halfBeam);
+            const cz = THREE.MathUtils.clamp(localZ, -sh.halfLength, sh.halfLength);
+            if (Math.hypot(localX - cx, localZ - cz) <= ZUNI_SPLASH_RADIUS_M) {
+              fleetManager.applyDamage(sh.id, ZUNI_SPLASH_SHIP_DMG, this.tmpHitPt, false);
+            }
+          }
+        }
+        z.active = false;
+        continue;
+      }
+
+      this.tmpQuat.setFromUnitVectors(LOCAL_Z_AXIS, z.dir);
+      this.tmpMat4.compose(z.pos, this.tmpQuat, this.tmpScale);
+      this.zuniBodyInst.setMatrixAt(activeCount, this.tmpMat4);
+      this.zuniGlowInst.setMatrixAt(activeCount, this.tmpMat4);
+      activeCount++;
+    }
+
+    this.zuniBodyInst.count = activeCount;
+    this.zuniGlowInst.count = activeCount;
+    if (activeCount > 0) {
+      this.zuniBodyInst.instanceMatrix.needsUpdate = true;
+      this.zuniGlowInst.instanceMatrix.needsUpdate = true;
+    }
+  }
+
   private updateWaterGeysers(dt: number): void {
     for (let i = 0; i < MAX_GEYSERS; i++) {
       const g = this.geysers[i];
@@ -3711,6 +4121,7 @@ export class WeaponsSystem {
   };
 
   private handleKeyDown = (event: KeyboardEvent): void => {
+    if (!this.inputEnabled) return;
     const target = event.target as HTMLElement | null;
     if (
       target &&
@@ -3720,7 +4131,8 @@ export class WeaponsSystem {
     }
     if (event.metaKey || event.altKey || event.ctrlKey) return;
 
-    if (event.code === 'Tab' || event.code === 'KeyU') {
+    const k = event.key.toLowerCase();
+    if (event.code === 'Tab' || k === 'u') {
       event.preventDefault();
       if (!event.repeat) {
         const idx = WEAPON_ORDER.indexOf(this.weaponMode);
@@ -3742,17 +4154,17 @@ export class WeaponsSystem {
 
     if (event.repeat) return;
 
-    switch (event.code) {
-      case 'KeyT':
+    switch (k) {
+      case 't':
         this.pendingTargetCycle = true;
         break;
-      case 'KeyC':
+      case 'c':
         this.pendingFlareBurst = true;
         break;
-      case 'KeyK':
+      case 'k':
         this.callbacks.onToggleOrSpawnWave();
         break;
-      case 'KeyN':
+      case 'n':
         this.callbacks.onToggleFleet();
         break;
       default:

@@ -100,6 +100,8 @@ export class JetAudio {
   private rwrBeepCooldown = 0.5;
   private startupGraceSec = 0.6;
   private lastMissileLaunchMs = 0;
+  private lastZuniLaunchMs = 0;
+  private lastKillConfirmMs = 0;
   private lastBombDropMs = 0;
   private lastFlarePopMs = 0;
   private lastExplosionMs = 0;
@@ -107,6 +109,7 @@ export class JetAudio {
   private lastCautionChimeMs = 0;
   private lastBulletWhizMs = 0;
   private lastGunHitMs = 0;
+  private activeExplosionNodes = 0;
 
   constructor(audioCore: AudioCore) {
     this.audioCore = audioCore;
@@ -122,6 +125,7 @@ export class JetAudio {
     this.stallBeepCooldown = 0.75;
     this.rwrBeepCooldown = 0.5;
     this.startupGraceSec = 0.45;
+    this.activeExplosionNodes = 0;
 
     const ctx = this.audioCore.getContext();
     if (!this.disposed && this.graphBuilt && ctx && ctx.state === 'running') {
@@ -965,6 +969,85 @@ export class JetAudio {
   }
 
   /**
+   * Punchy solid-rocket ignition whoosh-roar for LAU-10 ZUNI 127mm rockets (60ms debounce for ripple fire).
+   */
+  public playZuniLaunch(): void {
+    const ctx = this.audioCore.getContext();
+    if (
+      this.disposed ||
+      !this.graphBuilt ||
+      !this.busGain ||
+      !ctx ||
+      ctx.state !== 'running' ||
+      this.audioCore.isMuted() ||
+      !this.noiseBuffer
+    ) {
+      return;
+    }
+    const nowMs = performance.now();
+    if (nowMs - this.lastZuniLaunchMs < 60) return;
+    this.lastZuniLaunchMs = nowMs;
+
+    const now = safeTime(ctx);
+    const dest = this.busGain;
+
+    // 1. Crisp ignition punch
+    const thump = ctx.createOscillator();
+    const thumpGain = ctx.createGain();
+    thumpGain.gain.value = 0.0;
+    thump.type = 'triangle';
+    safeSetValue(thump.frequency, safeFreq(160, ctx), now);
+    safeExpRamp(thump.frequency, safeFreq(42, ctx), now + 0.14);
+    safeSetValue(thumpGain.gain, 0.0, now);
+    safeLinearRamp(thumpGain.gain, 0.36, now + 0.005);
+    safeExpRamp(thumpGain.gain, safeExpGain(0.001), now + 0.16);
+    thump.connect(thumpGain);
+    thumpGain.connect(dest);
+    thump.onended = () => {
+      try {
+        thump.disconnect();
+        thumpGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    thump.start(now);
+    thump.stop(now + 0.18);
+
+    // 2. Bandpass noise solid-rocket whoosh
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    src.loop = true;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.Q.value = safeQ(1.1);
+    safeSetValue(filter.frequency, safeFreq(2400, ctx), now);
+    safeExpRamp(filter.frequency, safeFreq(480, ctx), now + 0.42);
+
+    const gain = ctx.createGain();
+    gain.gain.value = 0.0;
+    safeSetValue(gain.gain, 0.0, now);
+    safeLinearRamp(gain.gain, 0.38, now + 0.015);
+    safeExpRamp(gain.gain, safeExpGain(0.001), now + 0.44);
+
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(dest);
+    src.onended = () => {
+      try {
+        src.disconnect();
+        filter.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    src.start(now);
+    src.stop(now + 0.46);
+  }
+
+  /**
    * Low-pitched heavy pylon ejector-rack clunk + brief descending aerodynamic bomb whistle for MK-83 release.
    */
   public playBombRelease(): void {
@@ -1047,6 +1130,40 @@ export class JetAudio {
   /**
    * Distant/close heavy naval detonation boom with optional ocean water-geyser cascade layer.
    */
+  /**
+   * Unified speed-of-sound explosion acoustic model:
+   * - Exact propagation delay: d / 343.0 m/s
+   * - Hard cutoff at 9,500 m (silently skips distant hits)
+   * - 3-tier distance lowpass muffling & gain fade
+   */
+  private computeExplosionAcoustics(
+    distM: number
+  ): { delaySec: number; lpHz: number; gain: number; crackGain: number } | null {
+    if (!Number.isFinite(distM) || distM > 9500) return null;
+    const delaySec = Math.max(0, distM) / 343.0;
+    let lpHz: number;
+    let gain: number;
+    let crackGain: number;
+    if (distM < 300) {
+      const t = Math.max(0, distM) / 300;
+      lpHz = 4900 + (4200 - 4900) * t;
+      gain = 1.0 + (0.85 - 1.0) * t;
+      crackGain = 0.85 + (0.45 - 0.85) * t;
+    } else if (distM < 3000) {
+      const t = (distM - 300) / 2700;
+      lpHz = 1800 + (900 - 1800) * t;
+      gain = 0.76 + (0.28 - 0.76) * Math.pow(t, 0.85);
+      crackGain = 0.28 * (1 - t);
+    } else {
+      const t = (distM - 3000) / 6500;
+      lpHz = 500 + (220 - 500) * t;
+      gain = 0.26 * (1 - Math.pow(t, 1.15));
+      crackGain = 0;
+    }
+    if (gain <= 0.004) return null;
+    return { delaySec, lpHz, gain, crackGain };
+  }
+
   public playNavalExplosion(
     sourceWorldPos: THREE.Vector3,
     listenerWorldPos: THREE.Vector3,
@@ -1067,16 +1184,21 @@ export class JetAudio {
     }
 
     const dist = safeFinite(sourceWorldPos.distanceTo(listenerWorldPos), 99999);
-    if (dist > 18000) return;
+    const ac = this.computeExplosionAcoustics(dist);
+    if (!ac) return;
+
+    if (this.activeExplosionNodes >= 10) return;
+    const nowMs = performance.now();
+    if (this.activeExplosionNodes >= 5 && nowMs - this.lastExplosionMs < 35) return;
+    this.lastExplosionMs = nowMs;
 
     const cleanIntensity = Math.max(0, Math.min(1.6, safeFinite(intensity, 1.2)));
-    const distAtten = Math.min(1.0, 480 / Math.max(480, dist));
-    const eff = safeGain(cleanIntensity * distAtten, 1.35);
-    if (eff < 0.02) return;
+    const eff = safeGain(cleanIntensity * ac.gain, 1.35);
+    if (eff < 0.008) return;
 
-    const delaySec = dist < 55 ? 0 : Math.min(5.2, (dist - 55) / 340.29);
-    const t0 = safeTime(ctx, delaySec);
+    const t0 = safeTime(ctx, ac.delaySec);
     const dest = this.busGain;
+    this.activeExplosionNodes += 1;
 
     // 1. Deep heavy maritime sub boom (68 -> 16 Hz)
     const sub = ctx.createOscillator();
@@ -1101,17 +1223,17 @@ export class JetAudio {
     sub.start(t0);
     sub.stop(t0 + 1.12);
 
-    // 2. Heavy filtered blast roar over 2.3s
+    // 2. Heavy distance-muffled blast roar over 2.3s
     const src = ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
     src.loop = true;
 
     const lp = ctx.createBiquadFilter();
     lp.type = 'lowpass';
-    const startHz = safeFreq(Math.max(260, 1850 * distAtten), ctx);
+    const startHz = safeFreq(ac.lpHz, ctx);
     lp.frequency.value = startHz;
     safeSetValue(lp.frequency, startHz, t0);
-    safeExpRamp(lp.frequency, safeFreq(58, ctx), t0 + 2.25);
+    safeExpRamp(lp.frequency, safeFreq(Math.max(48, ac.lpHz * 0.16), ctx), t0 + 2.25);
 
     const nGain = ctx.createGain();
     nGain.gain.value = 0.0;
@@ -1123,6 +1245,7 @@ export class JetAudio {
     lp.connect(nGain);
     nGain.connect(dest);
     src.onended = () => {
+      this.activeExplosionNodes = Math.max(0, this.activeExplosionNodes - 1);
       try {
         src.disconnect();
         lp.disconnect();
@@ -1268,19 +1391,21 @@ export class JetAudio {
     }
 
     const dist = safeFinite(sourceWorldPos.distanceTo(listenerWorldPos), 99999);
-    if (dist > 14000) return;
+    const ac = this.computeExplosionAcoustics(dist);
+    if (!ac) return;
 
     const cleanIntensity = Math.max(0, Math.min(1.5, safeFinite(intensity, 1.0)));
+    if (this.activeExplosionNodes >= 10) return;
     const nowMs = performance.now();
-    if (cleanIntensity < 1.2 && nowMs - this.lastExplosionMs < 120) return;
+    if (cleanIntensity < 1.2 && this.activeExplosionNodes >= 5 && nowMs - this.lastExplosionMs < 35) return;
     this.lastExplosionMs = nowMs;
-    const distAtten = Math.min(1.0, 320 / Math.max(320, dist));
-    const eff = safeGain(cleanIntensity * distAtten, 1.3);
-    if (eff < 0.025) return;
 
-    const delaySec = dist < 55 ? 0 : Math.min(4.8, (dist - 55) / 340.29);
-    const t0 = safeTime(ctx, delaySec);
+    const eff = safeGain(cleanIntensity * ac.gain, 1.3);
+    if (eff < 0.008) return;
+
+    const t0 = safeTime(ctx, ac.delaySec);
     const dest = this.busGain;
+    this.activeExplosionNodes += 1;
 
     // 1. Sub-bass detonation drop (96 -> 20 Hz)
     const sub = ctx.createOscillator();
@@ -1305,17 +1430,17 @@ export class JetAudio {
     sub.start(t0);
     sub.stop(t0 + 0.62);
 
-    // 2. Filtered blast roar cracking down over 1.7s
+    // 2. Distance-muffled blast roar cracking down over 1.7s
     const src = ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
     src.loop = true;
 
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    const startHz = safeFreq(Math.max(360, 2600 * distAtten), ctx);
+    const startHz = safeFreq(ac.lpHz, ctx);
     filter.frequency.value = startHz;
     safeSetValue(filter.frequency, startHz, t0);
-    safeExpRamp(filter.frequency, safeFreq(75, ctx), t0 + 1.68);
+    safeExpRamp(filter.frequency, safeFreq(Math.max(55, ac.lpHz * 0.16), ctx), t0 + 1.68);
 
     const nGain = ctx.createGain();
     nGain.gain.value = 0.0;
@@ -1327,6 +1452,7 @@ export class JetAudio {
     filter.connect(nGain);
     nGain.connect(dest);
     src.onended = () => {
+      this.activeExplosionNodes = Math.max(0, this.activeExplosionNodes - 1);
       try {
         src.disconnect();
         filter.disconnect();
@@ -1337,6 +1463,135 @@ export class JetAudio {
     };
     src.start(t0);
     src.stop(t0 + 1.76);
+  }
+
+  /**
+   * Short, understated tactical kill confirmation cue (~110ms double-tick chime, zero UI popup).
+   */
+  public playKillConfirm(): void {
+    const ctx = this.audioCore.getContext();
+    if (
+      this.disposed ||
+      !this.graphBuilt ||
+      !this.busGain ||
+      !ctx ||
+      ctx.state !== 'running' ||
+      this.audioCore.isMuted()
+    ) {
+      return;
+    }
+    const nowMs = performance.now();
+    if (nowMs - this.lastKillConfirmMs < 120) return;
+    this.lastKillConfirmMs = nowMs;
+
+    const now = safeTime(ctx);
+    const dest = this.busGain;
+    const notes: { freq: number; offset: number; dur: number; peak: number }[] = [
+      { freq: 880.0, offset: 0.0, dur: 0.038, peak: 0.085 },
+      { freq: 1174.66, offset: 0.056, dur: 0.052, peak: 0.095 },
+    ];
+    for (let i = 0; i < notes.length; i++) {
+      const n = notes[i];
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = safeFreq(n.freq, ctx);
+      const t0 = now + n.offset;
+      gain.gain.value = 0.0;
+      safeSetValue(gain.gain, 0.0, t0);
+      safeLinearRamp(gain.gain, n.peak, t0 + 0.003);
+      safeExpRamp(gain.gain, safeExpGain(0.0005), t0 + n.dur);
+      osc.connect(gain);
+      gain.connect(dest);
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+          gain.disconnect();
+        } catch {
+          // Ignore
+        }
+      };
+      osc.start(t0);
+      osc.stop(t0 + n.dur + 0.01);
+    }
+  }
+
+  /**
+   * GTA-style deep cinematic bass drop & dark muted brass/pad swell on player destruction.
+   */
+  public playDestructionFailSting(): void {
+    const ctx = this.audioCore.getContext();
+    const master = this.audioCore.getMasterBus();
+    if (this.disposed || !ctx || !master || ctx.state !== 'running' || this.audioCore.isMuted()) {
+      return;
+    }
+
+    const now = safeTime(ctx);
+
+    // 1. Deep sub-bass drop (72 -> 32 Hz over 1.9s)
+    const sub = ctx.createOscillator();
+    const subLp = ctx.createBiquadFilter();
+    const subGain = ctx.createGain();
+    sub.type = 'triangle';
+    subLp.type = 'lowpass';
+    subLp.frequency.value = safeFreq(180, ctx);
+    safeSetValue(sub.frequency, safeFreq(72, ctx), now);
+    safeExpRamp(sub.frequency, safeFreq(32, ctx), now + 1.9);
+    subGain.gain.value = 0.0;
+    safeSetValue(subGain.gain, 0.0, now);
+    safeLinearRamp(subGain.gain, 0.45, now + 0.025);
+    safeExpRamp(subGain.gain, safeExpGain(0.001), now + 2.35);
+    sub.connect(subLp);
+    subLp.connect(subGain);
+    subGain.connect(master);
+    sub.onended = () => {
+      try {
+        sub.disconnect();
+        subLp.disconnect();
+        subGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    sub.start(now);
+    sub.stop(now + 2.4);
+
+    // 2. Dark muted minor-second brass/pad chord (110 + 116.5 Hz)
+    const padLp = ctx.createBiquadFilter();
+    padLp.type = 'lowpass';
+    padLp.frequency.value = safeFreq(420, ctx);
+    safeSetValue(padLp.frequency, safeFreq(420, ctx), now);
+    safeExpRamp(padLp.frequency, safeFreq(140, ctx), now + 2.4);
+
+    const padGain = ctx.createGain();
+    padGain.gain.value = 0.0;
+    safeSetValue(padGain.gain, 0.0, now);
+    safeLinearRamp(padGain.gain, 0.14, now + 0.25);
+    safeExpRamp(padGain.gain, safeExpGain(0.0005), now + 2.6);
+
+    padLp.connect(padGain);
+    padGain.connect(master);
+
+    const freqs = [110.0, 116.54];
+    for (let i = 0; i < freqs.length; i++) {
+      const osc = ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.value = safeFreq(freqs[i], ctx);
+      osc.connect(padLp);
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+          if (i === freqs.length - 1) {
+            padLp.disconnect();
+            padGain.disconnect();
+          }
+        } catch {
+          // Ignore
+        }
+      };
+      osc.start(now);
+      osc.stop(now + 2.65);
+    }
   }
 
   /**

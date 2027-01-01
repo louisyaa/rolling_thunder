@@ -45,7 +45,7 @@ const OP_SUFFIXES = [
 
 const DAY_WEATHERS: WeatherPreset[] = ['NOON', 'GOLDEN', 'DAWN', 'STORM'];
 const CAP_WEATHERS: WeatherPreset[] = ['NOON', 'GOLDEN', 'DAWN', 'STORM', 'NIGHT'];
-const NIGHT_WEATHERS: WeatherPreset[] = ['NIGHT', 'N-STORM'];
+const NIGHT_WEATHERS: WeatherPreset[] = ['NIGHT', 'N-CLOUD', 'N-STORM'];
 const ALL_SEAS: SeaState[] = ['CALM', 'MOD', 'ROUGH'];
 const ROUGH_SEAS: SeaState[] = ['MOD', 'ROUGH'];
 

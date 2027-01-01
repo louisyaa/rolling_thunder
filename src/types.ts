@@ -1,4 +1,4 @@
-export type WeatherPreset = 'NOON' | 'GOLDEN' | 'DAWN' | 'STORM' | 'NIGHT' | 'N-STORM';
+export type WeatherPreset = 'NOON' | 'GOLDEN' | 'DAWN' | 'STORM' | 'NIGHT' | 'N-CLOUD' | 'N-STORM';
 
 export type SeaState = 'CALM' | 'MOD' | 'ROUGH';
 
@@ -77,9 +77,33 @@ export interface FlightStateSnapshot {
   rollInput: number;
   yawInput: number;
   attitudeHold: boolean;
+  aclsInRange: boolean;
+  aclsGearHookOk: boolean;
+  aclsSpeedOk: boolean;
+  aclsAltOk: boolean;
+  aclsCorridorOk: boolean;
+  aclsReady: boolean;
+  aclsEngaged: boolean;
+  deckServiceActive: boolean;
+  deckServiceTimer: number;
+  deckServiceDuration: number;
 }
 
-export type WeaponMode = 'GUN' | 'AIM-9X' | 'AIM-120' | 'HARPOON' | 'MK-83';
+export type TrainingStartMode = 'CAT1' | 'AIRBORNE';
+
+export interface TrainingConfig {
+  startMode: TrainingStartMode;
+  gunAmmo: number;        // 0 | 578 (default 578)
+  aim9xAmmo: number;      // 0..8 (default 4)
+  aim120Ammo: number;     // 0..8 (default 4)
+  harpoonAmmo: number;    // 0..6 (default 4)
+  mk83Ammo: number;       // 0..12 (default 8)
+  zuniAmmo: number;       // 0 | 8 | 16 | 32 (default 16)
+  flares: number;         // 48 | 96 | 144 (default 96)
+  infiniteAmmo: boolean;  // default false
+}
+
+export type WeaponMode = 'GUN' | 'AIM-9X' | 'AIM-120' | 'HARPOON' | 'MK-83' | 'ZUNI';
 
 export type ShipClass = 'DDG' | 'FFG' | 'CARGO';
 
@@ -157,6 +181,8 @@ export interface CombatHudSnapshot {
   maxHarpoonAmmo: number;
   mk83Ammo: number;
   maxMk83Ammo: number;
+  zuniAmmo: number;
+  maxZuniAmmo: number;
   flares: number;
   maxFlares: number;
   flareCooldown: number;
@@ -207,6 +233,10 @@ export interface CombatHudSnapshot {
   ccipImpactPos: Vec3Like;
   ccipTimeOfFlight: number;
   ccipRangeM: number;
+  zuniCcipValid: boolean;
+  zuniCcipImpactPos: Vec3Like;
+  zuniCcipTimeOfFlight: number;
+  zuniCcipRangeM: number;
   irSeekerActive: boolean;
   irSeekerLocked: boolean;
   irGimbalLimited: boolean;
@@ -372,6 +402,9 @@ export interface TelemetrySnapshot {
   };
   mission?: MissionSnapshot;
   wingmanOrder?: WingmanOrder;
+  menuOpen?: boolean;
+  sessionStarted?: boolean;
+  trainingConfig?: TrainingConfig;
 }
 
 export const STORAGE_KEYS = {
