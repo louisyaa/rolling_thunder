@@ -1388,12 +1388,13 @@ export class WeaponsSystem {
   }
 
   public setCombatMode(enabled: boolean): void {
-    this.infiniteAmmo = enabled;
+    const inf = !this.missionFiniteLoadout && enabled;
+    this.infiniteAmmo = inf;
     this.snapshot.combatEnabled = enabled;
-    this.snapshot.infiniteAmmo = enabled;
-    if (enabled) {
+    this.snapshot.infiniteAmmo = inf;
+    if (inf) {
       this.replenishAirToAir();
-    } else {
+    } else if (!enabled) {
       this.clearEnemyMissiles('ENEMY');
       this.clearEnemyTracers('BANDIT');
       this.lockedBanditId = null;

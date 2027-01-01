@@ -1151,7 +1151,7 @@ export class FlightHud {
       ctx.fillText('NO TARGET DESIGNATED', rx + 4, ry + 14);
       ctx.font = this.getFont(600, 9.5);
       ctx.fillText('SLEW ONTO TARGET + [T] LOCK', rx + 4, ry + 36);
-      ctx.fillText('HOLD [T] TO UNLOCK TRACK', rx + 4, ry + 52);
+      ctx.fillText('PRESS [T] TO UNLOCK TRACK', rx + 4, ry + 52);
     }
 
     if (combat) {

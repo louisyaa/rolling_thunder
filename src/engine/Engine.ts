@@ -810,8 +810,17 @@ export class Engine {
    */
   public recenterFreeLook(instant = false): void {
     if (this.cameraMode === 'TGP') {
-      this.tgpManualSlew = false;
-      this.prevTgpTargetKey = -999;
+      const cs = this.weaponsSystem.getSnapshot();
+      const hasLock = cs.lockedShipId !== null || cs.lockedBanditId !== null;
+      if (hasLock) {
+        this.tgpManualSlew = false;
+        this.prevTgpTargetKey = -999;
+      } else {
+        this.flightPhysics.getForwardVector(this.tmpFwd);
+        this.tgpYawWorld = Math.atan2(this.tmpFwd.x, -this.tmpFwd.z);
+        this.tgpPitchWorld = this.flightPhysics.getSnapshot().onDeck ? -0.04 : -0.14;
+        this.tgpManualSlew = true;
+      }
       return;
     }
     // Wrap lookYaw into [-PI, PI] before recentering so full 360° orbits take the shortest path back
@@ -825,7 +834,7 @@ export class Engine {
   }
 
   /**
-   * Toggles Pointer-Lock continuous head-look ([V]) in Cockpit [1] and Chase [2] views.
+   * Toggles Pointer-Lock continuous head-look ([P]) in Cockpit [1] and Chase [2] views.
    */
   public togglePointerLock(): void {
     if (this.cameraMode !== 'COCKPIT' && this.cameraMode !== 'CHASE') {

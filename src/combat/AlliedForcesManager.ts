@@ -839,8 +839,9 @@ export class AlliedForcesManager {
     this.viperRoot.position.copy(this.viperPos);
     this.orientViper();
 
-    // Update afterburner cone in vfxGroup matching viper world transform
-    this.viperAbMesh.position.copy(this.viperPos);
+    // Update afterburner cone in vfxGroup anchored at exhaust nozzles
+    this.tmpLocalNav.set(0, 0, 8.2).applyQuaternion(this.viperRoot.quaternion).add(this.viperPos);
+    this.viperAbMesh.position.copy(this.tmpLocalNav);
     this.viperAbMesh.quaternion.copy(this.viperRoot.quaternion);
     const flick = 0.9 + 0.14 * Math.sin(elapsed * 42);
     const abLen = (2.4 + this.viperThrottleVisual * 4.8) * flick;
@@ -1215,7 +1216,7 @@ export class AlliedForcesManager {
     for (const side of [-1, 1]) {
       const cone = new THREE.CylinderGeometry(0.06, 0.34, 1.0, 10, 1, true);
       cone.rotateX(Math.PI / 2);
-      cone.translate(side * 0.84, -0.22, 8.35);
+      cone.translate(side * 0.84, -0.22, 0.5);
       parts.push({ geo: cone, color: 0xffffff });
     }
     return mergeColoredGeometries(parts);
