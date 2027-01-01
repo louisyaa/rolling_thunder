@@ -161,6 +161,8 @@ export class Atmosphere {
   private currentPreset: WeatherPreset = 'NOON';
   private baseBgIntensity = 0.92;
   private baseEnvIntensity = 0.78;
+  private baseFogDensity = 0.00005;
+  private flirMode = false;
 
   // Clear NIGHT starfield dome + moon disc
   private readonly nightSkyGroup = new THREE.Group();
@@ -307,6 +309,11 @@ export class Atmosphere {
     }
   }
 
+  public setFlirMode(active: boolean): void {
+    this.flirMode = active;
+    this.fog.density = active ? this.baseFogDensity * 0.25 : this.baseFogDensity;
+  }
+
   public setPreset(preset: WeatherPreset): void {
     this.currentPreset = preset;
     const cfg = PRESET_CONFIGS[preset];
@@ -334,8 +341,9 @@ export class Atmosphere {
     this.hemiLight.groundColor.setHex(cfg.hemiGroundColor);
     this.hemiLight.intensity = cfg.hemiIntensity;
 
+    this.baseFogDensity = cfg.fogDensity;
     this.fog.color.setHex(cfg.fogColor);
-    this.fog.density = cfg.fogDensity;
+    this.fog.density = this.flirMode ? cfg.fogDensity * 0.25 : cfg.fogDensity;
 
     // Show crisp starfield & moon strictly in clear NIGHT mode
     this.nightSkyGroup.visible = preset === 'NIGHT';
@@ -409,7 +417,7 @@ export class Atmosphere {
 
       for (const mat of this.rainMaterials) {
         mat.uniforms['uTime'].value = elapsed;
-        mat.uniforms['uOpacity'].value = this.rainOpacity;
+        mat.uniforms['uOpacity'].value = this.rainOpacity * (this.flirMode ? 0.28 : 1.0);
         mat.uniforms['uFlash'].value = this.lightningFlashEnergy;
         mat.uniforms['uNight'].value = isNightStorm ? 1.0 : 0.0;
         mat.uniforms['uDeckGlow'].value = deckGlow;

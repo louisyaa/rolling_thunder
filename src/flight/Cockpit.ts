@@ -1735,7 +1735,7 @@ export class Cockpit {
         ctx.restore();
       }
 
-      // Plot hostile naval surface ships as distinct orange square contacts (DDG / FFG / CRG)
+      // Plot hostile naval surface ships with priority colors & distinct shapes (DDG / FFG / CRG)
       if (combat.fleetEnabled) {
         for (let i = 0; i < combat.ships.length; i++) {
           const sh = combat.ships[i];
@@ -1750,22 +1750,29 @@ export class Cockpit {
           const px = clampS ? (rx / rLen) * (outerR - 14) : rx;
           const py = clampS ? (ry / rLen) * (outerR - 14) : ry;
 
+          const pCol =
+            sh.shipClass === 'DDG'
+              ? '#ff4d4d'
+              : sh.shipClass === 'FFG'
+                ? '#ff9e2c'
+                : '#ffd166';
+
           ctx.save();
           ctx.translate(px, py);
 
           if (sh.locked) {
             ctx.save();
             ctx.rotate(hdgRad);
-            ctx.strokeStyle = '#ff9e2c';
+            ctx.strokeStyle = pCol;
             ctx.lineWidth = 2.2;
-            ctx.strokeRect(-10, -10, 20, 20);
+            ctx.strokeRect(-11, -11, 22, 22);
             ctx.restore();
           }
 
           // Heading vector stub
           ctx.save();
           ctx.rotate(THREE.MathUtils.degToRad(sh.headingDeg));
-          ctx.strokeStyle = '#ff9e2c';
+          ctx.strokeStyle = pCol;
           ctx.lineWidth = 1.8;
           ctx.beginPath();
           ctx.moveTo(0, -5);
@@ -1773,21 +1780,42 @@ export class Cockpit {
           ctx.stroke();
           ctx.restore();
 
-          // Distinct orange surface square (11x11 px)
+          // Distinct class marker shape (upright)
           ctx.save();
           ctx.rotate(hdgRad);
-          ctx.fillStyle = sh.crippled ? '#ff5a24' : '#ff9e2c';
-          ctx.fillRect(-5.5, -5.5, 11, 11);
-          ctx.strokeStyle = '#ffd166';
-          ctx.lineWidth = 1.2;
-          ctx.strokeRect(-5.5, -5.5, 11, 11);
+          ctx.fillStyle = pCol;
+          ctx.strokeStyle = pCol;
+          ctx.lineWidth = 1.6;
+          if (sh.shipClass === 'DDG') {
+            // Priority 1: crimson diamond-square
+            ctx.strokeRect(-5.5, -5.5, 11, 11);
+            ctx.beginPath();
+            ctx.moveTo(0, -5.5);
+            ctx.lineTo(5.5, 0);
+            ctx.lineTo(0, 5.5);
+            ctx.lineTo(-5.5, 0);
+            ctx.closePath();
+            ctx.fill();
+          } else if (sh.shipClass === 'FFG') {
+            // Priority 2: orange square
+            ctx.fillRect(-5.5, -5.5, 11, 11);
+            ctx.strokeStyle = '#ffd166';
+            ctx.lineWidth = 1.1;
+            ctx.strokeRect(-5.5, -5.5, 11, 11);
+          } else {
+            // Priority 3: amber-yellow horizontal rectangle
+            ctx.fillRect(-7, -4, 14, 8);
+            ctx.strokeStyle = '#fef3c7';
+            ctx.lineWidth = 1.0;
+            ctx.strokeRect(-7, -4, 14, 8);
+          }
 
           // Upright ship code label (DDG / FFG / CRG)
-          ctx.fillStyle = '#ff9e2c';
+          ctx.fillStyle = pCol;
           ctx.font = MFD_FONTS.b14;
           ctx.textAlign = 'left';
           ctx.textBaseline = 'middle';
-          ctx.fillText(sh.code, 10, 0);
+          ctx.fillText(sh.code, 11, 0);
           ctx.restore();
 
           ctx.restore();

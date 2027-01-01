@@ -88,7 +88,7 @@ export interface CarrierSeaMotion {
 }
 
 /**
- * Official Three.js Water ocean surface (20,000m x 20,000m) with deep maritime
+ * Official Three.js Water ocean surface (80,000m x 80,000m) with deep maritime
  * preset calibration, sea-state synchronized wave scale/speed, and carrier wake foam.
  */
 export class Ocean {
@@ -105,7 +105,7 @@ export class Ocean {
   private reflectionSavedVis: boolean[] = [];
 
   constructor(sunDirection: THREE.Vector3) {
-    const waterGeometry = new THREE.PlaneGeometry(20000, 20000);
+    const waterGeometry = new THREE.PlaneGeometry(80000, 80000);
 
     const textureLoader = new THREE.TextureLoader();
     const waterNormals = textureLoader.load('/textures/waternormals.jpg');
@@ -177,7 +177,7 @@ export class Ocean {
   }
 
   /**
-   * Smoothly recenters the 20,000m x 20,000m Three.js Water plane on the player's XZ position.
+   * Smoothly recenters the 80,000m x 80,000m Three.js Water plane on the player's XZ position.
    * Three.js Water evaluates wave normals in worldPosition.xz space, so recentering preserves
    * 100% seamless wave/UV continuity while the carrier stern wake stays anchored at world origin.
    */

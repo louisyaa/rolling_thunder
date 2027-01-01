@@ -170,6 +170,7 @@ const HARPOON_COOLDOWN_S = 0.6;
 const BOMB_COOLDOWN_S = 0.35;
 const FLARE_COOLDOWN_COMBAT_S = 0.6;
 const FLARE_COOLDOWN_FREE_S = 1.2;
+const CM_EFFECTIVE_RANGE_M = 2778; // Exact 1.5 NM countermeasure window
 
 const VULCAN_MUZZLE_VEL = 1050;
 const ENEMY_CANNON_MUZZLE_VEL = 980;
@@ -211,10 +212,21 @@ export class WeaponsSystem {
   private playerDestroyed = false;
   private damageFlashTimer = 0;
 
+  // Player kinematic evasion state (zero per-frame allocations)
+  private prevPlayerRollDeg = 0;
+  private readonly prevPlayerVel = new THREE.Vector3();
+  private hasPrevPlayerKinematics = false;
+  private readonly playerWorldAccel = new THREE.Vector3();
+  private playerRollRateDegS = 0;
+  private playerBreakingHard = false;
+  private playerModEvading = false;
+  private evadeGraceTimer = 0;
+  private nearestThreatIsSam = false;
+
   // Naval tactical notice banner
   private navalNoticeText: string | null = null;
   private navalNoticeTimer = 0;
-  private navalNoticeKind: 'INFO' | 'INTERCEPT' | 'SUNK' | 'ALERT' = 'INFO';
+  private navalNoticeKind: 'INFO' | 'INTERCEPT' | 'SUNK' | 'ALERT' | 'SUCCESS' = 'INFO';
 
   // Input / trigger gating
   private lastPlayerPhase: FlightPhase = 'DECK_READY';
@@ -353,6 +365,7 @@ export class WeaponsSystem {
     fleetEnabled: false,
     aliveShips: 0,
     shipsSunkCount: 0,
+    fleetRespawnTimer: 0,
     infiniteAmmo: false,
     waveBannerText: null,
     waveBannerTimer: 0,
@@ -384,6 +397,10 @@ export class WeaponsSystem {
     lockedShipDistanceNm: 0,
     lockedShipInRange: false,
     shipShootCue: false,
+    lockedShipHpPct: 100,
+    lockedShipCrippled: false,
+    lockedShipThreatLabel: null,
+    lockedShipPriority: 0,
     ccipValid: false,
     ccipImpactPos: { x: 0, y: 0, z: 0 },
     ccipTimeOfFlight: 0,
@@ -397,6 +414,8 @@ export class WeaponsSystem {
     missileWarning: false,
     nearestThreatDistM: 99999,
     nearestThreatPos: { x: 0, y: 0, z: 0 },
+    nearestThreatIsSam: false,
+    playerBreakingHard: false,
     rwrLockedByEnemy: false,
     bandits: [],
     ships: [],
@@ -1224,6 +1243,12 @@ export class WeaponsSystem {
     this.lockedShipId = null;
     this.navalNoticeText = null;
     this.navalNoticeTimer = 0;
+    this.hasPrevPlayerKinematics = false;
+    this.playerRollRateDegS = 0;
+    this.playerBreakingHard = false;
+    this.playerModEvading = false;
+    this.evadeGraceTimer = 0;
+    this.nearestThreatIsSam = false;
     this.irSeekerLocked = false;
     this.irGimbalLimited = false;
     this.activeEnemyMissileCount = 0;
@@ -1357,7 +1382,7 @@ export class WeaponsSystem {
 
   public setNavalNotice(
     text: string,
-    kind: 'INFO' | 'INTERCEPT' | 'SUNK' | 'ALERT',
+    kind: 'INFO' | 'INTERCEPT' | 'SUNK' | 'ALERT' | 'SUCCESS',
     duration = 3.2
   ): void {
     this.navalNoticeText = text;
@@ -1473,13 +1498,13 @@ export class WeaponsSystem {
     slot.friendly = false;
     slot.kind = 'SAM';
     slot.age = 0;
-    slot.maxLife = 24;
+    slot.maxLife = 34;
     slot.pos.copy(origin);
     slot.prevPos.copy(origin);
     slot.vel.copy(vel);
     slot.dir.copy(dir).normalize();
     slot.speed = Math.max(vel.length(), 220);
-    slot.maxSpeed = 880;
+    slot.maxSpeed = 920;
     slot.maxG = 16;
     slot.targetBanditId = null;
     slot.targetShipId = null;
@@ -1487,7 +1512,7 @@ export class WeaponsSystem {
     slot.spoofFlareIdx = -1;
     slot.checkedFlareMask = 0;
     slot.smokeAccum = 0;
-    this.setNavalNotice('SAM LAUNCH — DROP <40M OR FLARES [C]', 'ALERT', 3.4);
+    this.setNavalNotice('SAM LAUNCH — HOLD FLARES UNTIL < 1.5 NM', 'ALERT', 3.4);
   }
 
   public spawnHitSparks(pos: THREE.Vector3, vel: THREE.Vector3): void {
@@ -1619,12 +1644,45 @@ export class WeaponsSystem {
     enemyManager: EnemyManager,
     fleetManager: EnemyFleetManager,
     rightEngineWorldPos: THREE.Vector3,
-    carrierDeckY: number
+    carrierDeckY: number,
+    playerGLoad = 1.0,
+    playerRollDeg = 0,
+    tgpActive = false
   ): void {
     this.lastPlayerPhase = playerPhase;
     const isAirborne = playerPhase === 'AIRBORNE';
     const inf = enemyManager.isCombatEnabled();
     this.infiniteAmmo = inf;
+
+    // Track evasive break-turn intensity (zero per-frame heap allocations)
+    if (this.hasPrevPlayerKinematics) {
+      let dRoll = playerRollDeg - this.prevPlayerRollDeg;
+      if (dRoll > 180) dRoll -= 360;
+      else if (dRoll < -180) dRoll += 360;
+      this.playerRollRateDegS = Math.abs(dRoll) / Math.max(dt, 0.004);
+      this.playerWorldAccel.subVectors(playerVel, this.prevPlayerVel).divideScalar(Math.max(dt, 0.004));
+    } else {
+      this.playerRollRateDegS = 0;
+      this.playerWorldAccel.set(0, 0, 0);
+      this.hasPrevPlayerKinematics = true;
+    }
+    this.prevPlayerRollDeg = playerRollDeg;
+    this.prevPlayerVel.copy(playerVel);
+
+    const absG = Math.abs(playerGLoad);
+    const hardNow =
+      absG >= 2.6 ||
+      this.playerRollRateDegS >= 58 ||
+      (Math.abs(playerRollDeg) >= 52 && absG >= 2.2);
+    const modNow =
+      absG >= 2.2 || this.playerRollRateDegS >= 36 || Math.abs(playerRollDeg) >= 38;
+    if (hardNow) {
+      this.evadeGraceTimer = 0.65;
+    } else {
+      this.evadeGraceTimer = Math.max(0, this.evadeGraceTimer - dt);
+    }
+    this.playerBreakingHard = hardNow || this.evadeGraceTimer > 0;
+    this.playerModEvading = this.playerBreakingHard || modNow;
 
     if (this.missileFireCooldown > 0) this.missileFireCooldown = Math.max(0, this.missileFireCooldown - dt);
     if (this.bombCooldown > 0) this.bombCooldown = Math.max(0, this.bombCooldown - dt);
@@ -1637,19 +1695,30 @@ export class WeaponsSystem {
       }
     }
 
-    // 1. Handle [T] target cycling (surface ships in HARPOON mode, air bandits otherwise; no lock in MK-83)
+    // 1. Handle [T] target cycling (threat-priority surface ships DDG->FFG->CARGO or air bandits)
     if (this.pendingTargetCycle) {
       this.pendingTargetCycle = false;
-      if (this.weaponMode === 'HARPOON') {
-        this.cycleShipTarget(playerPos, fleetManager);
+      if (tgpActive) {
+        if (
+          (this.weaponMode === 'AIM-9X' || this.weaponMode === 'AIM-120') &&
+          enemyManager.getAliveCount() > 0
+        ) {
+          this.cycleTarget(playerPos, enemyManager, 32000);
+        } else if (fleetManager.isFleetEnabled() && fleetManager.getAliveCount() > 0) {
+          this.cycleShipTarget(playerPos, fleetManager, 32000);
+        } else if (enemyManager.getAliveCount() > 0) {
+          this.cycleTarget(playerPos, enemyManager, 32000);
+        }
+      } else if (this.weaponMode === 'HARPOON') {
+        this.cycleShipTarget(playerPos, fleetManager, 24000);
       } else if (this.weaponMode !== 'MK-83') {
-        this.cycleTarget(playerPos, enemyManager);
+        this.cycleTarget(playerPos, enemyManager, 22000);
       }
     }
 
-    // 2. Target Lock & Off-Boresight AIM-9X JHMCS Seeker + Harpoon Surface Lock
-    this.updateLockAndSeeker(playerPos, playerFwd, aimDirWorld, enemyManager);
-    this.updateShipLock(playerPos, playerFwd, fleetManager);
+    // 2. Target Lock & Off-Boresight AIM-9X JHMCS Seeker + Priority Harpoon/TGP Surface Lock
+    this.updateLockAndSeeker(playerPos, playerFwd, aimDirWorld, enemyManager, tgpActive);
+    this.updateShipLock(playerPos, playerFwd, fleetManager, tgpActive);
 
     // 3. Muzzle world position
     this.tmpMuzzlePos.copy(MUZZLE_OFFSET_LOCAL).applyQuaternion(playerQuat).add(playerPos);
@@ -1697,10 +1766,17 @@ export class WeaponsSystem {
       }
     }
 
-    // 5. Flares & Chaff ([C] 6-flare burst; 0.6s cooldown in Combat Mode)
+    // 5. Flares & Chaff ([C] 6-flare burst; realistic < 1.5 NM + break-turn coaching)
     if (this.pendingFlareBurst) {
       this.pendingFlareBurst = false;
       if (isAirborne && (inf || this.flares > 0) && this.flareCooldown <= 0 && this.flareBurstRemaining === 0) {
+        if (this.snapshot.missileWarning) {
+          if (this.snapshot.nearestThreatDistM > CM_EFFECTIVE_RANGE_M) {
+            this.setNavalNotice('CM TOO EARLY (> 1.5 NM)', 'ALERT', 2.4);
+          } else if (!this.playerBreakingHard && !this.playerModEvading) {
+            this.setNavalNotice('BREAK TURN! FLYING STRAIGHT', 'ALERT', 2.4);
+          }
+        }
         this.flareBurstRemaining = inf ? 6 : Math.min(6, this.flares);
         this.flareBurstTimer = 0;
         this.flareCooldown = inf ? FLARE_COOLDOWN_COMBAT_S : FLARE_COOLDOWN_FREE_S;
@@ -1838,6 +1914,7 @@ export class WeaponsSystem {
     s.fleetEnabled = fleetManager.isFleetEnabled();
     s.aliveShips = fleetManager.getAliveCount();
     s.shipsSunkCount = fleetManager.getShipsSunkCount();
+    s.fleetRespawnTimer = fleetManager.getRespawnCountdown();
     s.infiniteAmmo = this.infiniteAmmo;
     s.waveBannerText = enemyManager.getWaveBannerText();
     s.waveBannerTimer = enemyManager.getWaveBannerTimer();
@@ -1860,6 +1937,8 @@ export class WeaponsSystem {
     s.irSeekerWorldDir.z = aimDirWorld.z;
     s.eegsValid = eegsValid;
     s.ccipValid = ccipValid;
+    s.nearestThreatIsSam = this.nearestThreatIsSam;
+    s.playerBreakingHard = this.playerBreakingHard;
     s.rwrLockedByEnemy = enemyManager.isRwrLockedByEnemy() || fleetManager.isRwrLockedByShip();
     s.bandits = enemyManager.getRadarBlips();
     s.ships = fleetManager.getRadarBlips();
@@ -1889,7 +1968,7 @@ export class WeaponsSystem {
         s.lockedInRange = distM <= 6000 && offBore <= 70;
         s.shootCue = this.irSeekerLocked && (inf || this.aim9xAmmo > 0);
       } else if (this.weaponMode === 'AIM-120') {
-        s.lockedInRange = distM <= 18000 && offBore <= 35;
+        s.lockedInRange = distM <= (tgpActive ? 24000 : 18000) && offBore <= (tgpActive ? 70 : 35);
         s.shootCue = s.lockedInRange && (inf || this.aim120Ammo > 0);
       } else {
         s.lockedInRange = false;
@@ -1905,7 +1984,7 @@ export class WeaponsSystem {
     }
 
     const lockedShip = fleetManager.getShipById(this.lockedShipId);
-    if (lockedShip && this.weaponMode === 'HARPOON') {
+    if (lockedShip && (this.weaponMode === 'HARPOON' || tgpActive)) {
       this.tmpVecA.subVectors(lockedShip.pos, playerPos);
       const sDistM = this.tmpVecA.length();
       this.tmpDir.copy(this.tmpVecA).divideScalar(Math.max(sDistM, 1));
@@ -1919,8 +1998,13 @@ export class WeaponsSystem {
       s.lockedShipPos.z = lockedShip.pos.z;
       s.lockedShipDistanceM = sDistM;
       s.lockedShipDistanceNm = sDistM * M_TO_NM;
-      s.lockedShipInRange = sDistM <= 24000 && sOffBore <= 35.0;
-      s.shipShootCue = s.lockedShipInRange && this.harpoonAmmo > 0;
+      s.lockedShipInRange = sDistM <= 24000 && sOffBore <= (tgpActive ? 75.0 : 35.0);
+      s.shipShootCue =
+        this.weaponMode === 'HARPOON' && s.lockedShipInRange && this.harpoonAmmo > 0;
+      s.lockedShipHpPct = Math.round((lockedShip.hp / Math.max(1, lockedShip.maxHp)) * 100);
+      s.lockedShipCrippled = lockedShip.crippled;
+      s.lockedShipThreatLabel = lockedShip.threatTag;
+      s.lockedShipPriority = lockedShip.priority;
     } else {
       s.lockedShipId = null;
       s.lockedShipClass = null;
@@ -1930,6 +2014,10 @@ export class WeaponsSystem {
       s.lockedShipDistanceNm = 0;
       s.lockedShipInRange = false;
       s.shipShootCue = false;
+      s.lockedShipHpPct = 0;
+      s.lockedShipCrippled = false;
+      s.lockedShipThreatLabel = null;
+      s.lockedShipPriority = 0;
     }
   }
 
@@ -1976,12 +2064,16 @@ export class WeaponsSystem {
     }
   }
 
-  private cycleTarget(playerPos: THREE.Vector3, enemyManager: EnemyManager): void {
+  private cycleTarget(
+    playerPos: THREE.Vector3,
+    enemyManager: EnemyManager,
+    maxRangeM = 22000
+  ): void {
     const bandits = enemyManager.getBandits();
     const candidates = this.targetCandidates;
     candidates.length = 0;
     for (let i = 0; i < bandits.length; i++) {
-      if (bandits[i].active && bandits[i].pos.distanceTo(playerPos) <= 22000) {
+      if (bandits[i].active && bandits[i].pos.distanceTo(playerPos) <= maxRangeM) {
         candidates.push(bandits[i].id);
       }
     }
@@ -1993,19 +2085,44 @@ export class WeaponsSystem {
     this.lockedBanditId = candidates[(idx + 1) % candidates.length];
   }
 
-  private cycleShipTarget(playerPos: THREE.Vector3, fleetManager: EnemyFleetManager): void {
+  private cycleShipTarget(
+    playerPos: THREE.Vector3,
+    fleetManager: EnemyFleetManager,
+    maxRangeM = 24000
+  ): void {
     const ships = fleetManager.getShips();
     const candidates = this.targetCandidates;
     candidates.length = 0;
     for (let i = 0; i < ships.length; i++) {
       const sh = ships[i];
-      if (sh.active && !sh.sinking && sh.pos.distanceTo(playerPos) <= 24000) {
+      if (sh.active && !sh.sinking && sh.pos.distanceTo(playerPos) <= maxRangeM) {
         candidates.push(sh.id);
       }
     }
     if (candidates.length === 0) {
       this.lockedShipId = null;
       return;
+    }
+    // Insertion-sort in-place by threat priority (1=DDG, 2=FFG, 3=CARGO), tie-break by distance (zero alloc)
+    for (let i = 1; i < candidates.length; i++) {
+      const keyId = candidates[i];
+      const keyShip = ships[keyId];
+      const keyDistSq = keyShip.pos.distanceToSquared(playerPos);
+      let j = i - 1;
+      while (j >= 0) {
+        const cmpShip = ships[candidates[j]];
+        const cmpDistSq = cmpShip.pos.distanceToSquared(playerPos);
+        if (
+          cmpShip.priority > keyShip.priority ||
+          (cmpShip.priority === keyShip.priority && cmpDistSq > keyDistSq)
+        ) {
+          candidates[j + 1] = candidates[j];
+          j--;
+        } else {
+          break;
+        }
+      }
+      candidates[j + 1] = keyId;
     }
     const idx = this.lockedShipId !== null ? candidates.indexOf(this.lockedShipId) : -1;
     this.lockedShipId = candidates[(idx + 1) % candidates.length];
@@ -2014,30 +2131,37 @@ export class WeaponsSystem {
   private updateShipLock(
     playerPos: THREE.Vector3,
     playerFwd: THREE.Vector3,
-    fleetManager: EnemyFleetManager
+    fleetManager: EnemyFleetManager,
+    tgpActive: boolean
   ): void {
     if (!fleetManager.isFleetEnabled()) {
       this.lockedShipId = null;
       return;
     }
+    const maxRange = tgpActive ? 32000 : 24000;
     const cur = fleetManager.getShipById(this.lockedShipId);
-    if (!cur || cur.pos.distanceTo(playerPos) > 24000) {
+    if (!cur || cur.pos.distanceTo(playerPos) > maxRange) {
       this.lockedShipId = null;
     }
-    if (this.weaponMode !== 'HARPOON' || this.lockedShipId !== null) {
+    if ((this.weaponMode !== 'HARPOON' && !tgpActive) || this.lockedShipId !== null) {
       return;
     }
     const ships = fleetManager.getShips();
     let bestId: number | null = null;
-    let bestDist = 24000;
+    let bestPriority = 99;
+    let bestDist = maxRange;
     for (let i = 0; i < ships.length; i++) {
       const sh = ships[i];
       if (!sh.active || sh.sinking) continue;
       const d = sh.pos.distanceTo(playerPos);
-      if (d > bestDist) continue;
-      this.tmpDir.subVectors(sh.pos, playerPos).divideScalar(Math.max(d, 1));
-      const offNose = Math.acos(THREE.MathUtils.clamp(playerFwd.dot(this.tmpDir), -1, 1)) * RAD_TO_DEG;
-      if (offNose <= 35.0) {
+      if (d > maxRange) continue;
+      if (!tgpActive) {
+        this.tmpDir.subVectors(sh.pos, playerPos).divideScalar(Math.max(d, 1));
+        const offNose = Math.acos(THREE.MathUtils.clamp(playerFwd.dot(this.tmpDir), -1, 1)) * RAD_TO_DEG;
+        if (offNose > 35.0) continue;
+      }
+      if (sh.priority < bestPriority || (sh.priority === bestPriority && d < bestDist)) {
+        bestPriority = sh.priority;
         bestDist = d;
         bestId = sh.id;
       }
@@ -2049,7 +2173,8 @@ export class WeaponsSystem {
     playerPos: THREE.Vector3,
     playerFwd: THREE.Vector3,
     aimDirWorld: THREE.Vector3,
-    enemyManager: EnemyManager
+    enemyManager: EnemyManager,
+    tgpActive: boolean
   ): void {
     const bandits = enemyManager.getBandits();
     const cur = enemyManager.getBanditById(this.lockedBanditId);
@@ -2098,10 +2223,12 @@ export class WeaponsSystem {
     this.irGimbalLimited = false;
 
     if (this.weaponMode === 'AIM-120') {
-      if (cur && cur.pos.distanceTo(playerPos) <= 18000) {
+      const maxRange = tgpActive ? 24000 : 18000;
+      const maxCone = tgpActive ? 70.0 : 35.0;
+      if (cur && cur.pos.distanceTo(playerPos) <= maxRange) {
         return;
       }
-      this.autoAcquireClosest(playerPos, playerFwd, enemyManager, 35.0, 18000);
+      this.autoAcquireClosest(playerPos, playerFwd, enemyManager, maxCone, maxRange);
     } else {
       // GUN mode: auto-track closest bandit within 45° / 4 km if none locked
       if (cur && cur.pos.distanceTo(playerPos) <= 4500) {
@@ -2588,6 +2715,7 @@ export class WeaponsSystem {
     let count = 0;
     let enemyActiveCount = 0;
     let nearestThreatDist = 99999;
+    let nearestIsSam = false;
     let hasThreat = false;
 
     for (let i = 0; i < MAX_MISSILES; i++) {
@@ -2731,13 +2859,36 @@ export class WeaponsSystem {
           // Enemy incoming missile (A/A or DDG SAM)
           const distToPlayer = m.pos.distanceTo(playerPos);
 
-          // Low-altitude evasion spoofs DDG SAM radar lock (< 40m altitude)
+          // Low-altitude evasion spoofs naval SAM radar lock (< 40m altitude)
           if (m.kind === 'SAM' && !m.spoofed && playerPos.y <= 40.0 && distToPlayer > 320) {
             m.spoofed = true;
             m.spoofFlareIdx = -1;
+            this.setNavalNotice('SEA-SKIM LOCK BROKEN', 'SUCCESS', 2.8);
           }
 
-          if (!m.spoofed && distToPlayer < 2800) {
+          if (!m.spoofed && distToPlayer < 19500) {
+            // Lateral acceleration perpendicular to missile LOS
+            this.tmpLos.subVectors(playerPos, m.pos).divideScalar(Math.max(distToPlayer, 1));
+            const accDotLos = this.playerWorldAccel.dot(this.tmpLos);
+            this.tmpLatAcc.copy(this.playerWorldAccel).addScaledVector(this.tmpLos, -accDotLos);
+            const latAccelPerp = this.tmpLatAcc.length();
+
+            // Per-flare spoof chance (across a 6-flare burst: P_burst = 1 - (1 - pFlare)^6)
+            let pFlare: number;
+            if (distToPlayer > CM_EFFECTIVE_RANGE_M) {
+              // Too early (> 1.5 NM): <= 4% burst spoof chance
+              pFlare = 0.0068;
+            } else if (this.playerBreakingHard || latAccelPerp >= 14.0) {
+              // Inside <= 1.5 NM + hard break turn: ~86% burst spoof chance
+              pFlare = 0.279;
+            } else if (this.playerModEvading || latAccelPerp >= 9.5) {
+              // Inside <= 1.5 NM + moderate turn: ~52% burst spoof chance
+              pFlare = 0.115;
+            } else {
+              // Inside <= 1.5 NM while flying straight & level: ~15% burst spoof chance
+              pFlare = 0.0267;
+            }
+
             // Check active burning flares/chaff for decoy spoofing
             for (let fIdx = 0; fIdx < MAX_FLARE_POOL; fIdx++) {
               if (fIdx >= 31) break;
@@ -2751,9 +2902,10 @@ export class WeaponsSystem {
               const offNose = Math.acos(THREE.MathUtils.clamp(m.dir.dot(this.tmpDir), -1, 1)) * RAD_TO_DEG;
               if (offNose < 50) {
                 m.checkedFlareMask |= bit;
-                if (Math.random() < 0.34) {
+                if (Math.random() < pFlare) {
                   m.spoofed = true;
                   m.spoofFlareIdx = fIdx;
+                  this.setNavalNotice('MISSILE DEFEATED', 'SUCCESS', 2.8);
                   break;
                 }
               }
@@ -2781,6 +2933,7 @@ export class WeaponsSystem {
             const dNow = m.pos.distanceTo(playerPos);
             if (dNow < nearestThreatDist) {
               nearestThreatDist = dNow;
+              nearestIsSam = m.kind === 'SAM';
               this.snapshot.nearestThreatPos.x = m.pos.x;
               this.snapshot.nearestThreatPos.y = m.pos.y;
               this.snapshot.nearestThreatPos.z = m.pos.z;
@@ -2848,8 +3001,10 @@ export class WeaponsSystem {
     }
 
     this.activeEnemyMissileCount = enemyActiveCount;
+    this.nearestThreatIsSam = hasThreat && nearestIsSam;
     this.snapshot.missileWarning = hasThreat && playerPhase === 'AIRBORNE';
     this.snapshot.nearestThreatDistM = hasThreat ? nearestThreatDist : 99999;
+    this.snapshot.nearestThreatIsSam = this.nearestThreatIsSam;
 
     this.missileInst.count = count;
     this.missileGlowInst.count = count;

@@ -175,7 +175,7 @@ export class JetAudio {
     let canopyCutoff = 16000;
     let gainTau = 0.075;
 
-    if (cameraMode === 'COCKPIT') {
+    if (cameraMode === 'COCKPIT' || cameraMode === 'TGP') {
       if (isSupersonic) {
         // Above Mach 1.0, external exhaust sound waves can no longer catch up to the cockpit:
         // rapidly (~0.18s) cut external exhaust/AB roar to near-silence
@@ -231,7 +231,7 @@ export class JetAudio {
     const abLfoHz = Math.max(4, Math.min(60, 22 + abFrac * 14));
     const abLfoDepth = abActive ? 48 : 0;
 
-    const inCockpit = cameraMode === 'COCKPIT' && isAlive;
+    const inCockpit = (cameraMode === 'COCKPIT' || cameraMode === 'TGP') && isAlive;
     const humVol = safeGain(
       inCockpit ? (isSupersonic ? 0.052 + rpm * 0.022 : 0.018 + rpm * 0.018) : 0
     );

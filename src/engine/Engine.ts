@@ -19,6 +19,9 @@ import type {
   DestructionReason,
   SeaState,
   TelemetrySnapshot,
+  TgpFlirMode,
+  TgpHudState,
+  TgpZoomIndex,
   WeatherPreset,
 } from '../types';
 import { FlightHud, type FreeLookHudContext } from '../ui/FlightHud';
@@ -27,6 +30,13 @@ const WEATHER_ORDER: WeatherPreset[] = ['NOON', 'GOLDEN', 'DAWN', 'STORM', 'NIGH
 const SEA_ORDER: SeaState[] = ['CALM', 'MOD', 'ROUGH'];
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
+const TGP_ZOOM_LEVELS = [
+  { label: 'WIDE 1X', fov: 42.0, slewScale: 1.0 },
+  { label: 'MED 4X', fov: 11.0, slewScale: 0.28 },
+  { label: 'NAR 10X', fov: 4.5, slewScale: 0.11 },
+  { label: 'EXP 22X', fov: 2.0, slewScale: 0.045 },
+] as const;
+const TGP_POD_LOCAL_OFFSET = new THREE.Vector3(-0.75, 1.35, -2.1);
 
 /**
  * Core direct-rendering Three.js engine for Rolling Thunder (Phase 2 Flight Ops).
@@ -140,6 +150,33 @@ export class Engine {
     lightningFlash: 0,
   };
 
+  // AN/AAQ-28 LITENING II/III FLIR Targeting Pod state (reuses main camera — zero 2nd render pass!)
+  private tgpZoomIndex: TgpZoomIndex = 0;
+  private tgpFlirMode: TgpFlirMode = 'WHOT';
+  private tgpYawWorld = 0;
+  private tgpPitchWorld = -0.14;
+  private tgpManualSlew = false;
+  private prevTgpTargetKey = -999;
+  private readonly tgpPodPos = new THREE.Vector3();
+  private readonly tgpLookDir = new THREE.Vector3(0, 0, -1);
+  private readonly tgpHudState: TgpHudState = {
+    zoomIndex: 0,
+    zoomLabel: 'WIDE 1X',
+    fovDeg: 42,
+    flirMode: 'WHOT',
+    trackMode: 'SNOWPLOW',
+    podHeadingDeg: 0,
+    podElevDeg: -8,
+    targetKind: 'NONE',
+    targetClassLabel: '',
+    targetThreatLabel: '',
+    targetPriority: 0,
+    targetRangeNm: 0,
+    targetHpPct: 0,
+    targetCrippled: false,
+    laserCode: '1688',
+  };
+
   constructor(canvas: HTMLCanvasElement, hudRoot: HTMLElement) {
     this.canvasElement = canvas;
 
@@ -166,7 +203,7 @@ export class Engine {
     // Immediate visible sky-blue fallback before HDRIs finish streaming
     this.scene.background = new THREE.Color(0x3a6494);
 
-    this.camera = new THREE.PerspectiveCamera(64, this.viewportW / this.viewportH, 0.08, 26000);
+    this.camera = new THREE.PerspectiveCamera(64, this.viewportW / this.viewportH, 0.08, 48000);
 
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.enableDamping = true;
@@ -299,6 +336,9 @@ export class Engine {
       },
       onEmitSmoke: (pos, vel, dark, sizeStart, sizeEnd, life) => {
         this.weaponsSystem.emitSmokePuff(pos, vel, dark, sizeStart, sizeEnd, life);
+      },
+      onConvoyRespawned: () => {
+        this.weaponsSystem.setNavalNotice('NEW ENEMY CONVOY INBOUND — 10 NM', 'INFO', 3.8);
       },
     });
     this.scene.add(this.enemyFleetManager.group);
@@ -456,7 +496,45 @@ export class Engine {
         aliveShips: c.aliveShips,
         shipsSunkCount: c.shipsSunkCount,
       },
+      tgp: {
+        zoomIndex: this.tgpZoomIndex,
+        zoomLabel: TGP_ZOOM_LEVELS[this.tgpZoomIndex].label,
+        flirMode: this.tgpFlirMode,
+      },
     };
+  }
+
+  public getCameraMode(): CameraMode {
+    return this.cameraMode;
+  }
+
+  public cycleTgpZoom(): TgpZoomIndex {
+    this.tgpZoomIndex = ((this.tgpZoomIndex + 1) % TGP_ZOOM_LEVELS.length) as TgpZoomIndex;
+    this.emitTelemetryNow();
+    return this.tgpZoomIndex;
+  }
+
+  public toggleTgpFlirMode(): TgpFlirMode {
+    this.tgpFlirMode = this.tgpFlirMode === 'WHOT' ? 'BHOT' : 'WHOT';
+    if (this.cameraMode === 'TGP' && !this.playerDestroyed) {
+      this.applyTgpVisualState(true);
+    }
+    this.emitTelemetryNow();
+    return this.tgpFlirMode;
+  }
+
+  private applyTgpVisualState(active: boolean): void {
+    this.flightPhysics.setTgpMode(active);
+    this.atmosphere.setFlirMode(active);
+    this.enemyFleetManager.setFlirThermalBoost(active);
+    this.enemyManager.setFlirThermalBoost(active);
+    if (!active) {
+      this.canvasElement.style.filter = '';
+    } else if (this.tgpFlirMode === 'WHOT') {
+      this.canvasElement.style.filter = 'grayscale(1) contrast(1.42) brightness(1.06)';
+    } else {
+      this.canvasElement.style.filter = 'grayscale(1) invert(1) contrast(1.38) brightness(0.98)';
+    }
   }
 
   public subscribeTelemetry(listener: (snap: TelemetrySnapshot) => void): () => void {
@@ -501,6 +579,7 @@ export class Engine {
       this.cockpit.setVisible(false);
       this.hornetFleet.playerGroup.visible = false;
       this.controls.enabled = false;
+      this.applyTgpVisualState(false);
       this.emitTelemetryNow();
       return;
     }
@@ -515,8 +594,11 @@ export class Engine {
     }
 
     const isCockpit = mode === 'COCKPIT';
+    const isTgp = mode === 'TGP';
     this.cockpit.setVisible(isCockpit);
+    this.hornetFleet.playerGroup.visible = !isTgp;
     this.hornetFleet.setPlayerCockpitView(isCockpit);
+    this.applyTgpVisualState(isTgp);
 
     if (mode === 'COCKPIT') {
       this.controls.enabled = false;
@@ -544,15 +626,31 @@ export class Engine {
       this.camera.near = 0.5;
       this.camera.fov = 48;
       this.camera.updateProjectionMatrix();
+    } else if (mode === 'TGP') {
+      this.controls.enabled = false;
+      this.camera.near = 1.5;
+      this.camera.fov = TGP_ZOOM_LEVELS[this.tgpZoomIndex].fov;
+      this.camera.updateProjectionMatrix();
+      this.tgpManualSlew = false;
+      this.prevTgpTargetKey = -999;
+      this.flightPhysics.getForwardVector(this.tmpFwd);
+      this.tgpYawWorld = Math.atan2(this.tmpFwd.x, -this.tmpFwd.z);
+      this.tgpPitchWorld = -0.14;
     }
 
     this.emitTelemetryNow();
   }
 
   /**
-   * Smoothly glides Cockpit [1] or Chase [2] free-look straight back to forward center.
+   * Smoothly glides Cockpit [1] or Chase [2] free-look straight back to forward center,
+   * or re-slaves the LITENING [5] TGP pod back to its locked target / snowplow.
    */
   public recenterFreeLook(instant = false): void {
+    if (this.cameraMode === 'TGP') {
+      this.tgpManualSlew = false;
+      this.prevTgpTargetKey = -999;
+      return;
+    }
     // Wrap lookYaw into [-PI, PI] before recentering so full 360° orbits take the shortest path back
     const wrapped = ((((this.lookYaw + Math.PI) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) - Math.PI;
     this.lookYaw = instant ? 0 : wrapped;
@@ -629,7 +727,10 @@ export class Engine {
     this.tmpCarrierPos
       .set(0, this.carrier.getDeckHeight() + 2, 0)
       .applyMatrix4(this.carrierMotionGroup.matrixWorld);
-    const enabled = this.enemyFleetManager.toggleFleet(this.tmpCarrierPos);
+    const enabled = this.enemyFleetManager.toggleFleet(
+      this.tmpCarrierPos,
+      this.flightPhysics.position
+    );
     this.weaponsSystem.setFleetMode(enabled);
     this.emitTelemetryNow();
     return enabled;
@@ -655,7 +756,8 @@ export class Engine {
     this.flightPhysics.enterDestroyedState(reason);
     this.preCrashCameraMode = this.cameraMode;
 
-    // Hide intact airframe & 3D cockpit, exit pointer lock cleanly
+    // Hide intact airframe & 3D cockpit, exit pointer lock & clear FLIR filter cleanly
+    this.applyTgpVisualState(false);
     this.hornetFleet.playerGroup.visible = false;
     this.hornetFleet.setEngineFire(false);
     this.cockpit.setVisible(false);
@@ -695,6 +797,7 @@ export class Engine {
     window.removeEventListener('resize', this.handleResize);
     this.unbindMouseControls();
     this.exitPointerLockSafe();
+    this.applyTgpVisualState(false);
     this.resizeObserver?.disconnect();
     this.controls.dispose();
     this.flightPhysics.dispose();
@@ -771,20 +874,36 @@ export class Engine {
         -58.5 * DEG_TO_RAD,
         66.5 * DEG_TO_RAD
       );
+    } else if (this.cameraMode === 'TGP') {
+      const scale = TGP_ZOOM_LEVELS[this.tgpZoomIndex].slewScale;
+      const tgpSens = 0.0036 * scale;
+      this.tgpManualSlew = true;
+      this.tgpYawWorld += dx * tgpSens;
+      this.tgpPitchWorld = THREE.MathUtils.clamp(
+        this.tgpPitchWorld - dy * tgpSens,
+        -82 * DEG_TO_RAD,
+        35 * DEG_TO_RAD
+      );
     }
   }
 
   private handleCanvasPointerDown = (event: PointerEvent): void => {
-    if (this.cameraMode !== 'COCKPIT' && this.cameraMode !== 'CHASE') return;
+    if (
+      this.cameraMode !== 'COCKPIT' &&
+      this.cameraMode !== 'CHASE' &&
+      this.cameraMode !== 'TGP'
+    ) {
+      return;
+    }
 
-    // Middle mouse button: instant smooth recenter
+    // Middle mouse button: instant smooth recenter / TGP re-slave
     if (event.button === 1) {
       event.preventDefault();
       this.recenterFreeLook();
       return;
     }
 
-    // Left (0) or Right (2) mouse button starts click-and-drag free-look
+    // Left (0) or Right (2) mouse button starts click-and-drag free-look / TGP slew
     if (event.button === 0 || event.button === 2) {
       this.isDraggingLook = true;
       this.dragExceededThreshold = false;
@@ -796,7 +915,13 @@ export class Engine {
   };
 
   private handleWindowPointerMove = (event: PointerEvent): void => {
-    if (this.cameraMode !== 'COCKPIT' && this.cameraMode !== 'CHASE') return;
+    if (
+      this.cameraMode !== 'COCKPIT' &&
+      this.cameraMode !== 'CHASE' &&
+      this.cameraMode !== 'TGP'
+    ) {
+      return;
+    }
 
     if (this.isPointerLocked && document.pointerLockElement === this.canvasElement) {
       this.applyLookDelta(event.movementX, event.movementY);
@@ -829,19 +954,33 @@ export class Engine {
   };
 
   private handleCanvasDblClick = (): void => {
-    if (this.cameraMode === 'COCKPIT' || this.cameraMode === 'CHASE') {
+    if (
+      this.cameraMode === 'COCKPIT' ||
+      this.cameraMode === 'CHASE' ||
+      this.cameraMode === 'TGP'
+    ) {
       this.recenterFreeLook();
     }
   };
 
   private handleCanvasContextMenu = (event: MouseEvent): void => {
-    if (this.cameraMode === 'COCKPIT' || this.cameraMode === 'CHASE') {
+    if (
+      this.cameraMode === 'COCKPIT' ||
+      this.cameraMode === 'CHASE' ||
+      this.cameraMode === 'TGP'
+    ) {
       event.preventDefault();
     }
   };
 
   private handleCanvasWheel = (event: WheelEvent): void => {
-    if (this.cameraMode !== 'COCKPIT' && this.cameraMode !== 'CHASE') return;
+    if (
+      this.cameraMode !== 'COCKPIT' &&
+      this.cameraMode !== 'CHASE' &&
+      this.cameraMode !== 'TGP'
+    ) {
+      return;
+    }
     event.preventDefault();
     if (Math.abs(event.deltaY) < 0.5) return;
     const dir = event.deltaY < 0 ? 1 : -1; // Wheel up = +5% throttle, down = -5%
@@ -1092,6 +1231,111 @@ export class Engine {
         this.camera.updateProjectionMatrix();
       }
       this.camera.updateMatrixWorld(true);
+      return;
+    }
+
+    if (this.cameraMode === 'TGP') {
+      this.tgpPodPos
+        .copy(TGP_POD_LOCAL_OFFSET)
+        .applyQuaternion(this.flightPhysics.quaternion)
+        .add(playerPos);
+
+      const c = this.weaponsSystem.getSnapshot();
+      let trackKind: 'NONE' | 'SHIP' | 'BANDIT' = 'NONE';
+      let tx = 0;
+      let ty = 0;
+      let tz = 0;
+      let targetKey = -1;
+
+      if (
+        (c.weaponMode === 'AIM-9X' || c.weaponMode === 'AIM-120') &&
+        c.lockedBanditId !== null
+      ) {
+        trackKind = 'BANDIT';
+        targetKey = 200 + c.lockedBanditId;
+        tx = c.lockedPos.x;
+        ty = c.lockedPos.y;
+        tz = c.lockedPos.z;
+      } else if (c.lockedShipId !== null) {
+        trackKind = 'SHIP';
+        targetKey = 100 + c.lockedShipId;
+        tx = c.lockedShipPos.x;
+        ty = c.lockedShipPos.y;
+        tz = c.lockedShipPos.z;
+      } else if (c.lockedBanditId !== null) {
+        trackKind = 'BANDIT';
+        targetKey = 200 + c.lockedBanditId;
+        tx = c.lockedPos.x;
+        ty = c.lockedPos.y;
+        tz = c.lockedPos.z;
+      }
+
+      if (targetKey !== this.prevTgpTargetKey) {
+        const instantSnap = this.prevTgpTargetKey === -999;
+        this.prevTgpTargetKey = targetKey;
+        if (targetKey >= 0) {
+          this.tgpManualSlew = false;
+        }
+        if (instantSnap && trackKind !== 'NONE') {
+          this.tmpDelta.set(tx - this.tgpPodPos.x, ty - this.tgpPodPos.y, tz - this.tgpPodPos.z);
+          const horiz = Math.hypot(this.tmpDelta.x, this.tmpDelta.z);
+          this.tgpYawWorld = Math.atan2(this.tmpDelta.x, -this.tmpDelta.z);
+          this.tgpPitchWorld = THREE.MathUtils.clamp(
+            Math.atan2(this.tmpDelta.y, Math.max(horiz, 1)),
+            -82 * DEG_TO_RAD,
+            35 * DEG_TO_RAD
+          );
+        }
+      }
+
+      const slewAlpha = 1 - Math.exp(-delta * 18);
+      if (!this.tgpManualSlew && trackKind !== 'NONE') {
+        this.tmpDelta.set(tx - this.tgpPodPos.x, ty - this.tgpPodPos.y, tz - this.tgpPodPos.z);
+        const horiz = Math.hypot(this.tmpDelta.x, this.tmpDelta.z);
+        const desiredYaw = Math.atan2(this.tmpDelta.x, -this.tmpDelta.z);
+        const desiredPitch = THREE.MathUtils.clamp(
+          Math.atan2(this.tmpDelta.y, Math.max(horiz, 1)),
+          -82 * DEG_TO_RAD,
+          35 * DEG_TO_RAD
+        );
+        let dYaw = desiredYaw - this.tgpYawWorld;
+        while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+        while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+        this.tgpYawWorld += dYaw * slewAlpha;
+        this.tgpPitchWorld += (desiredPitch - this.tgpPitchWorld) * slewAlpha;
+      } else if (!this.tgpManualSlew) {
+        // Snowplow forward along aircraft heading, pitched gently down onto horizon/sea
+        this.flightPhysics.getForwardVector(this.tmpFwd);
+        const desiredYaw = Math.atan2(this.tmpFwd.x, -this.tmpFwd.z);
+        const desiredPitch = flight.onDeck ? -2 * DEG_TO_RAD : -10 * DEG_TO_RAD;
+        let dYaw = desiredYaw - this.tgpYawWorld;
+        while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+        while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+        this.tgpYawWorld += dYaw * (1 - Math.exp(-delta * 6));
+        this.tgpPitchWorld += (desiredPitch - this.tgpPitchWorld) * (1 - Math.exp(-delta * 6));
+      }
+
+      const cosP = Math.cos(this.tgpPitchWorld);
+      this.tgpLookDir
+        .set(
+          cosP * Math.sin(this.tgpYawWorld),
+          Math.sin(this.tgpPitchWorld),
+          -cosP * Math.cos(this.tgpYawWorld)
+        )
+        .normalize();
+
+      this.camera.position.copy(this.tgpPodPos);
+      this.camera.up.set(0, 1, 0);
+      this.tmpLookTarget.copy(this.tgpPodPos).addScaledVector(this.tgpLookDir, 1000);
+      this.camera.lookAt(this.tmpLookTarget);
+
+      const targetFov = TGP_ZOOM_LEVELS[this.tgpZoomIndex].fov;
+      if (Math.abs(this.camera.fov - targetFov) > 0.01) {
+        this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, delta * 14);
+        this.camera.updateProjectionMatrix();
+      }
+      this.camera.updateMatrixWorld(true);
+      return;
     }
   }
 
@@ -1211,7 +1455,10 @@ export class Engine {
         this.enemyManager,
         this.enemyFleetManager,
         this.hornetFleet.getRightEngineWorldPos(this.tmpRightEnginePos),
-        this.carrier.getDeckHeight()
+        this.carrier.getDeckHeight(),
+        flight.gLoad,
+        flight.rollDeg,
+        this.cameraMode === 'TGP'
       );
       const combat = this.weaponsSystem.getSnapshot();
 
@@ -1294,7 +1541,7 @@ export class Engine {
       // 9. Direct Three.js render pass — zero post-processing or bloom blowouts
       this.renderer.render(this.scene, this.camera);
 
-      // 10. Render crisp 2D Phosphor-Green Collimated HUD + Off-Boresight JHMCS + Combat Symbology
+      // 10. Render crisp 2D Phosphor-Green Collimated HUD + Off-Boresight JHMCS + TGP FLIR Symbology
       const glassRect =
         this.cameraMode === 'COCKPIT' && !this.playerDestroyed
           ? this.cockpit.projectHudGlassRect(this.camera, this.viewportW, this.viewportH)
@@ -1314,6 +1561,70 @@ export class Engine {
       this.hudLookCtx.weather = weather;
       this.hudLookCtx.lightningFlash = lightningFlash;
 
+      let activeTgpHud: TgpHudState | undefined;
+      if (this.cameraMode === 'TGP') {
+        const th = this.tgpHudState;
+        const zl = TGP_ZOOM_LEVELS[this.tgpZoomIndex];
+        th.zoomIndex = this.tgpZoomIndex;
+        th.zoomLabel = zl.label;
+        th.fovDeg = this.camera.fov;
+        th.flirMode = this.tgpFlirMode;
+        th.podHeadingDeg = (((this.tgpYawWorld * RAD_TO_DEG) % 360) + 360) % 360;
+        th.podElevDeg = this.tgpPitchWorld * RAD_TO_DEG;
+
+        const preferBandit =
+          (combat.weaponMode === 'AIM-9X' || combat.weaponMode === 'AIM-120') &&
+          combat.lockedBanditId !== null;
+        if (preferBandit || (combat.lockedShipId === null && combat.lockedBanditId !== null)) {
+          th.targetKind = 'BANDIT';
+          th.targetClassLabel = 'HOSTILE FIGHTER';
+          th.targetThreatLabel = 'AIR-TO-AIR';
+          th.targetPriority = 1;
+          th.targetRangeNm = combat.lockedDistanceNm;
+          let bHpPct = 100;
+          const bId = combat.lockedBanditId;
+          for (let i = 0; i < combat.bandits.length; i++) {
+            const bl = combat.bandits[i];
+            if (bl.id === bId) {
+              bHpPct = Math.round((bl.hp / Math.max(1, bl.maxHp)) * 100);
+              break;
+            }
+          }
+          th.targetHpPct = bHpPct;
+          th.targetCrippled = bHpPct <= 50;
+          th.trackMode = this.tgpManualSlew ? 'AREA' : 'POINT';
+        } else if (combat.lockedShipId !== null) {
+          th.targetKind = 'SHIP';
+          th.targetClassLabel =
+            combat.lockedShipClass === 'DDG'
+              ? 'DDG DESTROYER'
+              : combat.lockedShipClass === 'FFG'
+                ? 'FFG FRIGATE'
+                : 'CARGO FREIGHTER';
+          th.targetThreatLabel =
+            combat.lockedShipClass === 'DDG'
+              ? 'SAM + CIWS'
+              : combat.lockedShipClass === 'FFG'
+                ? 'SAM / CIWS'
+                : 'UNARMED';
+          th.targetPriority = combat.lockedShipPriority;
+          th.targetRangeNm = combat.lockedShipDistanceNm;
+          th.targetHpPct = combat.lockedShipHpPct;
+          th.targetCrippled = combat.lockedShipCrippled;
+          th.trackMode = this.tgpManualSlew ? 'AREA' : 'POINT';
+        } else {
+          th.targetKind = 'NONE';
+          th.targetClassLabel = '';
+          th.targetThreatLabel = '';
+          th.targetPriority = 0;
+          th.targetRangeNm = 0;
+          th.targetHpPct = 0;
+          th.targetCrippled = false;
+          th.trackMode = this.tgpManualSlew ? 'AREA' : 'SNOWPLOW';
+        }
+        activeTgpHud = th;
+      }
+
       this.flightHud.render(
         this.camera,
         this.cameraMode,
@@ -1326,7 +1637,8 @@ export class Engine {
         this.elapsed,
         this.flightPhysics.getLaunchBlockedTimer(),
         this.hudLookCtx,
-        combat
+        combat,
+        activeTgpHud
       );
 
       // 11. Track smoothed FPS & emit telemetry ~4 times per second

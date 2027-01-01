@@ -1,6 +1,13 @@
 import * as THREE from 'three';
 import type { HudGlassScreenRect } from '../flight/Cockpit';
-import type { CameraMode, CombatHudSnapshot, FlightStateSnapshot, WeatherPreset } from '../types';
+import type {
+  CameraMode,
+  CombatHudSnapshot,
+  FlightStateSnapshot,
+  ShipClass,
+  TgpHudState,
+  WeatherPreset,
+} from '../types';
 
 const HUD_GREEN = '#2bff6e';
 const HUD_GREEN_SOFT = 'rgba(43, 255, 110, 0.65)';
@@ -189,6 +196,10 @@ export class FlightHud {
         <span>Flares / Chaff</span><strong>C</strong>
         <span>Toggle Bandits (&infin; Ammo)</span><strong>K</strong>
         <span>Toggle Naval Fleet</span><strong>N</strong>
+        <span>LITENING FLIR Pod</span><strong>5 &middot; Auto-Level</strong>
+        <span>TGP Zoom (1X&ndash;22X)</span><strong>Z (in TGP)</strong>
+        <span>FLIR WHOT / BHOT</span><strong>I (in TGP)</strong>
+        <span>SAM Defense</span><strong>&lt;1.5 NM + Break + [C]</strong>
         <span>Free-Look / Ptr-Lock</span><strong>Mouse Drag / V</strong>
         <span>Center View</span><strong>Dbl-Click / MMB / 0</strong>
         <span>Pitch (Nose Up/Dn)</span><strong>S / W &nbsp;(&darr;/&uarr;)</strong>
@@ -197,7 +208,7 @@ export class FlightHud {
         <span>Tailhook / Airbrake</span><strong>H / B</strong>
         <span>Invert Pitch / Reset</span><strong>I / R</strong>
         <span>Hide/Show Top Panel</span><strong>O</strong>
-        <span>Cameras</span><strong>1&ndash;4</strong>
+        <span>Cameras</span><strong>1&ndash;5</strong>
       </div>
     `;
 
@@ -280,7 +291,8 @@ export class FlightHud {
     elapsed: number,
     launchBlockedTimer: number,
     lookCtx: FreeLookHudContext,
-    combat?: CombatHudSnapshot
+    combat?: CombatHudSnapshot,
+    tgp?: TgpHudState
   ): void {
     const ctx = this.ctx;
     if (!ctx) return;
@@ -471,6 +483,8 @@ export class FlightHud {
           this.drawFreeLookPill(ctx, 'CHASE FREE-LOOK LOCKED · [V] / [ESC] UNLOCK · [0] CENTER');
         }
       }
+    } else if (cameraMode === 'TGP' && tgp) {
+      this.drawTgpFlirHud(ctx, camera, flight, elapsed, launchBlockedTimer, tgp, combat);
     } else {
       this.drawExternalViewStrip(ctx, flight, elapsed, launchBlockedTimer, combat);
     }
@@ -744,6 +758,375 @@ export class FlightHud {
     if (mode === 'HARPOON') return HUD_HARPOON;
     if (mode === 'MK-83') return HUD_MK83;
     return HUD_GREEN;
+  }
+
+  private getShipPriorityColor(shipClass: ShipClass): string {
+    if (shipClass === 'DDG') return HUD_RED;
+    if (shipClass === 'FFG') return HUD_HARPOON;
+    return HUD_MK83;
+  }
+
+  /**
+   * Authentic AN/AAQ-28 LITENING II/III FLIR Targeting Pod symbology overlay.
+   * Drawn cleanly on the 2D HUD canvas (untouched by the WebGL canvas FLIR filter!).
+   */
+  private drawTgpFlirHud(
+    ctx: CanvasRenderingContext2D,
+    camera: THREE.PerspectiveCamera,
+    flight: FlightStateSnapshot,
+    elapsed: number,
+    launchBlockedTimer: number,
+    tgp: TgpHudState,
+    combat?: CombatHudSnapshot
+  ): void {
+    const w = this.cssW;
+    const h = this.cssH;
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const fg = '#f1f5f9';
+    const fgSoft = 'rgba(241, 245, 249, 0.72)';
+    const bgHalo = 'rgba(4, 8, 12, 0.88)';
+    const panelBg = 'rgba(6, 10, 16, 0.68)';
+
+    ctx.save();
+    ctx.shadowColor = bgHalo;
+    ctx.shadowBlur = 4;
+    ctx.strokeStyle = fg;
+    ctx.fillStyle = fg;
+    ctx.lineCap = 'square';
+    ctx.lineJoin = 'miter';
+
+    // 1. Subtle outer optical sensor frame corner brackets
+    const padX = Math.max(24, w * 0.045);
+    const padY = Math.max(58, h * 0.09);
+    const brk = 28;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(padX, padY + brk);
+    ctx.lineTo(padX, padY);
+    ctx.lineTo(padX + brk, padY);
+    ctx.moveTo(w - padX - brk, padY);
+    ctx.lineTo(w - padX, padY);
+    ctx.lineTo(w - padX, padY + brk);
+    ctx.moveTo(padX, h - padY - brk);
+    ctx.lineTo(padX, h - padY);
+    ctx.lineTo(padX + brk, h - padY);
+    ctx.moveTo(w - padX - brk, h - padY);
+    ctx.lineTo(w - padX, h - padY);
+    ctx.lineTo(w - padX, h - padY - brk);
+    ctx.stroke();
+
+    // 2. Top pod gimbal heading tape & EL angle
+    const tapeY = padY + 26;
+    const tapeHalfW = Math.min(180, w * 0.22);
+    const podHdg = tgp.podHeadingDeg;
+    const pxPerDeg = 3.2;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(cx - tapeHalfW, tapeY - 22, tapeHalfW * 2, 26);
+    ctx.clip();
+    ctx.strokeStyle = fgSoft;
+    ctx.lineWidth = 1.1;
+    ctx.font = this.getFont(600, 9.5);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    const startDeg = Math.floor((podHdg - 45) / 5) * 5;
+    const endDeg = Math.ceil((podHdg + 45) / 5) * 5;
+    for (let d = startDeg; d <= endDeg; d += 5) {
+      const x = cx + (d - podHdg) * pxPerDeg;
+      const major = d % 10 === 0;
+      const tickH = major ? 7 : 4;
+      ctx.beginPath();
+      ctx.moveTo(x, tapeY);
+      ctx.lineTo(x, tapeY - tickH);
+      ctx.stroke();
+      if (major) {
+        const norm = ((d % 360) + 360) % 360;
+        const lbl = norm === 0 ? 'N' : norm === 90 ? 'E' : norm === 180 ? 'S' : norm === 270 ? 'W' : String(norm / 10).padStart(2, '0');
+        ctx.fillText(lbl, x, tapeY - tickH - 2);
+      }
+    }
+    ctx.restore();
+
+    ctx.strokeStyle = fgSoft;
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(cx - tapeHalfW, tapeY);
+    ctx.lineTo(cx + tapeHalfW, tapeY);
+    ctx.stroke();
+
+    // Boxed pod heading readout
+    ctx.fillStyle = panelBg;
+    ctx.fillRect(cx - 24, tapeY - 22, 48, 19);
+    ctx.strokeStyle = fg;
+    ctx.lineWidth = 1.4;
+    ctx.strokeRect(cx - 24, tapeY - 22, 48, 19);
+    ctx.fillStyle = fg;
+    ctx.font = this.getFont(700, 11);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(Math.round(podHdg) % 360).padStart(3, '0'), cx, tapeY - 12);
+
+    ctx.font = this.getFont(600, 10);
+    ctx.fillStyle = fgSoft;
+    ctx.fillText(`EL ${tgp.podElevDeg.toFixed(1)}°`, cx, tapeY + 11);
+
+    // 3. Center LITENING reticle & tracking gate (POINT / AREA / SNOWPLOW)
+    const gateHalf = tgp.trackMode === 'POINT' ? 26 : tgp.trackMode === 'AREA' ? 42 : 34;
+    const armLen = Math.min(180, w * 0.16, h * 0.24);
+    ctx.strokeStyle = fg;
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.moveTo(cx - gateHalf - armLen, cy);
+    ctx.lineTo(cx - gateHalf - 10, cy);
+    ctx.moveTo(cx + gateHalf + 10, cy);
+    ctx.lineTo(cx + gateHalf + armLen, cy);
+    ctx.moveTo(cx, cy - gateHalf - armLen * 0.65);
+    ctx.lineTo(cx, cy - gateHalf - 10);
+    ctx.moveTo(cx, cy + gateHalf + 10);
+    ctx.lineTo(cx, cy + gateHalf + armLen * 0.65);
+    ctx.stroke();
+
+    // Fine center dot
+    ctx.beginPath();
+    ctx.arc(cx, cy, 1.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (tgp.trackMode === 'POINT') {
+      const cLen = 10;
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.moveTo(cx - gateHalf, cy - gateHalf + cLen);
+      ctx.lineTo(cx - gateHalf, cy - gateHalf);
+      ctx.lineTo(cx - gateHalf + cLen, cy - gateHalf);
+      ctx.moveTo(cx + gateHalf - cLen, cy - gateHalf);
+      ctx.lineTo(cx + gateHalf, cy - gateHalf);
+      ctx.lineTo(cx + gateHalf, cy - gateHalf + cLen);
+      ctx.moveTo(cx - gateHalf, cy + gateHalf - cLen);
+      ctx.lineTo(cx - gateHalf, cy + gateHalf);
+      ctx.lineTo(cx - gateHalf + cLen, cy + gateHalf);
+      ctx.moveTo(cx + gateHalf - cLen, cy + gateHalf);
+      ctx.lineTo(cx + gateHalf, cy + gateHalf);
+      ctx.lineTo(cx + gateHalf, cy + gateHalf - cLen);
+      ctx.stroke();
+    } else if (tgp.trackMode === 'AREA') {
+      ctx.save();
+      ctx.setLineDash([7, 6]);
+      ctx.lineWidth = 1.4;
+      ctx.strokeRect(cx - gateHalf, cy - gateHalf, gateHalf * 2, gateHalf * 2);
+      ctx.restore();
+    }
+
+    ctx.font = this.getFont(700, 10);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = fg;
+    const modeTag =
+      tgp.trackMode === 'POINT'
+        ? 'POINT TRACK'
+        : tgp.trackMode === 'AREA'
+          ? 'AREA TRACK'
+          : 'SNOWPLOW';
+    ctx.fillText(modeTag, cx, cy + gateHalf + 12);
+
+    // 4. Subtle priority-colored ship markers inside TGP FOV (easy scanning when zoomed)
+    if (combat && combat.fleetEnabled) {
+      this.tmpInvCamQuat.copy(camera.quaternion).invert();
+      for (let i = 0; i < combat.ships.length; i++) {
+        const sh = combat.ships[i];
+        if (!sh.active || sh.sinking) continue;
+        this.tmpWorldPt.set(sh.x, sh.y, sh.z);
+        this.tmpCamLocal.copy(this.tmpWorldPt).sub(camera.position).applyQuaternion(this.tmpInvCamQuat);
+        if (this.tmpCamLocal.z >= -1.0) continue;
+        this.tmpProj.copy(this.tmpWorldPt).project(camera);
+        const sx = (this.tmpProj.x * 0.5 + 0.5) * w;
+        const sy = (-this.tmpProj.y * 0.5 + 0.5) * h;
+        if (sx < padX + 20 || sx > w - padX - 20 || sy < padY + 30 || sy > h - padY - 30) continue;
+        if (Math.hypot(sx - cx, sy - cy) < 28 && combat.lockedShipId === sh.id) continue;
+
+        const pCol = this.getShipPriorityColor(sh.shipClass);
+        const r = 7;
+        ctx.save();
+        ctx.strokeStyle = pCol;
+        ctx.fillStyle = pCol;
+        ctx.lineWidth = 1.6;
+        if (sh.shipClass === 'DDG') {
+          ctx.strokeRect(sx - r, sy - r, r * 2, r * 2);
+          ctx.beginPath();
+          ctx.moveTo(sx, sy - r);
+          ctx.lineTo(sx + r, sy);
+          ctx.lineTo(sx, sy + r);
+          ctx.lineTo(sx - r, sy);
+          ctx.closePath();
+          ctx.stroke();
+        } else if (sh.shipClass === 'FFG') {
+          ctx.strokeRect(sx - r, sy - r, r * 2, r * 2);
+        } else {
+          ctx.strokeRect(sx - r * 1.4, sy - r * 0.75, r * 2.8, r * 1.5);
+        }
+        ctx.font = this.getFont(700, 9.5);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText(sh.shipClass === 'CARGO' ? 'CARGO' : sh.code, sx, sy + r + 3);
+        ctx.restore();
+      }
+    }
+
+    // 5. Left telemetry column (Pod info, FLIR polarity, Zoom, ATTH, Flight strip)
+    const lx = padX + 14;
+    const ly = padY + 72;
+    ctx.fillStyle = panelBg;
+    ctx.fillRect(lx - 8, ly - 8, 178, 146);
+    ctx.strokeStyle = 'rgba(241, 245, 249, 0.35)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(lx - 8, ly - 8, 178, 146);
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = fg;
+    ctx.font = this.getFont(700, 10.5);
+    ctx.fillText('AN/AAQ-28 LITENING', lx, ly);
+    ctx.fillStyle = fgSoft;
+    ctx.font = this.getFont(700, 11);
+    ctx.fillText(`FLIR  ${tgp.flirMode}`, lx, ly + 20);
+    ctx.fillStyle = fg;
+    ctx.fillText(`FOV   ${tgp.zoomLabel}`, lx, ly + 38);
+
+    ctx.fillStyle = flight.attitudeHold ? HUD_GREEN : fgSoft;
+    ctx.fillText(
+      flight.attitudeHold ? 'AP    ATTH [LEVEL]' : 'AP    MAN OVERRIDE',
+      lx,
+      ly + 56
+    );
+
+    ctx.strokeStyle = 'rgba(241, 245, 249, 0.25)';
+    ctx.beginPath();
+    ctx.moveTo(lx, ly + 78);
+    ctx.lineTo(lx + 160, ly + 78);
+    ctx.stroke();
+
+    ctx.fillStyle = fg;
+    ctx.font = this.getFont(600, 10.5);
+    ctx.fillText(`SPD   ${Math.round(flight.airspeedKts)} KTS`, lx, ly + 86);
+    ctx.fillText(`ALT   ${Math.round(flight.altitudeFt)} FT`, lx, ly + 102);
+    ctx.fillText(
+      `HDG   ${String(Math.round(flight.headingDeg) % 360).padStart(3, '0')}°   G ${flight.gLoad.toFixed(1)}`,
+      lx,
+      ly + 118
+    );
+
+    // 6. Right target telemetry & weapon readiness block
+    const rw = 228;
+    const rx = w - padX - rw - 6;
+    const ry = padY + 72;
+    ctx.fillStyle = panelBg;
+    ctx.fillRect(rx - 8, ry - 8, rw, 146);
+    ctx.strokeStyle = 'rgba(241, 245, 249, 0.35)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(rx - 8, ry - 8, rw, 146);
+
+    const prioCol =
+      tgp.targetKind === 'SHIP'
+        ? tgp.targetPriority === 1
+          ? HUD_RED
+          : tgp.targetPriority === 2
+            ? HUD_HARPOON
+            : HUD_MK83
+        : tgp.targetKind === 'BANDIT'
+          ? HUD_AIM120
+          : fgSoft;
+
+    ctx.fillStyle = prioCol;
+    ctx.fillRect(rx - 8, ry - 8, 4, 146);
+
+    if (tgp.targetKind !== 'NONE') {
+      ctx.fillStyle = prioCol;
+      ctx.font = this.getFont(700, 11.5);
+      ctx.fillText(`CLASS:  ${tgp.targetClassLabel}`, rx + 4, ry);
+      ctx.fillStyle = fg;
+      ctx.font = this.getFont(700, 10.5);
+      ctx.fillText(`THREAT: ${tgp.targetThreatLabel}`, rx + 4, ry + 20);
+      ctx.fillText(`RNG:    ${tgp.targetRangeNm.toFixed(1)} NM`, rx + 4, ry + 38);
+      ctx.fillStyle = tgp.targetCrippled ? HUD_RED : fg;
+      ctx.fillText(
+        `HP:     ${tgp.targetHpPct}%${tgp.targetCrippled ? ' (CRIPPLED)' : ''}`,
+        rx + 4,
+        ry + 56
+      );
+      ctx.fillStyle = fgSoft;
+      ctx.fillText(`LSR     ${tgp.laserCode}`, rx + 4, ry + 74);
+    } else {
+      ctx.fillStyle = fgSoft;
+      ctx.font = this.getFont(700, 10.5);
+      ctx.fillText('NO TARGET DESIGNATED', rx + 4, ry + 14);
+      ctx.font = this.getFont(600, 9.5);
+      ctx.fillText('PRESS [T] TO LOCK PRIORITY', rx + 4, ry + 36);
+      ctx.fillText('CONTACT OR DRAG TO SLEW', rx + 4, ry + 52);
+    }
+
+    if (combat) {
+      ctx.strokeStyle = 'rgba(241, 245, 249, 0.25)';
+      ctx.beginPath();
+      ctx.moveTo(rx + 2, ry + 96);
+      ctx.lineTo(rx + rw - 16, ry + 96);
+      ctx.stroke();
+
+      const inf = combat.infiniteAmmo;
+      let wText = '';
+      let cue = '';
+      if (combat.weaponMode === 'HARPOON') {
+        wText = `HARPOON ${combat.harpoonAmmo}`;
+        cue = combat.harpoonAmmo === 0 ? 'EMPTY' : combat.shipShootCue ? 'SHOOT' : 'NO LOCK';
+      } else if (combat.weaponMode === 'AIM-120') {
+        wText = `AIM-120 ${inf ? '∞' : combat.aim120Ammo}`;
+        cue = !inf && combat.aim120Ammo === 0 ? 'EMPTY' : combat.shootCue ? 'SHOOT' : 'SEARCH';
+      } else if (combat.weaponMode === 'AIM-9X') {
+        wText = `AIM-9X ${inf ? '∞' : combat.aim9xAmmo}`;
+        cue = !inf && combat.aim9xAmmo === 0 ? 'EMPTY' : combat.shootCue ? 'SHOOT' : 'SLAVED';
+      } else if (combat.weaponMode === 'MK-83') {
+        wText = `MK-83 ${combat.mk83Ammo}`;
+        cue = combat.mk83Ammo === 0 ? 'EMPTY' : 'CCIP';
+      } else {
+        wText = `GUN ${inf ? '∞' : combat.gunAmmo}`;
+        cue = combat.shootCue ? 'IN RNG' : 'STBY';
+      }
+      ctx.fillStyle = this.getWeaponAccentColor(combat.weaponMode);
+      ctx.font = this.getFont(700, 11);
+      ctx.fillText(`${wText} — ${cue}`, rx + 4, ry + 106);
+      ctx.fillStyle = fgSoft;
+      ctx.font = this.getFont(600, 9.5);
+      ctx.fillText(
+        `FLR ${inf ? '∞' : combat.flares}  ·  SPL ${combat.splashCount}  ·  SHP ${combat.shipsSunkCount}`,
+        rx + 4,
+        ry + 123
+      );
+    }
+
+    // 7. Compact bottom key hints bar (clears bottom camera dock)
+    const hintText = '[Z] Zoom  ·  [I] WHOT/BHOT  ·  [T] Lock/Cycle  ·  [Space] Fire  ·  [1] Cockpit';
+    ctx.font = this.getFont(700, 10.5);
+    const hw = ctx.measureText(hintText).width + 24;
+    const hy = h - 76;
+    ctx.fillStyle = 'rgba(6, 10, 16, 0.8)';
+    ctx.fillRect(cx - hw * 0.5, hy, hw, 24);
+    ctx.strokeStyle = 'rgba(241, 245, 249, 0.45)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(cx - hw * 0.5, hy, hw, 24);
+    ctx.fillStyle = fg;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(hintText, cx, hy + 12);
+
+    ctx.restore();
+
+    // 8. Always render MISSILE WARNING / SAM coaching / respawn countdown unclipped in TGP!
+    this.fallbackCalloutFrame.top = 74;
+    this.fallbackCalloutFrame.bottom = h - 96;
+    this.fallbackCalloutFrame.cx = cx;
+    this.fallbackCalloutFrame.cy = cy;
+    this.fallbackCalloutFrame.scale = 1;
+    this.drawPhaseCallouts(ctx, flight, this.fallbackCalloutFrame, elapsed, launchBlockedTimer, combat);
   }
 
   private drawCanopyDamageAccents(ctx: CanvasRenderingContext2D): void {
@@ -1702,14 +2085,18 @@ export class FlightHud {
 
     if (combat?.missileWarning) {
       const warnY = Math.max(66, bannerY);
-      this.drawBanner(
-        ctx,
-        'MISSILE WARNING — POP FLARES [C]',
-        `INBOUND THREAT  ·  ${(combat.nearestThreatDistM / 1852).toFixed(1)} NM`,
-        HUD_RED,
-        warnY,
-        fastPulse
-      );
+      const nm = combat.nearestThreatDistM / 1852;
+      const prefix = combat.nearestThreatIsSam ? 'SAM INBOUND' : 'MISSILE INBOUND';
+      const inCmWindow = combat.nearestThreatDistM <= 2778;
+      const title = inCmWindow
+        ? `${prefix} — ${nm.toFixed(1)} NM — POP FLARES [C] + BREAK HARD!`
+        : `${prefix} — ${nm.toFixed(1)} NM (HOLD FLARES UNTIL < 1.5 NM)`;
+      const sub = inCmWindow
+        ? combat.playerBreakingHard
+          ? 'EVASIVE BREAK DETECTED — POP [C] NOW!'
+          : 'DO NOT FLY STRAIGHT — PULL > 2.6G + POP [C]!'
+        : 'WAIT FOR <= 1.5 NM WINDOW  ·  OR DROP < 40M SEA-SKIM';
+      this.drawBanner(ctx, title, sub, HUD_RED, warnY, fastPulse);
       if (flight.engineFire) {
         this.drawBanner(
           ctx,
@@ -1718,6 +2105,24 @@ export class FlightHud {
           HUD_AMBER,
           warnY + 54,
           pulse
+        );
+      }
+      if (combat.navalNoticeTimer > 0 && combat.navalNoticeText) {
+        const nCol =
+          combat.navalNoticeKind === 'SUCCESS'
+            ? HUD_GREEN
+            : combat.navalNoticeKind === 'INTERCEPT' || combat.navalNoticeKind === 'ALERT'
+              ? HUD_RED
+              : combat.navalNoticeKind === 'SUNK'
+                ? HUD_CYAN
+                : HUD_HARPOON;
+        this.drawBanner(
+          ctx,
+          combat.navalNoticeText,
+          null,
+          nCol,
+          warnY + (flight.engineFire ? 98 : 54),
+          Math.min(1, combat.navalNoticeTimer)
         );
       }
       return;
@@ -1807,13 +2212,27 @@ export class FlightHud {
       bannerOffset += 40;
     }
 
+    if (combat && combat.fleetEnabled && combat.aliveShips === 0 && combat.fleetRespawnTimer > 0) {
+      this.drawBanner(
+        ctx,
+        `FLEET DESTROYED — NEW CONVOY INBOUND IN ${Math.ceil(combat.fleetRespawnTimer)}s`,
+        null,
+        HUD_CYAN,
+        bannerY + bannerOffset,
+        0.95
+      );
+      bannerOffset += 40;
+    }
+
     if (combat && combat.navalNoticeTimer > 0 && combat.navalNoticeText) {
       const nCol =
-        combat.navalNoticeKind === 'INTERCEPT' || combat.navalNoticeKind === 'ALERT'
-          ? HUD_RED
-          : combat.navalNoticeKind === 'SUNK'
-            ? HUD_CYAN
-            : HUD_HARPOON;
+        combat.navalNoticeKind === 'SUCCESS'
+          ? HUD_GREEN
+          : combat.navalNoticeKind === 'INTERCEPT' || combat.navalNoticeKind === 'ALERT'
+            ? HUD_RED
+            : combat.navalNoticeKind === 'SUNK'
+              ? HUD_CYAN
+              : HUD_HARPOON;
       this.drawBanner(
         ctx,
         combat.navalNoticeText,
@@ -2409,7 +2828,7 @@ export class FlightHud {
       }
     }
 
-    // 1b. Hostile Naval Surface Ships (distinct orange/amber squares, not air bandit diamonds)
+    // 1b. Hostile Naval Surface Ships (priority colors, distinct shapes & threat tags)
     if (combat.fleetEnabled) {
       for (let i = 0; i < combat.ships.length; i++) {
         const sh = combat.ships[i];
@@ -2417,13 +2836,15 @@ export class FlightHud {
         this.projectTargetPoint(sh.x, sh.y, sh.z, camera, frame, minX, maxX, minY, maxY, halfW, halfH, fcx, fcy);
         const distNm = camera.position.distanceTo(this.tmpWorldPt) / 1852;
         const isLocked = combat.weaponMode === 'HARPOON' && combat.lockedShipId === sh.id;
+        const pCol = this.getShipPriorityColor(sh.shipClass);
+        const dispCode = sh.shipClass === 'CARGO' ? 'CARGO' : sh.code;
 
         if (isLocked) {
           const r = 13 * s;
           const tick = 4.5 * s;
-          ctx.strokeStyle = HUD_HARPOON;
-          ctx.fillStyle = HUD_HARPOON;
-          ctx.shadowColor = 'rgba(255, 158, 44, 0.65)';
+          ctx.strokeStyle = pCol;
+          ctx.fillStyle = pCol;
+          ctx.shadowColor = pCol;
           ctx.shadowBlur = 6;
           ctx.lineWidth = 2.1 * s;
           ctx.strokeRect(p.drawX - r, p.drawY - r, r * 2, r * 2);
@@ -2458,10 +2879,15 @@ export class FlightHud {
             ctx.restore();
           }
 
-          ctx.font = this.getFont(700, Math.max(8, Math.round(9.5 * s)));
+          ctx.font = this.getFont(700, Math.max(8, Math.round(9.2 * s)));
           ctx.textAlign = 'center';
           ctx.textBaseline = 'top';
-          ctx.fillText(`${sh.code} · ${combat.lockedShipDistanceNm.toFixed(1)}NM`, p.drawX, p.drawY + r + 4 * s);
+          ctx.fillText(`${dispCode} [${sh.threatTag}]`, p.drawX, p.drawY + r + 4 * s);
+          ctx.fillText(
+            `${combat.lockedShipDistanceNm.toFixed(1)}NM · HP ${combat.lockedShipHpPct}%`,
+            p.drawX,
+            p.drawY + r + 15 * s
+          );
 
           ctx.textBaseline = 'bottom';
           ctx.fillText('SHIP LOCK', p.drawX, p.drawY - r - 4 * s);
@@ -2470,18 +2896,32 @@ export class FlightHud {
           }
         } else {
           const r = 7.5 * s;
-          ctx.strokeStyle = HUD_HARPOON;
-          ctx.fillStyle = HUD_HARPOON;
-          ctx.shadowColor = 'rgba(255, 158, 44, 0.45)';
+          ctx.strokeStyle = pCol;
+          ctx.fillStyle = pCol;
+          ctx.shadowColor = pCol;
           ctx.shadowBlur = 4;
           ctx.lineWidth = 1.5 * s;
-          ctx.strokeRect(p.drawX - r, p.drawY - r, r * 2, r * 2);
 
-          // Subtle center waterline dash
-          ctx.beginPath();
-          ctx.moveTo(p.drawX - r * 0.55, p.drawY);
-          ctx.lineTo(p.drawX + r * 0.55, p.drawY);
-          ctx.stroke();
+          if (sh.shipClass === 'DDG') {
+            // Priority 1: crimson diamond-square
+            ctx.strokeRect(p.drawX - r, p.drawY - r, r * 2, r * 2);
+            ctx.beginPath();
+            ctx.moveTo(p.drawX, p.drawY - r);
+            ctx.lineTo(p.drawX + r, p.drawY);
+            ctx.lineTo(p.drawX, p.drawY + r);
+            ctx.lineTo(p.drawX - r, p.drawY);
+            ctx.closePath();
+            ctx.stroke();
+          } else if (sh.shipClass === 'FFG') {
+            // Priority 2: orange square with center dot
+            ctx.strokeRect(p.drawX - r, p.drawY - r, r * 2, r * 2);
+            ctx.beginPath();
+            ctx.arc(p.drawX, p.drawY, 2.0 * s, 0, Math.PI * 2);
+            ctx.fill();
+          } else {
+            // Priority 3: amber-yellow horizontal rectangle
+            ctx.strokeRect(p.drawX - r * 1.2, p.drawY - r * 0.68, r * 2.4, r * 1.36);
+          }
 
           if (p.offFrame) {
             const ang = Math.atan2(p.sy - frame.cy, p.sx - frame.cx);
@@ -2496,10 +2936,11 @@ export class FlightHud {
             ctx.fill();
             ctx.restore();
           } else {
-            ctx.font = this.getFont(600, Math.max(7.5, Math.round(8.5 * s)));
+            ctx.font = this.getFont(600, Math.max(7.2, Math.round(8.2 * s)));
             ctx.textAlign = 'center';
             ctx.textBaseline = 'top';
-            ctx.fillText(`${sh.code} ${distNm.toFixed(1)}`, p.drawX, p.drawY + r + 2 * s);
+            ctx.fillText(`${dispCode} [${sh.threatTag}]`, p.drawX, p.drawY + r + 2 * s);
+            ctx.fillText(`${distNm.toFixed(1)}NM`, p.drawX, p.drawY + r + 11.5 * s);
             if (sh.crippled) {
               ctx.fillStyle = HUD_RED;
               ctx.textBaseline = 'bottom';

@@ -412,6 +412,24 @@ export class EnemyManager {
     return this.rwrLockedByEnemy;
   }
 
+  public setFlirThermalBoost(active: boolean): void {
+    if (active) {
+      this.airframeMat.emissive.setHex(0xb8c4d0);
+      this.airframeMat.emissiveIntensity = 0.85;
+      this.trimMat.emissive.setHex(0x8894a0);
+      this.trimMat.emissiveIntensity = 0.55;
+      this.abMat.color.setHex(0xffffff);
+      this.abMat.opacity = 1.0;
+    } else {
+      this.airframeMat.emissive.setHex(0x000000);
+      this.airframeMat.emissiveIntensity = 0;
+      this.trimMat.emissive.setHex(0x000000);
+      this.trimMat.emissiveIntensity = 0;
+      this.abMat.color.setHex(0xff8424);
+      this.abMat.opacity = 0.88;
+    }
+  }
+
   public setPrewarmState(prewarm: boolean): void {
     if (prewarm) {
       this.prewarmSavedVis = this.bandits.map((b) => b.root.visible);

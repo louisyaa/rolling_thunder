@@ -22,6 +22,7 @@ const CAMERA_MODES: { mode: CameraMode; key: string; label: string }[] = [
   { mode: 'CHASE', key: '2', label: 'CHASE' },
   { mode: 'ORBIT', key: '3', label: 'ORBIT' },
   { mode: 'TOWER', key: '4', label: 'PRI-FLY' },
+  { mode: 'TGP', key: '5', label: 'TGP' },
 ];
 
 const DROP_IN_ASSETS: { key: DropInAssetKey; folder: string }[] = [
@@ -55,6 +56,8 @@ export class Overlay {
   private fleetButton!: HTMLButtonElement;
   private f3ToggleButton!: HTMLButtonElement;
   private telemetryPanel!: HTMLElement;
+  private tgpZoomBtn!: HTMLButtonElement;
+  private tgpFlirBtn!: HTMLButtonElement;
 
   private fpsEl!: HTMLElement;
   private frameEl!: HTMLElement;
@@ -342,6 +345,30 @@ export class Overlay {
     });
     camGroup.appendChild(this.stormFlashBtn);
 
+    this.tgpZoomBtn = document.createElement('button');
+    this.tgpZoomBtn.type = 'button';
+    this.tgpZoomBtn.className = 'rt-btn rt-btn-tgp';
+    this.tgpZoomBtn.textContent = '[Z] WIDE 1X';
+    this.tgpZoomBtn.title = 'Cycle LITENING TGP Optical Zoom (1X / 4X / 10X / 22X)';
+    this.tgpZoomBtn.style.display = 'none';
+    this.tgpZoomBtn.addEventListener('click', () => {
+      this.tgpZoomBtn.blur();
+      this.engine.cycleTgpZoom();
+    });
+    camGroup.appendChild(this.tgpZoomBtn);
+
+    this.tgpFlirBtn = document.createElement('button');
+    this.tgpFlirBtn.type = 'button';
+    this.tgpFlirBtn.className = 'rt-btn rt-btn-tgp';
+    this.tgpFlirBtn.textContent = '[I] WHOT';
+    this.tgpFlirBtn.title = 'Toggle FLIR Thermal Polarity (WHOT / BHOT)';
+    this.tgpFlirBtn.style.display = 'none';
+    this.tgpFlirBtn.addEventListener('click', () => {
+      this.tgpFlirBtn.blur();
+      this.engine.toggleTgpFlirMode();
+    });
+    camGroup.appendChild(this.tgpFlirBtn);
+
     bottomLeft.appendChild(camGroup);
 
     hud.appendChild(topLeft);
@@ -441,6 +468,13 @@ export class Overlay {
     this.f3ToggleButton.classList.toggle('is-active', this.telemetryVisible);
     this.stormFlashBtn.style.display =
       snap.weather === 'STORM' || snap.weather === 'N-STORM' ? 'inline-flex' : 'none';
+    const isTgp = snap.cameraMode === 'TGP';
+    this.tgpZoomBtn.style.display = isTgp ? 'inline-flex' : 'none';
+    this.tgpFlirBtn.style.display = isTgp ? 'inline-flex' : 'none';
+    if (isTgp && snap.tgp) {
+      this.tgpZoomBtn.textContent = `[Z] ${snap.tgp.zoomLabel}`;
+      this.tgpFlirBtn.textContent = `[I] ${snap.tgp.flirMode}`;
+    }
 
     // Telemetry metrics
     this.fpsEl.textContent = String(snap.fps);
@@ -524,6 +558,21 @@ export class Overlay {
         break;
       case '4':
         this.engine.setCameraMode('TOWER');
+        break;
+      case '5':
+        this.engine.setCameraMode('TGP');
+        break;
+      case 'z':
+        if (this.engine.getCameraMode() === 'TGP') {
+          event.preventDefault();
+          this.engine.cycleTgpZoom();
+        }
+        break;
+      case 'i':
+        if (this.engine.getCameraMode() === 'TGP') {
+          event.preventDefault();
+          this.engine.toggleTgpFlirMode();
+        }
         break;
       case '0':
         this.engine.recenterFreeLook();

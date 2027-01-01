@@ -2,7 +2,29 @@ export type WeatherPreset = 'NOON' | 'GOLDEN' | 'DAWN' | 'STORM' | 'NIGHT' | 'N-
 
 export type SeaState = 'CALM' | 'MOD' | 'ROUGH';
 
-export type CameraMode = 'COCKPIT' | 'CHASE' | 'ORBIT' | 'TOWER';
+export type CameraMode = 'COCKPIT' | 'CHASE' | 'ORBIT' | 'TOWER' | 'TGP';
+
+export type TgpZoomIndex = 0 | 1 | 2 | 3;
+export type TgpFlirMode = 'WHOT' | 'BHOT';
+export type TgpTrackMode = 'POINT' | 'AREA' | 'SNOWPLOW';
+
+export interface TgpHudState {
+  zoomIndex: TgpZoomIndex;
+  zoomLabel: string;
+  fovDeg: number;
+  flirMode: TgpFlirMode;
+  trackMode: TgpTrackMode;
+  podHeadingDeg: number;
+  podElevDeg: number;
+  targetKind: 'NONE' | 'SHIP' | 'BANDIT';
+  targetClassLabel: string;
+  targetThreatLabel: string;
+  targetPriority: 0 | 1 | 2 | 3;
+  targetRangeNm: number;
+  targetHpPct: number;
+  targetCrippled: boolean;
+  laserCode: string;
+}
 
 export type FlightPhase =
   | 'DECK_READY'
@@ -54,6 +76,7 @@ export interface FlightStateSnapshot {
   pitchInput: number;
   rollInput: number;
   yawInput: number;
+  attitudeHold: boolean;
 }
 
 export type WeaponMode = 'GUN' | 'AIM-9X' | 'AIM-120' | 'HARPOON' | 'MK-83';
@@ -91,6 +114,8 @@ export interface RadarShipBlip {
   shipClass: ShipClass;
   code: 'DDG' | 'FFG' | 'CRG';
   name: string;
+  priority: 1 | 2 | 3;
+  threatTag: string;
   x: number;
   y: number;
   z: number;
@@ -139,12 +164,13 @@ export interface CombatHudSnapshot {
   fleetEnabled: boolean;
   aliveShips: number;
   shipsSunkCount: number;
+  fleetRespawnTimer: number;
   infiniteAmmo: boolean;
   waveBannerText: string | null;
   waveBannerTimer: number;
   navalNoticeText: string | null;
   navalNoticeTimer: number;
-  navalNoticeKind: 'INFO' | 'INTERCEPT' | 'SUNK' | 'ALERT';
+  navalNoticeKind: 'INFO' | 'INTERCEPT' | 'SUNK' | 'ALERT' | 'SUCCESS';
   ciwsActive: boolean;
   ciwsNearestDistM: number;
   playerHp: number;
@@ -170,6 +196,10 @@ export interface CombatHudSnapshot {
   lockedShipDistanceNm: number;
   lockedShipInRange: boolean;
   shipShootCue: boolean;
+  lockedShipHpPct: number;
+  lockedShipCrippled: boolean;
+  lockedShipThreatLabel: string | null;
+  lockedShipPriority: 0 | 1 | 2 | 3;
   ccipValid: boolean;
   ccipImpactPos: Vec3Like;
   ccipTimeOfFlight: number;
@@ -183,6 +213,8 @@ export interface CombatHudSnapshot {
   missileWarning: boolean;
   nearestThreatDistM: number;
   nearestThreatPos: Vec3Like;
+  nearestThreatIsSam: boolean;
+  playerBreakingHard: boolean;
   rwrLockedByEnemy: boolean;
   bandits: readonly RadarBanditBlip[];
   ships: readonly RadarShipBlip[];
@@ -233,6 +265,11 @@ export interface TelemetrySnapshot {
     fleetEnabled: boolean;
     aliveShips: number;
     shipsSunkCount: number;
+  };
+  tgp?: {
+    zoomIndex: TgpZoomIndex;
+    zoomLabel: string;
+    flirMode: TgpFlirMode;
   };
 }
 

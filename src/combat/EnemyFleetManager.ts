@@ -35,6 +35,7 @@ export interface EnemyFleetCallbacks {
     sizeEnd?: number,
     life?: number
   ) => void;
+  onConvoyRespawned?: () => void;
 }
 
 export interface ShipEntity {
@@ -42,6 +43,8 @@ export interface ShipEntity {
   shipClass: ShipClass;
   code: 'DDG' | 'FFG' | 'CRG';
   name: string;
+  priority: 1 | 2 | 3;
+  threatTag: string;
   active: boolean;
   sinking: boolean;
   crippled: boolean;
@@ -56,7 +59,12 @@ export interface ShipEntity {
   formForwardM: number;
   formRightM: number;
   phaseSeed: number;
-  // DDG SAM launcher
+  // DDG / FFG SAM launcher
+  hasSam: boolean;
+  samMaxRangeM: number;
+  samCooldownMin: number;
+  samCooldownMax: number;
+  samLockDuration: number;
   samLocking: boolean;
   samLockTimer: number;
   samCooldown: number;
@@ -95,14 +103,17 @@ export interface ShipEntity {
 }
 
 const MAX_SHIPS = 4;
-const CONVOY_ORBIT_RADIUS = 9800; // Stays inside 7–13 km ring around CVN-76
+const CONVOY_ORBIT_RADIUS = 18200; // Stays inside 16–21 km (~8.5–11.5 NM) band around CVN-76
+const CONVOY_RESPAWN_DELAY_S = 25.0;
+const MIN_PLAYER_SPAWN_CLEARANCE_M = 14000;
 const CONVOY_SPEED_MPS = 8.23; // ~16 kts
 const CONVOY_START_BEARING_RAD = THREE.MathUtils.degToRad(15); // ~015° NNE of CVN-76
 const CIWS_HARPOON_RANGE_M = 1600;
 const CIWS_PLAYER_RANGE_M = 2400;
 const CIWS_REACQUIRE_DELAY_S = 0.85;
 const CIWS_MUZZLE_VEL = 1150;
-const SAM_MAX_RANGE_M = 14000;
+const DDG_SAM_MAX_RANGE_M = 19000;
+const FFG_SAM_MAX_RANGE_M = 10000;
 const SAM_MIN_ALT_M = 40;
 const GRAVITY = 9.81;
 const DEG_TO_RAD = Math.PI / 180;
@@ -191,6 +202,7 @@ export class EnemyFleetManager {
   // Shared materials
   private readonly hullMat: THREE.MeshStandardMaterial;
   private readonly ciwsDomeMat: THREE.MeshStandardMaterial;
+  private readonly thermalHotMat: THREE.MeshStandardMaterial;
   private readonly fireGeo: THREE.BufferGeometry;
 
   // Single pooled nav-light THREE.Points for all 4 ships (1 draw call)
@@ -240,13 +252,20 @@ export class EnemyFleetManager {
       roughness: 0.42,
       metalness: 0.3,
     });
+    this.thermalHotMat = new THREE.MeshStandardMaterial({
+      color: 0x262c33,
+      emissive: 0x000000,
+      emissiveIntensity: 0,
+      roughness: 0.65,
+      metalness: 0.25,
+    });
     this.fireGeo = new THREE.PlaneGeometry(14, 18);
 
-    // Pre-allocate the 4-ship hostile convoy
-    this.ships.push(this.createShipEntity(0, 'DDG', 'DDG', 'DESTROYER', 200, 77.5, 10.0, 22.0, 420, -160, true, 0.6));
-    this.ships.push(this.createShipEntity(1, 'FFG', 'FFG', 'FRIGATE', 120, 57.5, 7.8, 18.0, -380, 320, true, 0.4));
-    this.ships.push(this.createShipEntity(2, 'CARGO', 'CRG', 'CARGO FREIGHTER', 100, 70.0, 11.5, 20.0, 60, -340, false, 0.0));
-    this.ships.push(this.createShipEntity(3, 'CARGO', 'CRG', 'SUPPLY FREIGHTER', 100, 70.0, 11.5, 20.0, -180, 90, false, 0.0));
+    // Pre-allocate the 4-ship hostile convoy (Priority 1: DDG, 2: FFG, 3: 2x CARGO)
+    this.ships.push(this.createShipEntity(0, 'DDG', 'DDG', 'DESTROYER', 200, 82.5, 10.6, 26.5, 520, -180, true, 0.6));
+    this.ships.push(this.createShipEntity(1, 'FFG', 'FFG', 'FRIGATE', 120, 55.0, 7.4, 19.5, -460, 420, true, 0.4));
+    this.ships.push(this.createShipEntity(2, 'CARGO', 'CRG', 'CARGO FREIGHTER', 100, 72.5, 12.2, 23.0, 80, -420, false, 0.0));
+    this.ships.push(this.createShipEntity(3, 'CARGO', 'CRG', 'SUPPLY FREIGHTER', 100, 72.5, 12.2, 23.0, -220, 110, false, 0.0));
 
     for (let i = 0; i < MAX_SHIPS; i++) {
       const sh = this.ships[i];
@@ -257,6 +276,8 @@ export class EnemyFleetManager {
         shipClass: sh.shipClass,
         code: sh.code,
         name: sh.name,
+        priority: sh.priority,
+        threatTag: sh.threatTag,
         x: 0,
         y: 0,
         z: 0,
@@ -366,6 +387,28 @@ export class EnemyFleetManager {
     return this.shipsSunkCount;
   }
 
+  public getRespawnCountdown(): number {
+    return this.fleetEnabled && this.aliveCount === 0 ? Math.max(0, this.convoyRespawnTimer) : 0;
+  }
+
+  public setFlirThermalBoost(active: boolean): void {
+    if (active) {
+      this.hullMat.emissive.setHex(0x6e7884);
+      this.hullMat.emissiveIntensity = 0.42;
+      this.ciwsDomeMat.emissive.setHex(0x9aa4b0);
+      this.ciwsDomeMat.emissiveIntensity = 0.55;
+      this.thermalHotMat.emissive.setHex(0xffffff);
+      this.thermalHotMat.emissiveIntensity = 1.95;
+    } else {
+      this.hullMat.emissive.setHex(0x000000);
+      this.hullMat.emissiveIntensity = 0;
+      this.ciwsDomeMat.emissive.setHex(0x000000);
+      this.ciwsDomeMat.emissiveIntensity = 0;
+      this.thermalHotMat.emissive.setHex(0x000000);
+      this.thermalHotMat.emissiveIntensity = 0;
+    }
+  }
+
   public isRwrLockedByShip(): boolean {
     return this.rwrLockedByShip;
   }
@@ -391,7 +434,7 @@ export class EnemyFleetManager {
       const s = this.ships[i];
       s.samLocking = false;
       s.samLockTimer = 0;
-      s.samCooldown = 6.0;
+      s.samCooldown = 5.0 + i * 1.5;
       s.ciwsTargetType = 'NONE';
       s.ciwsTargetMissileIdx = -1;
       s.ciwsTrackTime = 0;
@@ -426,12 +469,12 @@ export class EnemyFleetManager {
     }
   }
 
-  public toggleFleet(carrierPos: THREE.Vector3): boolean {
+  public toggleFleet(carrierPos: THREE.Vector3, playerPos?: THREE.Vector3): boolean {
     if (!this.fleetEnabled) {
       this.fleetEnabled = true;
       this.convoyRespawnTimer = 0;
       this.clearThreatLocks();
-      this.spawnConvoy(carrierPos);
+      this.spawnConvoy(carrierPos, playerPos);
       return true;
     }
 
@@ -458,8 +501,42 @@ export class EnemyFleetManager {
     return false;
   }
 
-  public spawnConvoy(carrierPos: THREE.Vector3): void {
-    this.convoyAngleRad = -Math.PI * 0.5 + CONVOY_START_BEARING_RAD;
+  private pickSafeConvoyAngle(carrierPos: THREE.Vector3, playerPos?: THREE.Vector3): number {
+    const defaultAngle = -Math.PI * 0.5 + CONVOY_START_BEARING_RAD;
+    if (!playerPos) return defaultAngle;
+
+    let bestIdealAngle = defaultAngle;
+    let bestIdealScore = Infinity;
+    let bestFallbackAngle = defaultAngle;
+    let bestFallbackDist = -1;
+
+    for (let i = 0; i < 36; i++) {
+      const ang = defaultAngle + (i * Math.PI * 2) / 36;
+      const cx = carrierPos.x + Math.cos(ang) * CONVOY_ORBIT_RADIUS;
+      const cz = carrierPos.z + Math.sin(ang) * CONVOY_ORBIT_RADIUS;
+      const dPlayer = Math.hypot(cx - playerPos.x, cz - playerPos.z);
+
+      if (dPlayer >= 16000 && dPlayer <= 21000) {
+        const score = Math.abs(dPlayer - 18500);
+        if (score < bestIdealScore) {
+          bestIdealScore = score;
+          bestIdealAngle = ang;
+        }
+      }
+      if (dPlayer >= MIN_PLAYER_SPAWN_CLEARANCE_M && dPlayer > bestFallbackDist) {
+        bestFallbackDist = dPlayer;
+        bestFallbackAngle = ang;
+      } else if (bestFallbackDist < MIN_PLAYER_SPAWN_CLEARANCE_M && dPlayer > bestFallbackDist) {
+        bestFallbackDist = dPlayer;
+        bestFallbackAngle = ang;
+      }
+    }
+
+    return bestIdealScore < Infinity ? bestIdealAngle : bestFallbackAngle;
+  }
+
+  public spawnConvoy(carrierPos: THREE.Vector3, playerPos?: THREE.Vector3): void {
+    this.convoyAngleRad = this.pickSafeConvoyAngle(carrierPos, playerPos);
     const cx = carrierPos.x + Math.cos(this.convoyAngleRad) * CONVOY_ORBIT_RADIUS;
     const cz = carrierPos.z + Math.sin(this.convoyAngleRad) * CONVOY_ORBIT_RADIUS;
 
@@ -482,7 +559,7 @@ export class EnemyFleetManager {
       s.smokeAccum = 0;
       s.samLocking = false;
       s.samLockTimer = 0;
-      s.samCooldown = 5.0 + i * 1.5;
+      s.samCooldown = 4.5 + i * 2.0;
       s.ciwsTargetType = 'NONE';
       s.ciwsTargetMissileIdx = -1;
       s.ciwsTrackTime = 0;
@@ -671,7 +748,7 @@ export class EnemyFleetManager {
       this.callbacks.onShipSunk(s.pos, s.name);
 
       if (this.aliveCount === 0 && this.fleetEnabled) {
-        this.convoyRespawnTimer = 14.0;
+        this.convoyRespawnTimer = CONVOY_RESPAWN_DELAY_S;
       }
       return true;
     }
@@ -705,11 +782,12 @@ export class EnemyFleetManager {
       return;
     }
 
-    // Respawn a fresh convoy 14s after sinking all 4 ships
+    // Respawn a fresh convoy 25s after sinking all 4 ships (guaranteed >=14km from player)
     if (this.aliveCount === 0 && this.convoyRespawnTimer > 0) {
-      this.convoyRespawnTimer -= dt;
+      this.convoyRespawnTimer = Math.max(0, this.convoyRespawnTimer - dt);
       if (this.convoyRespawnTimer <= 0 && !this.hasVisibleShip()) {
-        this.spawnConvoy(carrierPos);
+        this.spawnConvoy(carrierPos, playerPos);
+        this.callbacks.onConvoyRespawned?.();
       }
     }
 
@@ -882,8 +960,8 @@ export class EnemyFleetManager {
 
       const distToPlayer = s.pos.distanceTo(playerPos);
 
-      // DDG Surface-to-Air Missile (SAM) launcher — disabled when crippled below 50% HP
-      if (s.shipClass === 'DDG' && !s.crippled) {
+      // DDG (19km, 8-12s) & FFG (10km, 14-18s) SAM launchers — disabled when crippled below 50% HP
+      if (s.hasSam && !s.crippled) {
         if (s.samCooldown > 0) {
           s.samCooldown = Math.max(0, s.samCooldown - dt);
         }
@@ -891,22 +969,23 @@ export class EnemyFleetManager {
           engagePlayer &&
           this.playerLaunchGraceTimer <= 0 &&
           s.samCooldown <= 0 &&
-          activeEnemyMissileCount < 2 &&
-          distToPlayer <= SAM_MAX_RANGE_M &&
+          activeEnemyMissileCount < 3 &&
+          distToPlayer <= s.samMaxRangeM &&
           playerPos.y > SAM_MIN_ALT_M
         ) {
           s.samLocking = true;
           s.samLockTimer += dt;
           anySamLock = true;
-          if (s.samLockTimer >= 2.6) {
+          if (s.samLockTimer >= s.samLockDuration) {
             s.samLockTimer = 0;
             s.samLocking = false;
-            s.samCooldown = 14.0 + Math.random() * 4.5;
+            s.samCooldown =
+              s.samCooldownMin + Math.random() * (s.samCooldownMax - s.samCooldownMin);
             this.tmpVecA.copy(s.vlsLocalOffset).applyEuler(s.root.rotation).add(s.pos);
             this.tmpDir.subVectors(playerPos, this.tmpVecA);
             this.tmpDir.y = Math.max(this.tmpDir.y, Math.hypot(this.tmpDir.x, this.tmpDir.z) * 0.58);
             this.tmpDir.normalize();
-            this.tmpVecB.copy(this.tmpDir).multiplyScalar(195);
+            this.tmpVecB.copy(this.tmpDir).multiplyScalar(205);
             this.callbacks.onLaunchSam(this.tmpVecA, this.tmpVecB, this.tmpDir);
           }
         } else {
@@ -1119,6 +1198,7 @@ export class EnemyFleetManager {
   public dispose(): void {
     this.hullMat.dispose();
     this.ciwsDomeMat.dispose();
+    this.thermalHotMat.dispose();
     this.fireGeo.dispose();
     this.navGeo.dispose();
     (this.navPoints.material as THREE.Material).dispose();
@@ -1174,11 +1254,20 @@ export class EnemyFleetManager {
     root.name = `ship-${id}-${code.toLowerCase()}`;
     root.visible = false;
 
+    const priority: 1 | 2 | 3 = shipClass === 'DDG' ? 1 : shipClass === 'FFG' ? 2 : 3;
+    const threatTag =
+      shipClass === 'DDG' ? 'SAM+CIWS' : shipClass === 'FFG' ? 'SAM/CIWS' : 'UNARMED';
+    const hasSam = shipClass === 'DDG' || shipClass === 'FFG';
+    const samMaxRangeM = shipClass === 'DDG' ? DDG_SAM_MAX_RANGE_M : FFG_SAM_MAX_RANGE_M;
+    const samCooldownMin = shipClass === 'DDG' ? 8.0 : 14.0;
+    const samCooldownMax = shipClass === 'DDG' ? 12.0 : 18.0;
+    const samLockDuration = shipClass === 'DDG' ? 2.2 : 2.6;
+
     let radarMesh: THREE.Mesh | null = null;
     let ciwsTurretPivot: THREE.Group | null = null;
-    const ciwsLocalOffset = new THREE.Vector3(0, shipClass === 'DDG' ? 14.5 : 11.4, shipClass === 'DDG' ? 24 : 16);
-    const vlsLocalOffset = new THREE.Vector3(0, 8.2, -38);
-    const fireLocalOffset = new THREE.Vector3(0, shipClass === 'CARGO' ? 13.0 : 12.0, shipClass === 'CARGO' ? 6.0 : -4.0);
+    const ciwsLocalOffset = new THREE.Vector3(0, shipClass === 'DDG' ? 15.2 : 11.4, shipClass === 'DDG' ? 26 : 16);
+    const vlsLocalOffset = new THREE.Vector3(0, shipClass === 'DDG' ? 8.4 : 6.4, shipClass === 'DDG' ? -44 : -26);
+    const fireLocalOffset = new THREE.Vector3(0, shipClass === 'CARGO' ? 14.5 : 13.0, shipClass === 'CARGO' ? 6.0 : -4.0);
 
     if (shipClass === 'DDG') {
       const hullMesh = new THREE.Mesh(this.buildDestroyerHull(), this.hullMat);
@@ -1186,8 +1275,8 @@ export class EnemyFleetManager {
       hullMesh.receiveShadow = false;
       root.add(hullMesh);
 
-      radarMesh = new THREE.Mesh(this.buildRadarBar(10.5, 1.3), this.ciwsDomeMat);
-      radarMesh.position.set(0, 23.6, -8);
+      radarMesh = new THREE.Mesh(this.buildRadarBar(12.0, 1.45), this.ciwsDomeMat);
+      radarMesh.position.set(0, 27.2, -10);
       root.add(radarMesh);
 
       ciwsTurretPivot = this.buildCiwsTurret();
@@ -1199,20 +1288,25 @@ export class EnemyFleetManager {
       hullMesh.receiveShadow = false;
       root.add(hullMesh);
 
-      radarMesh = new THREE.Mesh(this.buildRadarBar(7.8, 1.0), this.ciwsDomeMat);
-      radarMesh.position.set(0, 19.6, -6);
+      radarMesh = new THREE.Mesh(this.buildRadarBar(7.4, 0.95), this.ciwsDomeMat);
+      radarMesh.position.set(0, 19.8, -6);
       root.add(radarMesh);
 
       ciwsTurretPivot = this.buildCiwsTurret();
       ciwsTurretPivot.position.copy(ciwsLocalOffset);
       root.add(ciwsTurretPivot);
     } else {
-      // Single merged draw call per cargo freighter!
       const hullMesh = new THREE.Mesh(this.buildCargoHull(id % 2 === 1), this.hullMat);
       hullMesh.castShadow = false;
       hullMesh.receiveShadow = false;
       root.add(hullMesh);
     }
+
+    // 1 merged thermal hot-spot mesh per ship (funnels/stacks/vents) for crisp FLIR signatures
+    const thermalMesh = new THREE.Mesh(this.buildThermalParts(shipClass), this.thermalHotMat);
+    thermalMesh.castShadow = false;
+    thermalMesh.receiveShadow = false;
+    root.add(thermalMesh);
 
     this.group.add(root);
 
@@ -1248,6 +1342,8 @@ export class EnemyFleetManager {
       shipClass,
       code,
       name,
+      priority,
+      threatTag,
       active: false,
       sinking: false,
       crippled: false,
@@ -1262,6 +1358,11 @@ export class EnemyFleetManager {
       formForwardM,
       formRightM,
       phaseSeed: id * 1.9,
+      hasSam,
+      samMaxRangeM,
+      samCooldownMin,
+      samCooldownMax,
+      samLockDuration,
       samLocking: false,
       samLockTimer: 0,
       samCooldown: 6.0,
@@ -1297,89 +1398,122 @@ export class EnemyFleetManager {
     };
   }
 
+  private buildThermalParts(shipClass: ShipClass): THREE.BufferGeometry {
+    const parts: ColoredGeoPart[] = [];
+    if (shipClass === 'DDG') {
+      for (const fz of [-2, 14]) {
+        const cap = new THREE.BoxGeometry(5.8, 1.8, 7.2);
+        cap.translate(0, 19.6, fz);
+        parts.push({ geo: cap, color: 0xffffff });
+      }
+      const fwdVent = new THREE.BoxGeometry(6.8, 1.2, 6.2);
+      fwdVent.translate(0, 7.6, -44);
+      parts.push({ geo: fwdVent, color: 0xffffff });
+    } else if (shipClass === 'FFG') {
+      const funnel = new THREE.BoxGeometry(4.4, 1.6, 5.4);
+      funnel.translate(0, 13.8, 4);
+      parts.push({ geo: funnel, color: 0xffffff });
+      const aftVent = new THREE.BoxGeometry(4.8, 1.0, 4.2);
+      aftVent.translate(0, 10.6, 16);
+      parts.push({ geo: aftVent, color: 0xffffff });
+    } else {
+      const stack = new THREE.BoxGeometry(6.4, 3.6, 7.6);
+      stack.translate(0, 24.6, 54);
+      parts.push({ geo: stack, color: 0xffffff });
+      const boiler = new THREE.BoxGeometry(10.0, 2.2, 8.0);
+      boiler.translate(0, 19.6, 48);
+      parts.push({ geo: boiler, color: 0xffffff });
+    }
+    return mergeColoredGeometries(parts);
+  }
+
   private buildDestroyerHull(): THREE.BufferGeometry {
-    const HULL_GRAY = 0x4b5561;
-    const DECK_DARK = 0x2f363f;
-    const BOOT_DARK = 0x1d232b;
-    const SUPER_GRAY = 0x5c6775;
-    const WINDOW_DARK = 0x141a22;
+    const HULL_GRAY = 0x3e4752;
+    const DECK_DARK = 0x282e36;
+    const BOOT_DARK = 0x181d24;
+    const SUPER_GRAY = 0x525c68;
+    const WINDOW_DARK = 0x11171e;
     const PAD_MARK = 0xd6b842;
 
     const parts: ColoredGeoPart[] = [];
 
-    // Main lower waterline boot-topping & hull
-    const boot = new THREE.BoxGeometry(19.0, 4.0, 128);
+    // 165m dark-gunmetal stealth hull
+    const boot = new THREE.BoxGeometry(20.2, 4.2, 136);
     boot.translate(0, -1.2, 6);
     parts.push({ geo: boot, color: BOOT_DARK });
 
-    const mainHull = new THREE.BoxGeometry(19.8, 5.8, 122);
-    mainHull.translate(0, 3.2, 8);
+    const mainHull = new THREE.BoxGeometry(21.2, 6.2, 130);
+    mainHull.translate(0, 3.4, 8);
     parts.push({ geo: mainHull, color: HULL_GRAY });
 
     // Pointed flared stealth bow (-Z)
-    const bow = new THREE.ConeGeometry(10.0, 34, 4);
+    const bow = new THREE.ConeGeometry(10.6, 36, 4);
     bow.rotateY(Math.PI * 0.25);
     bow.rotateX(-Math.PI / 2);
     bow.scale(1.0, 0.56, 1.0);
-    bow.translate(0, 3.6, -68);
+    bow.translate(0, 3.8, -72);
     parts.push({ geo: bow, color: HULL_GRAY });
 
     // Main weather deck
-    const deck = new THREE.BoxGeometry(18.6, 0.5, 118);
-    deck.translate(0, 6.2, 8);
+    const deck = new THREE.BoxGeometry(19.8, 0.5, 126);
+    deck.translate(0, 6.6, 8);
     parts.push({ geo: deck, color: DECK_DARK });
 
     // Aft helipad markings
-    const pad = new THREE.CylinderGeometry(7.2, 7.2, 0.2, 16);
-    pad.translate(0, 6.5, 56);
+    const pad = new THREE.CylinderGeometry(7.6, 7.6, 0.22, 16);
+    pad.translate(0, 6.9, 60);
     parts.push({ geo: pad, color: PAD_MARK });
-    const padIn = new THREE.CylinderGeometry(6.3, 6.3, 0.26, 16);
-    padIn.translate(0, 6.52, 56);
+    const padIn = new THREE.CylinderGeometry(6.6, 6.6, 0.28, 16);
+    padIn.translate(0, 6.92, 60);
     parts.push({ geo: padIn, color: DECK_DARK });
 
     // Forward 5-inch Mk 45 turret + barrel
-    const turret = new THREE.BoxGeometry(4.2, 2.8, 5.0);
-    turret.translate(0, 7.8, -50);
+    const turret = new THREE.BoxGeometry(4.4, 3.0, 5.2);
+    turret.translate(0, 8.2, -55);
     parts.push({ geo: turret, color: SUPER_GRAY });
-    const barrel = new THREE.CylinderGeometry(0.28, 0.35, 7.8, 6);
+    const barrel = new THREE.CylinderGeometry(0.3, 0.36, 8.4, 6);
     barrel.rotateX(Math.PI / 2);
-    barrel.translate(0, 8.1, -55.5);
+    barrel.translate(0, 8.5, -60.5);
     parts.push({ geo: barrel, color: BOOT_DARK });
 
-    // VLS cell block
-    const vls = new THREE.BoxGeometry(7.6, 1.2, 8.4);
-    vls.translate(0, 6.8, -38);
+    // Prominent raised forward VLS cell block
+    const vls = new THREE.BoxGeometry(8.6, 1.6, 9.6);
+    vls.translate(0, 7.4, -44);
     parts.push({ geo: vls, color: DECK_DARK });
 
     // Forward stealth bridge superstructure
-    const superFwd = new THREE.BoxGeometry(14.5, 7.5, 34);
-    superFwd.translate(0, 10.0, -14);
+    const superFwd = new THREE.BoxGeometry(15.6, 8.2, 36);
+    superFwd.translate(0, 10.6, -15);
     parts.push({ geo: superFwd, color: SUPER_GRAY });
 
-    const bridge = new THREE.BoxGeometry(11.4, 4.2, 14);
-    bridge.translate(0, 15.6, -16);
+    const bridge = new THREE.BoxGeometry(12.2, 4.6, 15);
+    bridge.translate(0, 16.6, -17);
     parts.push({ geo: bridge, color: SUPER_GRAY });
 
-    const winBand = new THREE.BoxGeometry(11.6, 1.1, 4.2);
-    winBand.translate(0, 16.3, -21.2);
+    const winBand = new THREE.BoxGeometry(12.4, 1.2, 4.4);
+    winBand.translate(0, 17.3, -22.6);
     parts.push({ geo: winBand, color: WINDOW_DARK });
 
-    // Enclosed mast tower
-    const mast = new THREE.CylinderGeometry(1.1, 2.8, 8.2, 6);
-    mast.translate(0, 19.6, -8);
-    parts.push({ geo: mast, color: SUPER_GRAY });
+    // Twin prominent masts (tall forward stealth mast + aft sensor mast)
+    const foreMast = new THREE.CylinderGeometry(1.15, 3.0, 10.6, 6);
+    foreMast.translate(0, 21.6, -10);
+    parts.push({ geo: foreMast, color: SUPER_GRAY });
+
+    const aftMast = new THREE.CylinderGeometry(0.85, 2.1, 8.2, 6);
+    aftMast.translate(0, 19.6, 18);
+    parts.push({ geo: aftMast, color: SUPER_GRAY });
 
     // Twin angled exhaust stacks & aft hangar deckhouse
-    const hangar = new THREE.BoxGeometry(13.6, 6.6, 26);
-    hangar.translate(0, 9.6, 20);
+    const hangar = new THREE.BoxGeometry(14.6, 7.2, 28);
+    hangar.translate(0, 10.2, 22);
     parts.push({ geo: hangar, color: SUPER_GRAY });
 
-    for (const fz of [-1, 13]) {
-      const stack = new THREE.BoxGeometry(6.2, 4.8, 7.5);
-      stack.translate(0, 15.2, fz);
+    for (const fz of [-2, 14]) {
+      const stack = new THREE.BoxGeometry(6.6, 5.4, 8.0);
+      stack.translate(0, 16.2, fz);
       parts.push({ geo: stack, color: HULL_GRAY });
-      const soot = new THREE.BoxGeometry(5.0, 0.7, 6.0);
-      soot.translate(0, 17.8, fz);
+      const soot = new THREE.BoxGeometry(5.2, 0.8, 6.4);
+      soot.translate(0, 19.0, fz);
       parts.push({ geo: soot, color: BOOT_DARK });
     }
 
@@ -1387,142 +1521,151 @@ export class EnemyFleetManager {
   }
 
   private buildFrigateHull(): THREE.BufferGeometry {
-    const HULL_GRAY = 0x55606c;
-    const DECK_DARK = 0x343c46;
-    const BOOT_DARK = 0x1e242c;
-    const SUPER_GRAY = 0x677380;
+    const HULL_GRAY = 0x596573;
+    const DECK_DARK = 0x353e48;
+    const BOOT_DARK = 0x1e252d;
+    const SUPER_GRAY = 0x6c7886;
     const WINDOW_DARK = 0x141b22;
 
     const parts: ColoredGeoPart[] = [];
 
-    const boot = new THREE.BoxGeometry(14.8, 3.4, 96);
+    // Noticeably sleeker 110m single-mast escort frigate
+    const boot = new THREE.BoxGeometry(14.0, 3.2, 90);
     boot.translate(0, -1.0, 4);
     parts.push({ geo: boot, color: BOOT_DARK });
 
-    const hull = new THREE.BoxGeometry(15.4, 5.0, 92);
-    hull.translate(0, 2.6, 5);
+    const hull = new THREE.BoxGeometry(14.8, 4.8, 86);
+    hull.translate(0, 2.5, 5);
     parts.push({ geo: hull, color: HULL_GRAY });
 
-    const bow = new THREE.ConeGeometry(7.8, 26, 4);
+    const bow = new THREE.ConeGeometry(7.4, 24, 4);
     bow.rotateY(Math.PI * 0.25);
     bow.rotateX(-Math.PI / 2);
     bow.scale(1.0, 0.56, 1.0);
-    bow.translate(0, 3.0, -52);
+    bow.translate(0, 2.8, -48);
     parts.push({ geo: bow, color: HULL_GRAY });
 
-    const deck = new THREE.BoxGeometry(14.4, 0.45, 88);
-    deck.translate(0, 5.2, 5);
+    const deck = new THREE.BoxGeometry(13.8, 0.45, 82);
+    deck.translate(0, 5.0, 5);
     parts.push({ geo: deck, color: DECK_DARK });
 
-    // Forward gun turret
-    const turret = new THREE.BoxGeometry(3.4, 2.2, 3.8);
-    turret.translate(0, 6.4, -36);
+    // Forward gun turret & compact VLS deck
+    const turret = new THREE.BoxGeometry(3.2, 2.1, 3.6);
+    turret.translate(0, 6.2, -34);
     parts.push({ geo: turret, color: SUPER_GRAY });
-    const barrel = new THREE.CylinderGeometry(0.22, 0.28, 6.0, 6);
+    const barrel = new THREE.CylinderGeometry(0.2, 0.26, 5.8, 6);
     barrel.rotateX(Math.PI / 2);
-    barrel.translate(0, 6.6, -40.5);
+    barrel.translate(0, 6.4, -38.5);
     parts.push({ geo: barrel, color: BOOT_DARK });
 
-    // Compact superstructure & mast
-    const superBox = new THREE.BoxGeometry(11.6, 5.8, 28);
-    superBox.translate(0, 8.2, -10);
+    const vls = new THREE.BoxGeometry(5.8, 1.0, 6.0);
+    vls.translate(0, 5.6, -26);
+    parts.push({ geo: vls, color: DECK_DARK });
+
+    // Single-mast compact superstructure
+    const superBox = new THREE.BoxGeometry(11.0, 5.6, 26);
+    superBox.translate(0, 8.0, -9);
     parts.push({ geo: superBox, color: SUPER_GRAY });
 
-    const bridge = new THREE.BoxGeometry(9.6, 3.4, 11);
-    bridge.translate(0, 12.6, -12);
+    const bridge = new THREE.BoxGeometry(9.0, 3.2, 10);
+    bridge.translate(0, 12.2, -11);
     parts.push({ geo: bridge, color: SUPER_GRAY });
 
-    const win = new THREE.BoxGeometry(9.8, 0.9, 3.4);
-    win.translate(0, 13.2, -16.0);
+    const win = new THREE.BoxGeometry(9.2, 0.85, 3.2);
+    win.translate(0, 12.8, -14.8);
     parts.push({ geo: win, color: WINDOW_DARK });
 
-    const mast = new THREE.CylinderGeometry(0.85, 2.1, 7.0, 6);
+    const mast = new THREE.CylinderGeometry(0.78, 2.0, 7.6, 6);
     mast.translate(0, 16.0, -6);
     parts.push({ geo: mast, color: SUPER_GRAY });
 
-    const hangar = new THREE.BoxGeometry(11.0, 5.4, 18);
-    hangar.translate(0, 7.8, 16);
+    const funnel = new THREE.BoxGeometry(4.6, 3.6, 5.6);
+    funnel.translate(0, 11.4, 4);
+    parts.push({ geo: funnel, color: HULL_GRAY });
+
+    const hangar = new THREE.BoxGeometry(10.2, 5.0, 17);
+    hangar.translate(0, 7.6, 16);
     parts.push({ geo: hangar, color: SUPER_GRAY });
 
     return mergeColoredGeometries(parts);
   }
 
   private buildCargoHull(altPalette: boolean): THREE.BufferGeometry {
-    const HULL_LOWER = 0x5c2621; // rust-oxide anti-fouling red
-    const HULL_UPPER = altPalette ? 0x26323d : 0x2d3a46;
-    const DECK_GRAY = 0x424a52;
-    const BRIDGE_WHITE = 0xdce2e8;
+    const HULL_LOWER = 0x6b2820; // rust-oxide anti-fouling red
+    const HULL_UPPER = altPalette ? 0x263440 : 0x2e3e4d;
+    const DECK_GRAY = 0x454e56;
+    const BRIDGE_WHITE = 0xf0f4f8;
     const WINDOW_DARK = 0x161d24;
-    const FUNNEL_COL = altPalette ? 0xc26c22 : 0x9e2d2d;
-    const CRANE_YELLOW = 0xd19f2c;
+    const FUNNEL_COL = altPalette ? 0xe07b22 : 0xc42d2d;
+    const CRANE_YELLOW = 0xeab308;
 
     const parts: ColoredGeoPart[] = [];
 
-    // Bulky merchant hull (140m long, 23m beam)
-    const lower = new THREE.BoxGeometry(22.4, 4.4, 124);
+    // Wide boxy merchant hull (145m long, 24.4m beam)
+    const lower = new THREE.BoxGeometry(23.8, 4.4, 128);
     lower.translate(0, -1.0, 2);
     parts.push({ geo: lower, color: HULL_LOWER });
 
-    const upper = new THREE.BoxGeometry(23.0, 7.6, 128);
-    upper.translate(0, 4.4, 0);
+    const upper = new THREE.BoxGeometry(24.4, 7.8, 132);
+    upper.translate(0, 4.5, 0);
     parts.push({ geo: upper, color: HULL_UPPER });
 
     // Blunt merchant bow (-Z)
-    const bow = new THREE.ConeGeometry(11.5, 22, 4);
+    const bow = new THREE.ConeGeometry(12.2, 24, 4);
     bow.rotateY(Math.PI * 0.25);
     bow.rotateX(-Math.PI / 2);
     bow.scale(1.0, 0.72, 1.0);
-    bow.translate(0, 4.2, -70);
+    bow.translate(0, 4.3, -72);
     parts.push({ geo: bow, color: HULL_UPPER });
 
     // Main deck
-    const deck = new THREE.BoxGeometry(22.2, 0.5, 124);
-    deck.translate(0, 8.3, 0);
+    const deck = new THREE.BoxGeometry(23.6, 0.5, 128);
+    deck.translate(0, 8.5, 0);
     parts.push({ geo: deck, color: DECK_GRAY });
 
-    // Tall aft bridge accommodation superstructure
-    const bridgeBase = new THREE.BoxGeometry(19.5, 11.5, 15.0);
-    bridgeBase.translate(0, 14.2, 48);
+    // Tall crisp white aft bridge accommodation tower
+    const bridgeBase = new THREE.BoxGeometry(21.0, 12.6, 16.0);
+    bridgeBase.translate(0, 14.9, 50);
     parts.push({ geo: bridgeBase, color: BRIDGE_WHITE });
 
-    const bridgeWings = new THREE.BoxGeometry(22.2, 3.0, 6.0);
-    bridgeWings.translate(0, 19.6, 44);
+    const bridgeWings = new THREE.BoxGeometry(23.8, 3.2, 6.5);
+    bridgeWings.translate(0, 20.6, 46);
     parts.push({ geo: bridgeWings, color: BRIDGE_WHITE });
 
-    const win = new THREE.BoxGeometry(21.4, 1.2, 2.2);
-    win.translate(0, 19.8, 41.2);
+    const win = new THREE.BoxGeometry(22.8, 1.3, 2.4);
+    win.translate(0, 20.8, 43.0);
     parts.push({ geo: win, color: WINDOW_DARK });
 
-    const funnel = new THREE.BoxGeometry(5.6, 6.0, 7.0);
-    funnel.translate(0, 22.8, 52);
+    const funnel = new THREE.BoxGeometry(6.2, 6.8, 7.4);
+    funnel.translate(0, 24.0, 54);
     parts.push({ geo: funnel, color: FUNNEL_COL });
 
-    // Colored ISO shipping container stacks across mid-deck
+    // Tall, brightly colored high-contrast ISO shipping container stacks (red/orange/blue/yellow)
     const palette = altPalette
-      ? [0x285a8a, 0xc48b28, 0x2c6b4f, 0xa63a2a, 0xb85a26]
-      : [0xa63a2a, 0x285a8a, 0xb85a26, 0x2c6b4f, 0xc48b28];
+      ? [0x1e6bb8, 0xeab308, 0xd93829, 0xe87a1e]
+      : [0xd93829, 0xe87a1e, 0x1e6bb8, 0xeab308];
 
-    const zRows = [-42, -26, -10, 6, 22];
+    const zRows = [-44, -27, -10, 7, 24];
     for (let r = 0; r < zRows.length; r++) {
       const z = zRows[r];
-      const tiers = altPalette ? (r % 2 === 0 ? 3 : 2) : (r % 3 === 1 ? 3 : 2);
-      for (const lane of [-6.4, 0, 6.4]) {
+      const tiers = altPalette ? (r % 2 === 0 ? 4 : 3) : (r % 3 === 1 ? 4 : 3);
+      for (const lane of [-6.8, 0, 6.8]) {
         const col = palette[(r * 3 + (lane < 0 ? 0 : lane > 0 ? 2 : 1)) % palette.length];
-        const h = tiers * 2.6;
-        const stack = new THREE.BoxGeometry(5.6, h, 13.4);
-        stack.translate(lane, 8.5 + h * 0.5, z);
+        const h = tiers * 2.9;
+        const stack = new THREE.BoxGeometry(6.1, h, 14.2);
+        stack.translate(lane, 8.7 + h * 0.5, z);
         parts.push({ geo: stack, color: col });
       }
     }
 
-    // Two cargo deck cranes
-    for (const cz of [-18, 14]) {
-      const post = new THREE.CylinderGeometry(0.9, 1.1, 10.5, 6);
-      post.translate(0, 13.5, cz);
+    // Two yellow cargo deck cranes
+    for (const cz of [-18, 15]) {
+      const post = new THREE.CylinderGeometry(0.95, 1.15, 11.5, 6);
+      post.translate(0, 14.2, cz);
       parts.push({ geo: post, color: CRANE_YELLOW });
-      const boom = new THREE.BoxGeometry(1.1, 1.0, 15.0);
+      const boom = new THREE.BoxGeometry(1.15, 1.05, 16.0);
       boom.rotateX(-0.35);
-      boom.translate(0, 19.6, cz - 5.5);
+      boom.translate(0, 20.6, cz - 5.8);
       parts.push({ geo: boom, color: CRANE_YELLOW });
     }
 

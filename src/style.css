@@ -339,6 +339,18 @@ body,
   box-shadow: 0 0 16px rgba(255, 158, 44, 0.5), inset 0 0 10px rgba(234, 88, 12, 0.34);
 }
 
+.rt-btn-tgp {
+  border-color: rgba(226, 232, 240, 0.65);
+  background: rgba(15, 23, 34, 0.86);
+  color: #f1f5f9;
+}
+
+.rt-btn-tgp:hover {
+  border-color: #ffffff;
+  background: rgba(30, 41, 59, 0.92);
+  color: #ffffff;
+}
+
 /* Top-right [F3] Telemetry & Drop-In Assets panel */
 .rt-telemetry {
   position: fixed;

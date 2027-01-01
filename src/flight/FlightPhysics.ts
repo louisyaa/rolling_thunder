@@ -138,6 +138,8 @@ export class FlightPhysics {
   private cameraGOffset = 0;
   private cameraShakeIntensity = 0;
   private externalShake = 0;
+  private tgpModeActive = false;
+  private attitudeHoldEngaged = false;
 
   // Particle pools (1 draw call each: catapult steam + ocean splash)
   private readonly steamPool: PuffParticle[] = [];
@@ -206,6 +208,7 @@ export class FlightPhysics {
     pitchInput: 0,
     rollInput: 0,
     yawInput: 0,
+    attitudeHold: false,
   };
 
   constructor(carrier: Carrier, callbacks: FlightEventCallbacks = {}) {
@@ -383,6 +386,13 @@ export class FlightPhysics {
     return this.invertPitch;
   }
 
+  public setTgpMode(active: boolean): void {
+    this.tgpModeActive = active;
+    if (!active) {
+      this.attitudeHoldEngaged = false;
+    }
+  }
+
   public toggleInvertPitch(): boolean {
     this.invertPitch = !this.invertPitch;
     return this.invertPitch;
@@ -487,6 +497,7 @@ export class FlightPhysics {
     this.cameraGOffset = 0;
     this.cameraShakeIntensity = 0;
     this.externalShake = 0;
+    this.attitudeHoldEngaged = false;
     this.carrier.setCat1ShuttleZ(CAT1_SHUTTLE_START_Z);
     this.clearParticles(this.splashPool, this.splashAlphas, this.splashGeo);
     this.callbacks.onReset?.();
@@ -534,6 +545,7 @@ export class FlightPhysics {
     s.pitchInput = this.smoothPitchInput;
     s.rollInput = this.smoothRollInput;
     s.yawInput = this.smoothYawInput;
+    s.attitudeHold = this.attitudeHoldEngaged;
     return s;
   }
 
@@ -550,6 +562,9 @@ export class FlightPhysics {
     this.updateContinuousInputs(dt);
 
     // Smooth 1.8s hydraulic landing gear retraction / extension
+    if (this.phase !== 'AIRBORNE') {
+      this.attitudeHoldEngaged = false;
+    }
     const gearTarget = this.gearDown ? 1.0 : 0.0;
     const gearStep = dt / 1.8;
     if (this.gearProgress < gearTarget) {
@@ -857,18 +872,37 @@ export class FlightPhysics {
       this.stallWarning = isStalling;
 
       let autoPitchRate = 0;
-      if (isStalling && speedKts < stallSpeedKts - 6) {
-        // Gentle aerodynamic nose-drop recovery toward airflow
-        autoPitchRate -= 0.28 * THREE.MathUtils.clamp((stallSpeedKts - speedKts) / 40, 0, 1);
-      } else if (Math.abs(this.smoothPitchInput) < 0.05 && speed > 45) {
-        // F/A-18E 1G auto-trim: softly trims AoA toward level 1G flight when stick centered
-        const targetAoARad = THREE.MathUtils.clamp(
-          (MASS_KG * GRAVITY) / Math.max(qDyn * WING_AREA_M2 * 4.5, 45000) - (this.flapsDown ? 0.075 : 0.025),
-          -0.02,
-          0.18
-        );
-        const bankCos = Math.max(0.15, this.tmpUp.y);
-        autoPitchRate += THREE.MathUtils.clamp((targetAoARad * bankCos - aoaRad) * 1.4, -0.35, 0.35);
+      let autoRollRate = 0;
+      const manualStick =
+        Math.abs(this.smoothPitchInput) >= 0.05 || Math.abs(this.smoothRollInput) >= 0.05;
+
+      if (this.tgpModeActive && !this.onDeck && !manualStick && speed > 55 && !isStalling) {
+        this.attitudeHoldEngaged = true;
+        const pitchRad = Math.asin(THREE.MathUtils.clamp(this.tmpFwd.y, -1, 1));
+        const horizRight = this.tmpVecB.crossVectors(this.tmpFwd, WORLD_UP);
+        let rollRad = 0;
+        if (horizRight.lengthSq() > 1e-5) {
+          horizRight.normalize();
+          const horizUp = this.tmpVecC.crossVectors(horizRight, this.tmpFwd).normalize();
+          rollRad = Math.atan2(-this.tmpRight.dot(horizUp), this.tmpRight.dot(horizRight));
+        }
+        autoRollRate = THREE.MathUtils.clamp(-rollRad * 1.85, -0.78, 0.78);
+        autoPitchRate = THREE.MathUtils.clamp(-pitchRad * 1.65, -0.45, 0.45);
+      } else {
+        this.attitudeHoldEngaged = false;
+        if (isStalling && speedKts < stallSpeedKts - 6) {
+          // Gentle aerodynamic nose-drop recovery toward airflow
+          autoPitchRate -= 0.28 * THREE.MathUtils.clamp((stallSpeedKts - speedKts) / 40, 0, 1);
+        } else if (Math.abs(this.smoothPitchInput) < 0.05 && speed > 45) {
+          // F/A-18E 1G auto-trim: softly trims AoA toward level 1G flight when stick centered
+          const targetAoARad = THREE.MathUtils.clamp(
+            (MASS_KG * GRAVITY) / Math.max(qDyn * WING_AREA_M2 * 4.5, 45000) - (this.flapsDown ? 0.075 : 0.025),
+            -0.02,
+            0.18
+          );
+          const bankCos = Math.max(0.15, this.tmpUp.y);
+          autoPitchRate += THREE.MathUtils.clamp((targetAoARad * bankCos - aoaRad) * 1.4, -0.35, 0.35);
+        }
       }
 
       // Weathercock yaw alignment damps sideslip automatically
@@ -878,7 +912,7 @@ export class FlightPhysics {
       this.tmpQuat.setFromAxisAngle(LOCAL_RIGHT, (pitchRate + autoPitchRate) * dt);
       this.quaternion.multiply(this.tmpQuat);
 
-      this.tmpQuat.setFromAxisAngle(LOCAL_FWD, rollRate * dt);
+      this.tmpQuat.setFromAxisAngle(LOCAL_FWD, (rollRate + autoRollRate) * dt);
       this.quaternion.multiply(this.tmpQuat);
 
       this.tmpQuat.setFromAxisAngle(LOCAL_UP, (-yawRate - sideslipRate) * dt);
@@ -1597,7 +1631,7 @@ export class FlightPhysics {
         if (!event.ctrlKey) this.setThrottlePreset('MIL');
         break;
       case 'KeyZ':
-        if (!event.ctrlKey) this.setThrottlePreset('IDLE');
+        if (!event.ctrlKey && !this.tgpModeActive) this.setThrottlePreset('IDLE');
         break;
       case 'KeyB':
         if (!event.ctrlKey) this.toggleAirbrake();
@@ -1612,7 +1646,7 @@ export class FlightPhysics {
         if (!event.ctrlKey) this.toggleHook();
         break;
       case 'KeyI':
-        if (!event.ctrlKey) this.toggleInvertPitch();
+        if (!event.ctrlKey && !this.tgpModeActive) this.toggleInvertPitch();
         break;
       case 'KeyR':
         if (!event.ctrlKey) this.resetToCat1();
