@@ -1713,6 +1713,38 @@ export class JetAudio {
   }
 
   /**
+   * Subtle ~35ms tactical countdown warning tick triggered once per second under 0:30 remaining.
+   */
+  public playTimerWarnTick(): void {
+    const ctx = this.audioCore.getContext();
+    const master = this.audioCore.getMasterBus();
+    if (this.disposed || !ctx || !master || ctx.state !== 'running' || this.audioCore.isMuted()) {
+      return;
+    }
+    const now = safeTime(ctx);
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = safeFreq(880, ctx);
+    gain.gain.value = 0.0;
+    safeSetValue(gain.gain, 0.0, now);
+    safeLinearRamp(gain.gain, 0.055, now + 0.003);
+    safeExpRamp(gain.gain, safeExpGain(0.0004), now + 0.036);
+    osc.connect(gain);
+    gain.connect(master);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    osc.start(now);
+    osc.stop(now + 0.042);
+  }
+
+  /**
    * Subtle ~45ms military UI confirm thud + crisp relay click routed to master bus.
    */
   public playUiConfirm(): void {

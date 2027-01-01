@@ -4,6 +4,7 @@ import type {
   CombatHudSnapshot,
   EnemyMissileKind,
   FlightPhase,
+  MissionLoadoutCounts,
   RadarMissileBlip,
   TrainingConfig,
   WeaponMode,
@@ -84,6 +85,7 @@ interface MissileSlot extends HarpoonTrackRef {
   spoofFlareIdx: number;
   checkedFlareMask: number;
   smokeAccum: number;
+  isAllied?: boolean;
 }
 
 interface BombSlot {
@@ -175,9 +177,9 @@ const MAX_MK83_AMMO = 8;
 const MAX_ZUNI_AMMO = 16;
 const MAX_FLARES = 96;
 
-const MAX_TRACERS = 144;
+const MAX_TRACERS = 192;
 const MAX_ENEMY_TRACERS = 180;
-const MAX_MISSILES = 26;
+const MAX_MISSILES = 44;
 const MAX_BOMBS = 12;
 const MAX_ZUNIS = 40;
 const MAX_GEYSERS = 6;
@@ -1604,6 +1606,40 @@ export class WeaponsSystem {
     }
   }
 
+  public applyMissionLoadout(counts: MissionLoadoutCounts): void {
+    this.missionFiniteLoadout = true;
+    this.infiniteAmmo = false;
+    this.maxGunAmmo = Math.max(0, counts.gun);
+    this.maxAim9xAmmo = Math.max(0, counts.aim9x);
+    this.maxAim120Ammo = Math.max(0, counts.aim120);
+    this.maxHarpoonAmmo = Math.max(0, counts.harpoon);
+    this.maxMk83Ammo = Math.max(0, counts.mk83);
+    this.maxZuniAmmo = Math.max(0, counts.zuni);
+    this.maxFlares = Math.max(0, counts.flares);
+    this.gunAmmo = this.maxGunAmmo;
+    this.aim9xAmmo = this.maxAim9xAmmo;
+    this.aim120Ammo = this.maxAim120Ammo;
+    this.harpoonAmmo = this.maxHarpoonAmmo;
+    this.mk83Ammo = this.maxMk83Ammo;
+    this.zuniAmmo = this.maxZuniAmmo;
+    this.flares = this.maxFlares;
+    this.snapshot.infiniteAmmo = false;
+    this.snapshot.gunAmmo = this.gunAmmo;
+    this.snapshot.maxGunAmmo = this.maxGunAmmo;
+    this.snapshot.aim9xAmmo = this.aim9xAmmo;
+    this.snapshot.maxAim9xAmmo = this.maxAim9xAmmo;
+    this.snapshot.aim120Ammo = this.aim120Ammo;
+    this.snapshot.maxAim120Ammo = this.maxAim120Ammo;
+    this.snapshot.harpoonAmmo = this.harpoonAmmo;
+    this.snapshot.maxHarpoonAmmo = this.maxHarpoonAmmo;
+    this.snapshot.mk83Ammo = this.mk83Ammo;
+    this.snapshot.maxMk83Ammo = this.maxMk83Ammo;
+    this.snapshot.zuniAmmo = this.zuniAmmo;
+    this.snapshot.maxZuniAmmo = this.maxZuniAmmo;
+    this.snapshot.flares = this.flares;
+    this.snapshot.maxFlares = this.maxFlares;
+  }
+
   public setNavalNotice(
     text: string,
     kind: 'INFO' | 'INTERCEPT' | 'SUNK' | 'ALERT' | 'SUCCESS',
@@ -1618,13 +1654,15 @@ export class WeaponsSystem {
     origin: THREE.Vector3,
     vel: THREE.Vector3,
     dir: THREE.Vector3,
-    targetBanditId: number,
-    kind: 'AIM-120' | 'AIM-9X' | 'ALLIED_SAM'
+    targetBanditId: number | null,
+    kind: 'AIM-120' | 'AIM-9X' | 'ALLIED_SAM' | 'HARPOON',
+    targetShipId: number | null = null
   ): void {
     const slot = this.allocateMissileSlot();
     if (!slot) return;
     slot.active = true;
     slot.friendly = true;
+    slot.isAllied = true;
     slot.kind = kind;
     slot.enemyKind = null;
     slot.age = 0;
@@ -1633,7 +1671,7 @@ export class WeaponsSystem {
     slot.vel.copy(vel);
     slot.dir.copy(dir).normalize();
     slot.targetBanditId = targetBanditId;
-    slot.targetShipId = null;
+    slot.targetShipId = targetShipId;
     slot.spoofed = false;
     slot.spoofFlareIdx = -1;
     slot.checkedFlareMask = 0;
@@ -1644,6 +1682,11 @@ export class WeaponsSystem {
       slot.speed = Math.max(vel.length(), 180);
       slot.maxSpeed = 880;
       slot.maxG = 28;
+    } else if (kind === 'HARPOON') {
+      slot.maxLife = 52;
+      slot.speed = Math.max(vel.length(), 240);
+      slot.maxSpeed = 290;
+      slot.maxG = 14;
     } else if (kind === 'AIM-120') {
       slot.maxLife = 24;
       slot.speed = Math.max(vel.length(), 300);
@@ -2993,7 +3036,13 @@ export class WeaponsSystem {
       if (t.isPlayer && fleetOn) {
         const hitShip = fleetManager.checkHullHit(t.prevPos, t.pos, 1.4, this.tmpHitPt);
         if (hitShip) {
-          fleetManager.applyDamage(hitShip.id, VULCAN_SHIP_DMG, this.tmpHitPt, false);
+          fleetManager.applyDamage(
+            hitShip.id,
+            t.isPlayer ? VULCAN_SHIP_DMG : 1.0,
+            this.tmpHitPt,
+            false,
+            t.isPlayer ? 'GUN' : 'ALLY'
+          );
           this.spawnVulcanHullSparks(this.tmpHitPt, hitShip.vel);
           t.active = false;
           continue;
@@ -3323,7 +3372,13 @@ export class WeaponsSystem {
 
         const hitShip = fleetManager.checkHullHit(m.prevPos, m.pos, 3.5, this.tmpHitPt);
         if (hitShip) {
-          fleetManager.applyDamage(hitShip.id, 120, this.tmpHitPt, true);
+          fleetManager.applyDamage(
+            hitShip.id,
+            m.isAllied ? 55 : 120,
+            this.tmpHitPt,
+            true,
+            m.isAllied ? 'ALLY' : 'HARPOON'
+          );
           this.spawnExplosion(this.tmpHitPt, 1.4);
           this.callbacks.onNavalExplosion(this.tmpHitPt, 1.25, false);
           m.active = false;
@@ -3375,7 +3430,7 @@ export class WeaponsSystem {
             if (!b.active) continue;
             const dSq = this.pointToSegmentDistSq(b.pos, m.prevPos, m.pos, this.tmpHitPt);
             if (dSq <= 22.0 * 22.0) {
-              enemyManager.applyDamage(b.id, 120, this.tmpHitPt);
+              enemyManager.applyDamage(b.id, m.isAllied ? 55 : 120, this.tmpHitPt);
               m.active = false;
               blip.active = false;
               detonated = true;
@@ -3629,7 +3684,7 @@ export class WeaponsSystem {
       // Direct hull OBB hit -> 90 damage
       const hitShip = fleetManager.checkHullHit(b.prevPos, b.pos, 2.5, this.tmpHitPt);
       if (hitShip) {
-        fleetManager.applyDamage(hitShip.id, 90, this.tmpHitPt, true);
+        fleetManager.applyDamage(hitShip.id, 90, this.tmpHitPt, true, 'MK-83');
         this.spawnExplosion(this.tmpHitPt, 1.55);
         this.callbacks.onNavalExplosion(this.tmpHitPt, 1.35, false);
         b.active = false;
@@ -3652,7 +3707,7 @@ export class WeaponsSystem {
             const sh = ships[si];
             if (!sh.active || sh.sinking) continue;
             if (fleetManager.computeHullEdgeDistanceXZ(sh, ix, iz) <= 28.0) {
-              fleetManager.applyDamage(sh.id, 40, this.tmpHitPt, true);
+              fleetManager.applyDamage(sh.id, 40, this.tmpHitPt, true, 'MK-83');
             }
           }
         }
@@ -3714,7 +3769,7 @@ export class WeaponsSystem {
       if (fleetOn) {
         const hitShip = fleetManager.checkHullHit(z.prevPos, z.pos, 2.2, this.tmpHitPt);
         if (hitShip) {
-          fleetManager.applyDamage(hitShip.id, ZUNI_DIRECT_SHIP_DMG, this.tmpHitPt, true);
+          fleetManager.applyDamage(hitShip.id, ZUNI_DIRECT_SHIP_DMG, this.tmpHitPt, true, 'ZUNI');
           this.spawnExplosion(this.tmpHitPt, 0.78);
           this.callbacks.onNavalExplosion(this.tmpHitPt, 0.78, false);
           z.active = false;
@@ -3761,7 +3816,7 @@ export class WeaponsSystem {
             const cx = THREE.MathUtils.clamp(localX, -sh.halfBeam, sh.halfBeam);
             const cz = THREE.MathUtils.clamp(localZ, -sh.halfLength, sh.halfLength);
             if (Math.hypot(localX - cx, localZ - cz) <= ZUNI_SPLASH_RADIUS_M) {
-              fleetManager.applyDamage(sh.id, ZUNI_SPLASH_SHIP_DMG, this.tmpHitPt, false);
+              fleetManager.applyDamage(sh.id, ZUNI_SPLASH_SHIP_DMG, this.tmpHitPt, false, 'ZUNI');
             }
           }
         }
@@ -3995,7 +4050,10 @@ export class WeaponsSystem {
 
   private allocateMissileSlot(): MissileSlot | null {
     for (let i = 0; i < MAX_MISSILES; i++) {
-      if (!this.missiles[i].active) return this.missiles[i];
+      if (!this.missiles[i].active) {
+        this.missiles[i].isAllied = false;
+        return this.missiles[i];
+      }
     }
     return null;
   }

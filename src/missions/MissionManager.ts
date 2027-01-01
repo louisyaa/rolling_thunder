@@ -1,8 +1,13 @@
 import type {
   GeneratedMission,
+  HornetSkinId,
+  MedalId,
   MissionArchetype,
   MissionDebrief,
+  MissionDifficulty,
+  MissionFailReason,
   MissionGrade,
+  MissionLoadoutCounts,
   MissionSnapshot,
   MissionStatus,
   SeaState,
@@ -10,41 +15,45 @@ import type {
   WeatherPreset,
 } from '../types';
 
-const ARCHETYPES: MissionArchetype[] = [
-  'FLEET_STRIKE',
-  'CAP_SUPERIORITY',
-  'COMBINED_ARMS',
-  'NIGHT_STORM_STRIKE',
+export const MISSION_DIFFICULTIES: readonly MissionDifficulty[] = ['LEICHT', 'MITTEL', 'SCHWER'];
+
+export const MISSION_ARCHETYPES: readonly MissionArchetype[] = [
+  'LUFTSCHLACHT',
+  'FLOTTENSCHLAG',
+  'STAFFELANGRIFF',
+  'TRAEGERJAGD',
+  'NACHT_EINSATZ',
 ];
 
 const OP_PREFIXES = [
-  'IRON',
-  'NIGHT',
-  'CRIMSON',
-  'TRIDENT',
-  'STORM',
-  'PHANTOM',
-  'COBALT',
-  'VALKYRIE',
-  'THUNDER',
-  'OBSIDIAN',
+  'EISEN',
+  'NACHT',
+  'DONNER',
+  'STAHL',
+  'SEE',
+  'KALT',
+  'BLITZ',
+  'NORD',
+  'FEUER',
+  'SCHATTEN',
 ];
 
 const OP_SUFFIXES = [
-  'TIDE',
-  'SPEAR',
-  'HORIZON',
-  'FURY',
-  'TEMPEST',
-  'LANCE',
-  'AEGIS',
-  'DAGGER',
-  'VANGUARD',
-  'ECLIPSE',
+  'FLUT',
+  'FALKE',
+  'KEIL',
+  'STURM',
+  'ADLER',
+  'FRONT',
+  'SPEER',
+  'WIND',
+  'SCHLAG',
+  'JAGD',
 ];
 
-const DAY_WEATHERS: WeatherPreset[] = ['NOON', 'GOLDEN', 'DAWN', 'STORM'];
-const CAP_WEATHERS: WeatherPreset[] = ['NOON', 'GOLDEN', 'DAWN', 'STORM', 'NIGHT'];
+const EASY_WEATHERS: WeatherPreset[] = ['NOON', 'GOLDEN', 'DAWN'];
+const MED_WEATHERS: WeatherPreset[] = ['NOON', 'GOLDEN', 'DAWN', 'STORM', 'NIGHT', 'N-CLOUD'];
+const HARD_WEATHERS: WeatherPreset[] = ['GOLDEN', 'DAWN', 'STORM', 'NIGHT', 'N-CLOUD', 'N-STORM'];
 const NIGHT_WEATHERS: WeatherPreset[] = ['NIGHT', 'N-CLOUD', 'N-STORM'];
 const ALL_SEAS: SeaState[] = ['CALM', 'MOD', 'ROUGH'];
 const ROUGH_SEAS: SeaState[] = ['MOD', 'ROUGH'];
@@ -53,21 +62,50 @@ function pick<T>(arr: readonly T[]): T {
   return arr[Math.floor(Math.random() * arr.length)];
 }
 
+function getBaseLoadout(diff: MissionDifficulty): MissionLoadoutCounts {
+  if (diff === 'LEICHT') {
+    return { gun: 578, aim9x: 4, aim120: 6, harpoon: 4, mk83: 8, zuni: 16, flares: 96 };
+  }
+  if (diff === 'SCHWER') {
+    return { gun: 578, aim9x: 4, aim120: 4, harpoon: 3, mk83: 6, zuni: 16, flares: 96 };
+  }
+  return { gun: 578, aim9x: 4, aim120: 4, harpoon: 4, mk83: 8, zuni: 16, flares: 96 };
+}
+
+function formatLoadoutShort(l: MissionLoadoutCounts): string {
+  return `${l.aim120}× AIM-120 · ${l.aim9x}× AIM-9X · ${l.harpoon}× HARP · ${l.mk83}× MK-83 · ${l.zuni}× ZUNI · ${l.flares} FLR`;
+}
+
+export interface CareerCompletionResult {
+  xpEarned: number;
+  rtbBonusXp: number;
+  newMedals: MedalId[];
+  newSkins: HornetSkinId[];
+  rankUpLabel: string | null;
+}
+
 /**
- * Pure-JS Procedural Mission Generator & Live Objective/Debrief Tracker (Phase 5).
- * Manages 4 randomized mission archetypes, strict objective progression,
- * mid-mission rearm tracking, RTB wire-trap completion, and S/A/B/C debrief grading.
+ * Phase 5B Procedural Mission Generator & Countdown Objective Tracker:
+ * - 3 Difficulties: LEICHT / MITTEL / SCHWER
+ * - 5 Archetypes: LUFTSCHLACHT, FLOTTENSCHLAG, STAFFELANGRIFF, TRAEGERJAGD, NACHT-EINSATZ
+ * - Live countdown timer, hostile carrier objective, squadron sizing (2–8 friendly F/A-18Es),
+ *   retry of exact generated mission, RTB bonus, and S/A/B/C debrief grading.
  */
 export class MissionManager {
   private nextMissionId = 1;
   private status: MissionStatus = 'INACTIVE';
+  private selectedDifficulty: MissionDifficulty = 'MITTEL';
+  private selectedArchetype: MissionArchetype = 'STAFFELANGRIFF';
   private activeMission: GeneratedMission | null = null;
-  private selectedArchetype: MissionArchetype = 'FLEET_STRIKE';
   private previewMissions: GeneratedMission[] = [];
 
   private elapsedSeconds = 0;
+  private remainingSeconds = 0;
+  private timeLimitSec = 0;
+  private failReason: MissionFailReason | null = null;
   private shipsRemaining = 0;
   private shipsDestroyed = 0;
+  private carrierSunk = false;
   private ddgSunk = false;
   private cargoSunkCount = 0;
   private banditsRemaining = 0;
@@ -83,12 +121,17 @@ export class MissionManager {
 
   private readonly snapshot: MissionSnapshot = {
     status: 'INACTIVE',
+    selectedDifficulty: 'MITTEL',
     activeMission: null,
     previewMissions: [],
-    selectedArchetype: 'FLEET_STRIKE',
+    selectedArchetype: 'STAFFELANGRIFF',
     elapsedSeconds: 0,
+    remainingSeconds: 0,
+    timeLimitSec: 0,
+    failReason: null,
     shipsRemaining: 0,
     shipsDestroyed: 0,
+    carrierSunk: false,
     ddgSunk: false,
     cargoSunkCount: 0,
     banditsRemaining: 0,
@@ -96,6 +139,8 @@ export class MissionManager {
     currentWave: 0,
     totalWaves: 0,
     objectivesComplete: false,
+    canQuickComplete: false,
+    wingmanCount: 1,
     objectivePrimaryLine: '',
     objectiveDetailLine: '',
     damageTakenPct: 0,
@@ -115,115 +160,245 @@ export class MissionManager {
     return this.status === 'ACTIVE' || this.status === 'RTB';
   }
 
+  public setDifficulty(diff: MissionDifficulty): MissionSnapshot {
+    this.selectedDifficulty = diff;
+    return this.generateNewSet();
+  }
+
   public selectArchetype(archetype: MissionArchetype): void {
     this.selectedArchetype = archetype;
   }
 
   public generateNewSet(): MissionSnapshot {
+    const diff = this.selectedDifficulty;
     const usedNames = new Set<string>();
     const list: GeneratedMission[] = [];
 
-    for (const arch of ARCHETYPES) {
+    const samCadenceScale = diff === 'LEICHT' ? 1.45 : diff === 'SCHWER' ? 0.78 : 1.0;
+    const banditAggroScale = diff === 'LEICHT' ? 1.4 : diff === 'SCHWER' ? 0.8 : 1.0;
+    const baseLoadout = getBaseLoadout(diff);
+
+    for (const arch of MISSION_ARCHETYPES) {
       let codeName = '';
       for (let attempt = 0; attempt < 20; attempt++) {
-        const candidate = `OP ${pick(OP_PREFIXES)} ${pick(OP_SUFFIXES)}`;
+        const candidate = `OP ${pick(OP_PREFIXES)}${pick(OP_SUFFIXES)}`;
         if (!usedNames.has(candidate)) {
           codeName = candidate;
           usedNames.add(candidate);
           break;
         }
       }
-      if (!codeName) codeName = `OP STRIKE ${this.nextMissionId}`;
+      if (!codeName) codeName = `OP DONNER ${this.nextMissionId}`;
 
       const bearingDeg = Math.floor(Math.random() * 360);
       const distanceKm = Number((16.0 + Math.random() * 6.0).toFixed(1));
+      const weatherPool =
+        arch === 'NACHT_EINSATZ'
+          ? NIGHT_WEATHERS
+          : diff === 'LEICHT'
+            ? EASY_WEATHERS
+            : diff === 'SCHWER'
+              ? HARD_WEATHERS
+              : MED_WEATHERS;
+      const weather = pick(weatherPool);
+      const seaState =
+        arch === 'NACHT_EINSATZ' || diff === 'SCHWER'
+          ? pick(ROUGH_SEAS)
+          : pick(ALL_SEAS);
 
-      if (arch === 'FLEET_STRIKE') {
+      const timeLimitSec =
+        diff === 'LEICHT'
+          ? (Math.random() < 0.5 ? 11 : 12) * 60
+          : diff === 'SCHWER'
+            ? (Math.random() < 0.5 ? 7.5 : 9) * 60
+            : (Math.random() < 0.5 ? 8.5 : 10) * 60;
+
+      if (arch === 'LUFTSCHLACHT') {
+        const w1 = diff === 'LEICHT' ? 3 : diff === 'SCHWER' ? 4 : 3;
+        const w2 = diff === 'LEICHT' ? 0 : diff === 'SCHWER' ? 6 : 4;
+        const waves = w2 > 0 ? 2 : 1;
+        const wingmanCount = diff === 'LEICHT' ? 1 : diff === 'SCHWER' ? 7 : 3;
         list.push({
           id: this.nextMissionId++,
           codeName,
+          difficulty: diff,
           archetype: arch,
-          archetypeLabel: 'FLEET STRIKE',
+          archetypeLabel: 'LUFTSCHLACHT',
           briefingText:
-            'Locate and sink the hostile surface convoy (DDG, FFG, and 2× Cargo freighters) using Harpoons and Mk-83 dive-bombs. Return to CVN-76 for recovery.',
-          weather: pick(DAY_WEATHERS),
-          seaState: pick(ALL_SEAS),
-          convoyBearingDeg: bearingDeg,
-          convoyDistanceKm: distanceKm,
-          hasFleet: true,
-          hvtOnly: false,
-          totalTargetShips: 4,
-          banditWaves: 0,
-          wave1Count: 0,
-          wave2Count: 0,
-          totalTargetBandits: 0,
-          recommendedWeapons: '4× HARPOON · 8× MK-83 · 96 FLARES',
-        });
-      } else if (arch === 'CAP_SUPERIORITY') {
-        const w1 = 3;
-        const w2 = Math.random() < 0.5 ? 3 : 4;
-        list.push({
-          id: this.nextMissionId++,
-          codeName,
-          archetype: arch,
-          archetypeLabel: 'CAP AIR SUPERIORITY',
-          briefingText:
-            'Defend the Carrier Strike Group against 2 incoming waves of supersonic fighters. Coordinate with USS BARRY and VIPER 2 wingman ([Y]).',
-          weather: pick(CAP_WEATHERS),
-          seaState: pick(ALL_SEAS),
+            `Reine Luftüberlegenheits-Mission gegen ${waves > 1 ? 'zwei Wellen' : 'eine Welle'} feindlicher Abfangjäger. Führe deine Staffel (${wingmanCount + 1} F/A-18E) per [Y].`,
+          weather,
+          seaState,
+          timeLimitSec,
           convoyBearingDeg: bearingDeg,
           convoyDistanceKm: distanceKm,
           hasFleet: false,
+          hasCarrier: false,
+          shipClasses: [],
           hvtOnly: false,
           totalTargetShips: 0,
-          banditWaves: 2,
+          banditWaves: waves,
           wave1Count: w1,
           wave2Count: w2,
           totalTargetBandits: w1 + w2,
-          recommendedWeapons: '4× AIM-120 · 4× AIM-9X · 96 FLARES',
+          wingmanCount,
+          samCadenceScale,
+          banditAggroScale,
+          baseLoadout,
+          recommendedWeapons: formatLoadoutShort(baseLoadout),
         });
-      } else if (arch === 'COMBINED_ARMS') {
-        const w1 = Math.random() < 0.5 ? 3 : 4;
+      } else if (arch === 'FLOTTENSCHLAG') {
+        const shipClasses: ShipClass[] =
+          diff === 'LEICHT'
+            ? ['FFG', 'CARGO', 'CARGO']
+            : diff === 'SCHWER'
+              ? ['CV', 'DDG', 'FFG', 'CARGO']
+              : ['DDG', 'FFG', 'CARGO', 'CARGO'];
+        const hasCarrier = shipClasses.includes('CV');
+        const wingmanCount = diff === 'LEICHT' ? 1 : diff === 'SCHWER' ? 3 : 2;
         list.push({
           id: this.nextMissionId++,
           codeName,
+          difficulty: diff,
           archetype: arch,
-          archetypeLabel: 'COMBINED ARMS INTERDICTION',
+          archetypeLabel: 'FLOTTENSCHLAG',
           briefingText:
-            'Multi-threat strike against a hostile naval convoy escorted by CAP fighter cover. Clear all surface vessels and enemy fighters before trapping aboard CVN-76.',
-          weather: pick(DAY_WEATHERS),
-          seaState: pick(ROUGH_SEAS),
+            hasCarrier
+              ? 'Versenke den feindlichen Flugzeugträger samt Eskorte vor Ablauf der Zeit. CIWS fängt Harpoons ab — koordiniere Salven & Staffel.'
+              : `Ortungsziel Konvoi (${shipClasses.join(' · ')}). Versenke alle Feindschiffe mit Harpoon, MK-83 oder Zuni-Raketen.`,
+          weather,
+          seaState,
+          timeLimitSec,
           convoyBearingDeg: bearingDeg,
           convoyDistanceKm: distanceKm,
           hasFleet: true,
+          hasCarrier,
+          shipClasses,
           hvtOnly: false,
-          totalTargetShips: 4,
-          banditWaves: 1,
-          wave1Count: w1,
-          wave2Count: 0,
-          totalTargetBandits: w1,
-          recommendedWeapons: '4× HARPOON · 4× AIM-120 · 8× MK-83',
-        });
-      } else {
-        list.push({
-          id: this.nextMissionId++,
-          codeName,
-          archetype: arch,
-          archetypeLabel: 'NIGHT STORM STRIKE',
-          briefingText:
-            'Low-visibility nocturnal strike in rough seas. Use the [5] LITENING FLIR pod and [T] Aim-to-Lock to locate and sink the high-value DDG & 2× Cargo freighters.',
-          weather: pick(NIGHT_WEATHERS),
-          seaState: 'ROUGH',
-          convoyBearingDeg: bearingDeg,
-          convoyDistanceKm: distanceKm,
-          hasFleet: true,
-          hvtOnly: true,
-          totalTargetShips: 3,
+          totalTargetShips: shipClasses.length,
           banditWaves: 0,
           wave1Count: 0,
           wave2Count: 0,
           totalTargetBandits: 0,
-          recommendedWeapons: '[5] FLIR POD · 4× HARPOON · 8× MK-83',
+          wingmanCount,
+          samCadenceScale,
+          banditAggroScale,
+          baseLoadout,
+          recommendedWeapons: formatLoadoutShort(baseLoadout),
+        });
+      } else if (arch === 'STAFFELANGRIFF') {
+        const shipClasses: ShipClass[] =
+          diff === 'LEICHT'
+            ? ['FFG', 'CARGO', 'CARGO']
+            : diff === 'SCHWER'
+              ? ['CV', 'DDG', 'FFG', 'CARGO']
+              : ['DDG', 'FFG', 'CARGO', 'CARGO'];
+        const hasCarrier = shipClasses.includes('CV');
+        const w1 = diff === 'LEICHT' ? 2 : diff === 'SCHWER' ? 4 : 3;
+        const w2 = diff === 'SCHWER' ? 4 : 0;
+        const waves = w2 > 0 ? 2 : 1;
+        const wingmanCount = diff === 'LEICHT' ? 3 : diff === 'SCHWER' ? 7 : 3;
+        list.push({
+          id: this.nextMissionId++,
+          codeName,
+          difficulty: diff,
+          archetype: arch,
+          archetypeLabel: 'STAFFELANGRIFF',
+          briefingText:
+            `Kommandiere ${wingmanCount + 1} F/A-18E Super Hornets gegen einen verteidigten Konvoi samt CAP-Jagdschutz. [Y] schaltet zwischen FORMATION & ANGRIFF.`,
+          weather,
+          seaState,
+          timeLimitSec,
+          convoyBearingDeg: bearingDeg,
+          convoyDistanceKm: distanceKm,
+          hasFleet: true,
+          hasCarrier,
+          shipClasses,
+          hvtOnly: false,
+          totalTargetShips: shipClasses.length,
+          banditWaves: waves,
+          wave1Count: w1,
+          wave2Count: w2,
+          totalTargetBandits: w1 + w2,
+          wingmanCount,
+          samCadenceScale,
+          banditAggroScale,
+          baseLoadout,
+          recommendedWeapons: formatLoadoutShort(baseLoadout),
+        });
+      } else if (arch === 'TRAEGERJAGD') {
+        const shipClasses: ShipClass[] =
+          diff === 'LEICHT'
+            ? ['CV', 'FFG']
+            : diff === 'SCHWER'
+              ? ['CV', 'DDG', 'FFG', 'CARGO']
+              : ['CV', 'DDG', 'FFG'];
+        const w1 = diff === 'LEICHT' ? 0 : diff === 'SCHWER' ? 3 : 2;
+        const wingmanCount = diff === 'LEICHT' ? 3 : diff === 'SCHWER' ? 5 : 3;
+        list.push({
+          id: this.nextMissionId++,
+          codeName,
+          difficulty: diff,
+          archetype: arch,
+          archetypeLabel: 'TRÄGERJAGD',
+          briefingText:
+            'Primärziel: Feindlicher Ski-Jump Flugzeugträger (550 HP). Solange er schwimmt, starten laufend neue Abfangjäger von seinem Deck!',
+          weather,
+          seaState,
+          timeLimitSec,
+          convoyBearingDeg: bearingDeg,
+          convoyDistanceKm: distanceKm,
+          hasFleet: true,
+          hasCarrier: true,
+          shipClasses,
+          hvtOnly: false,
+          totalTargetShips: shipClasses.length,
+          banditWaves: w1 > 0 ? 1 : 0,
+          wave1Count: w1,
+          wave2Count: 0,
+          totalTargetBandits: w1,
+          wingmanCount,
+          samCadenceScale,
+          banditAggroScale,
+          baseLoadout,
+          recommendedWeapons: formatLoadoutShort(baseLoadout),
+        });
+      } else {
+        // NACHT_EINSATZ
+        const shipClasses: ShipClass[] =
+          diff === 'LEICHT'
+            ? ['FFG', 'CARGO', 'CARGO']
+            : diff === 'SCHWER'
+              ? ['CV', 'DDG', 'CARGO', 'CARGO']
+              : ['DDG', 'FFG', 'CARGO', 'CARGO'];
+        const hasCarrier = shipClasses.includes('CV');
+        const wingmanCount = diff === 'LEICHT' ? 1 : diff === 'SCHWER' ? 3 : 2;
+        list.push({
+          id: this.nextMissionId++,
+          codeName,
+          difficulty: diff,
+          archetype: arch,
+          archetypeLabel: 'NACHT-EINSATZ',
+          briefingText:
+            'Nachtangriff bei schlechter Sicht. Nutze den [5] LITENING FLIR-Pod (WHOT/BHOT) & [T] Aim-to-Lock, um die Flotte präzise auszuschalten.',
+          weather,
+          seaState,
+          timeLimitSec,
+          convoyBearingDeg: bearingDeg,
+          convoyDistanceKm: distanceKm,
+          hasFleet: true,
+          hasCarrier,
+          shipClasses,
+          hvtOnly: false,
+          totalTargetShips: shipClasses.length,
+          banditWaves: diff === 'SCHWER' ? 1 : 0,
+          wave1Count: diff === 'SCHWER' ? 2 : 0,
+          wave2Count: 0,
+          totalTargetBandits: diff === 'SCHWER' ? 2 : 0,
+          wingmanCount,
+          samCadenceScale,
+          banditAggroScale,
+          baseLoadout,
+          recommendedWeapons: formatLoadoutShort(baseLoadout),
         });
       }
     }
@@ -240,38 +415,53 @@ export class MissionManager {
       this.generateNewSet();
       found = this.previewMissions.find((m) => m.archetype === targetArch) ?? this.previewMissions[0];
     }
+    return this.startGeneratedMission(found);
+  }
 
-    this.activeMission = found;
+  public restartCurrentMission(): GeneratedMission | null {
+    if (!this.activeMission) return null;
+    return this.startGeneratedMission(this.activeMission);
+  }
+
+  private startGeneratedMission(m: GeneratedMission): GeneratedMission {
+    this.activeMission = m;
     this.status = 'ACTIVE';
+    this.failReason = null;
     this.elapsedSeconds = 0;
-    this.shipsRemaining = found.hasFleet ? 4 : 0;
+    this.timeLimitSec = m.timeLimitSec;
+    this.remainingSeconds = m.timeLimitSec;
+    this.shipsRemaining = m.hasFleet ? m.totalTargetShips : 0;
     this.shipsDestroyed = 0;
+    this.carrierSunk = false;
     this.ddgSunk = false;
     this.cargoSunkCount = 0;
-    this.banditsRemaining = found.banditWaves > 0 ? found.wave1Count : 0;
+    this.banditsRemaining = m.banditWaves > 0 ? m.wave1Count : 0;
     this.banditsDestroyed = 0;
-    this.currentWave = found.banditWaves > 0 ? 1 : 0;
-    this.totalWaves = found.banditWaves;
+    this.currentWave = m.banditWaves > 0 ? 1 : 0;
+    this.totalWaves = m.banditWaves;
     this.damageTakenPct = 0;
     this.rearmsCount = 0;
     this.objectivesComplete = false;
     this.debrief = null;
     this.updateObjectiveStrings();
     this.syncSnapshot();
-    return found;
+    return m;
   }
 
   public getNextArchetype(): MissionArchetype {
-    const idx = ARCHETYPES.indexOf(this.selectedArchetype);
-    return ARCHETYPES[(idx + 1) % ARCHETYPES.length];
+    const idx = MISSION_ARCHETYPES.indexOf(this.selectedArchetype);
+    return MISSION_ARCHETYPES[(idx + 1) % MISSION_ARCHETYPES.length];
   }
 
   public abortToFreeFlight(): void {
     this.status = 'INACTIVE';
     this.activeMission = null;
     this.debrief = null;
+    this.failReason = null;
     this.objectivesComplete = false;
     this.elapsedSeconds = 0;
+    this.remainingSeconds = 0;
+    this.timeLimitSec = 0;
     this.objectivePrimaryLine = '';
     this.objectiveDetailLine = '';
     this.syncSnapshot();
@@ -280,6 +470,7 @@ export class MissionManager {
   public recordShipSunk(shipClass: ShipClass): void {
     if (!this.isMissionActive()) return;
     this.shipsDestroyed += 1;
+    if (shipClass === 'CV') this.carrierSunk = true;
     if (shipClass === 'DDG') this.ddgSunk = true;
     if (shipClass === 'CARGO') this.cargoSunkCount += 1;
     this.updateObjectiveStrings();
@@ -301,87 +492,120 @@ export class MissionManager {
     this.damageTakenPct += 100;
   }
 
-  /**
-   * Steps live mission clock & objective completion check.
-   * Returns true on the single frame objectives transition to COMPLETE -> RTB.
-   */
+  public failMission(reason: MissionFailReason): void {
+    if (this.status !== 'ACTIVE' && this.status !== 'RTB') return;
+    this.status = 'FAILED';
+    this.failReason = reason;
+    this.syncSnapshot();
+  }
+
   public update(
     dt: number,
     aliveShips: number,
     aliveBandits: number,
     currentWave: number
-  ): boolean {
+  ): 'NONE' | 'COMPLETED_OBJECTIVES' | 'TIME_EXPIRED' {
     if (this.status !== 'ACTIVE' && this.status !== 'RTB') {
-      return false;
+      return 'NONE';
     }
 
     this.elapsedSeconds += dt;
+    this.remainingSeconds = Math.max(0, this.timeLimitSec - this.elapsedSeconds);
     this.shipsRemaining = aliveShips;
     this.banditsRemaining = aliveBandits;
     this.currentWave = currentWave;
 
-    let justCompleted = false;
     const m = this.activeMission;
-    if (this.status === 'ACTIVE' && m) {
-      let done = false;
-      if (m.archetype === 'FLEET_STRIKE') {
-        done = aliveShips === 0 && this.shipsDestroyed >= 1;
-      } else if (m.archetype === 'CAP_SUPERIORITY') {
-        done = currentWave >= this.totalWaves && aliveBandits === 0 && this.banditsDestroyed > 0;
-      } else if (m.archetype === 'COMBINED_ARMS') {
-        done =
-          aliveShips === 0 &&
-          this.shipsDestroyed >= 1 &&
-          currentWave >= this.totalWaves &&
-          aliveBandits === 0;
-      } else if (m.archetype === 'NIGHT_STORM_STRIKE') {
-        done = this.ddgSunk && this.cargoSunkCount >= 2;
-      }
+    if (!m) return 'NONE';
+
+    if (this.status === 'ACTIVE' && this.remainingSeconds <= 0) {
+      this.status = 'FAILED';
+      this.failReason = 'TIME_EXPIRED';
+      this.updateObjectiveStrings();
+      this.syncSnapshot();
+      return 'TIME_EXPIRED';
+    }
+
+    if (this.status === 'ACTIVE') {
+      const fleetDone = !m.hasFleet || (aliveShips === 0 && this.shipsDestroyed >= 1);
+      const carrierDone = !m.hasCarrier || this.carrierSunk;
+      const airDone =
+        m.banditWaves === 0 ||
+        (currentWave >= this.totalWaves && aliveBandits === 0 && this.banditsDestroyed >= 0);
+
+      // For TRAEGERJAGD, sinking the hostile carrier + its escorts clears the primary strike
+      const done =
+        m.archetype === 'TRAEGERJAGD'
+          ? this.carrierSunk && aliveShips === 0
+          : fleetDone && carrierDone && airDone && (m.hasFleet || this.banditsDestroyed > 0);
 
       if (done) {
         this.status = 'RTB';
         this.objectivesComplete = true;
-        justCompleted = true;
+        this.updateObjectiveStrings();
+        this.syncSnapshot();
+        return 'COMPLETED_OBJECTIVES';
       }
     }
 
     this.updateObjectiveStrings();
     this.syncSnapshot();
-    return justCompleted;
+    return 'NONE';
   }
 
-  public handleWireTrap(wireNumber: number): 'NONE' | 'REARMED' | 'COMPLETED' {
+  public handleWireTrap(_wireNumber: number): 'NONE' | 'REARMED' | 'READY_DEBRIEF' {
     if (this.status === 'ACTIVE') {
       this.rearmsCount += 1;
       return 'REARMED';
     }
     if (this.status === 'RTB' && this.activeMission) {
-      const grade: MissionGrade =
-        this.damageTakenPct === 0 && this.elapsedSeconds <= 480
-          ? 'S'
-          : this.damageTakenPct <= 50 && this.elapsedSeconds <= 720
-            ? 'A'
-            : this.damageTakenPct <= 100
-              ? 'B'
-              : 'C';
-
-      this.debrief = {
-        codeName: this.activeMission.codeName,
-        archetypeLabel: this.activeMission.archetypeLabel,
-        elapsedSeconds: this.elapsedSeconds,
-        shipsDestroyed: this.shipsDestroyed,
-        banditsDestroyed: this.banditsDestroyed,
-        totalTargetsDestroyed: this.shipsDestroyed + this.banditsDestroyed,
-        damageTakenPct: Math.round(this.damageTakenPct),
-        trappedWire: wireNumber,
-        rearmsCount: this.rearmsCount,
-        grade,
-      };
-      this.status = 'DEBRIEF';
-      this.syncSnapshot();
-      return 'COMPLETED';
+      return 'READY_DEBRIEF';
     }
     return 'NONE';
+  }
+
+  public completeMission(
+    trappedOnCarrier: boolean,
+    wireNumber: number,
+    careerResult: CareerCompletionResult
+  ): MissionDebrief | null {
+    const m = this.activeMission;
+    if (!m) return null;
+
+    const timeFrac = m.timeLimitSec > 0 ? this.remainingSeconds / m.timeLimitSec : 0;
+    const grade: MissionGrade =
+      this.damageTakenPct === 0 && timeFrac >= 0.35
+        ? 'S'
+        : this.damageTakenPct <= 50 && timeFrac >= 0.15
+          ? 'A'
+          : this.damageTakenPct <= 100
+            ? 'B'
+            : 'C';
+
+    this.debrief = {
+      codeName: m.codeName,
+      difficulty: m.difficulty,
+      archetypeLabel: m.archetypeLabel,
+      elapsedSeconds: this.elapsedSeconds,
+      remainingSeconds: this.remainingSeconds,
+      timeLimitSec: m.timeLimitSec,
+      shipsDestroyed: this.shipsDestroyed,
+      banditsDestroyed: this.banditsDestroyed,
+      totalTargetsDestroyed: this.shipsDestroyed + this.banditsDestroyed,
+      damageTakenPct: Math.round(this.damageTakenPct),
+      trappedOnCarrier,
+      trappedWire: wireNumber,
+      rearmsCount: this.rearmsCount,
+      grade,
+      xpEarned: careerResult.xpEarned,
+      rtbBonusXp: careerResult.rtbBonusXp,
+      newMedals: careerResult.newMedals,
+      newSkins: careerResult.newSkins,
+      rankUpLabel: careerResult.rankUpLabel,
+    };
+    this.status = 'DEBRIEF';
+    this.syncSnapshot();
+    return this.debrief;
   }
 
   private updateObjectiveStrings(): void {
@@ -393,37 +617,51 @@ export class MissionManager {
     }
 
     if (this.status === 'RTB') {
-      this.objectivePrimaryLine = 'OBJECTIVES COMPLETE — RTB & TRAP CVN-76 (OR [J] NEW MISSION)';
-      this.objectiveDetailLine = `SUNKS: ${this.shipsDestroyed}  ·  SPLASH: ${this.banditsDestroyed}  ·  DMG: ${Math.round(this.damageTakenPct)}%`;
+      this.objectivePrimaryLine = 'EINSATZZIELE ERFÜLLT — CVN-76 LANDUNG';
+      this.objectiveDetailLine = `[ENTER] ABSCHLIESSEN (+0) · LANDUNG (+150 XP)`;
       return;
     }
 
-    if (m.archetype === 'FLEET_STRIKE') {
-      this.objectivePrimaryLine = `SINK HOSTILE CONVOY (${this.shipsRemaining} REMAINING)`;
-      this.objectiveDetailLine = `BRG ${String(m.convoyBearingDeg).padStart(3, '0')}° · ${m.convoyDistanceKm.toFixed(1)} KM · SUNK ${this.shipsDestroyed}/4`;
-    } else if (m.archetype === 'CAP_SUPERIORITY') {
-      this.objectivePrimaryLine = `INTERCEPT BANDITS — WAVE ${Math.max(1, this.currentWave)}/${this.totalWaves}`;
-      this.objectiveDetailLine = `ALIVE: ${this.banditsRemaining}  ·  SPLASH: ${this.banditsDestroyed}`;
-    } else if (m.archetype === 'COMBINED_ARMS') {
-      this.objectivePrimaryLine = `CONVOY ${this.shipsRemaining} LEFT · CAP ${this.banditsRemaining} LEFT`;
+    if (this.status === 'FAILED') {
+      this.objectivePrimaryLine =
+        this.failReason === 'TIME_EXPIRED' ? 'ZEIT ABGELAUFEN' : 'MISSION GESCHEITERT';
+      this.objectiveDetailLine = '[R] WIEDERHOLEN';
+      return;
+    }
+
+    if (m.archetype === 'LUFTSCHLACHT') {
+      this.objectivePrimaryLine = `ABFANGJÄGER — WELLE ${Math.max(1, this.currentWave)}/${this.totalWaves}`;
+      this.objectiveDetailLine = `AKTIV: ${this.banditsRemaining} · ABSCHÜSSE: ${this.banditsDestroyed}`;
+    } else if (m.archetype === 'TRAEGERJAGD') {
+      const cvTag = this.carrierSunk ? 'CV ✓' : 'CV AKTIV';
+      this.objectivePrimaryLine = `TRÄGERJAGD: ${cvTag} (${this.shipsRemaining} SCHIFFE)`;
+      this.objectiveDetailLine = `BRG ${String(m.convoyBearingDeg).padStart(3, '0')}° · ${m.convoyDistanceKm.toFixed(1)} KM`;
+    } else if (m.hasFleet && m.banditWaves > 0) {
+      this.objectivePrimaryLine = `FLOTTE ${this.shipsRemaining} · CAP ${this.banditsRemaining}`;
       this.objectiveDetailLine = `BRG ${String(m.convoyBearingDeg).padStart(3, '0')}° · ${m.convoyDistanceKm.toFixed(1)} KM · SPL ${this.banditsDestroyed}`;
-    } else {
-      const ddgTag = this.ddgSunk ? 'DDG ✓' : 'DDG —';
-      const crgTag = `CRG ${Math.min(2, this.cargoSunkCount)}/2`;
-      this.objectivePrimaryLine = `FLIR STRIKE HVTs: ${ddgTag} · ${crgTag}`;
+    } else if (m.archetype === 'NACHT_EINSATZ') {
+      this.objectivePrimaryLine = `FLIR-SCHLAG: ${this.shipsRemaining} ZIELE`;
       this.objectiveDetailLine = `BRG ${String(m.convoyBearingDeg).padStart(3, '0')}° · ${m.convoyDistanceKm.toFixed(1)} KM · [5] TGP`;
+    } else {
+      this.objectivePrimaryLine = `FLOTTE VERSENKEN (${this.shipsRemaining} VERBL.)`;
+      this.objectiveDetailLine = `BRG ${String(m.convoyBearingDeg).padStart(3, '0')}° · ${m.convoyDistanceKm.toFixed(1)} KM · ${this.shipsDestroyed}/${m.totalTargetShips}`;
     }
   }
 
   private syncSnapshot(): void {
     const s = this.snapshot;
     s.status = this.status;
+    s.selectedDifficulty = this.selectedDifficulty;
     s.activeMission = this.activeMission;
     s.previewMissions = this.previewMissions;
     s.selectedArchetype = this.selectedArchetype;
     s.elapsedSeconds = this.elapsedSeconds;
+    s.remainingSeconds = this.remainingSeconds;
+    s.timeLimitSec = this.timeLimitSec;
+    s.failReason = this.failReason;
     s.shipsRemaining = this.shipsRemaining;
     s.shipsDestroyed = this.shipsDestroyed;
+    s.carrierSunk = this.carrierSunk;
     s.ddgSunk = this.ddgSunk;
     s.cargoSunkCount = this.cargoSunkCount;
     s.banditsRemaining = this.banditsRemaining;
@@ -431,6 +669,8 @@ export class MissionManager {
     s.currentWave = this.currentWave;
     s.totalWaves = this.totalWaves;
     s.objectivesComplete = this.objectivesComplete;
+    s.canQuickComplete = this.status === 'RTB';
+    s.wingmanCount = this.activeMission?.wingmanCount ?? 1;
     s.objectivePrimaryLine = this.objectivePrimaryLine;
     s.objectiveDetailLine = this.objectiveDetailLine;
     s.damageTakenPct = this.damageTakenPct;

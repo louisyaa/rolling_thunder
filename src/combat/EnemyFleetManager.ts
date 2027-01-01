@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { FlightPhase, RadarShipBlip, ShipClass } from '../types';
+import type { FlightPhase, RadarShipBlip, ShipClass, ShipDamageWeapon } from '../types';
 
 export interface HarpoonTrackRef {
   readonly slotIndex: number;
@@ -26,7 +26,12 @@ export interface EnemyFleetCallbacks {
   ) => void;
   onHarpoonIntercepted: (slotIndex: number, pos: THREE.Vector3) => void;
   onShipDamaged: (hitPos: THREE.Vector3, isMajor: boolean) => void;
-  onShipSunk: (pos: THREE.Vector3, shipName: string, shipClass: ShipClass) => void;
+  onShipSunk: (
+    pos: THREE.Vector3,
+    shipName: string,
+    shipClass: ShipClass,
+    weaponKind: ShipDamageWeapon
+  ) => void;
   onShipSecondaryBlast: (pos: THREE.Vector3) => void;
   onEmitSmoke: (
     pos: THREE.Vector3,
@@ -36,13 +41,18 @@ export interface EnemyFleetCallbacks {
     sizeEnd?: number,
     life?: number
   ) => void;
+  onCarrierLaunchBandits?: (
+    origin: THREE.Vector3,
+    forwardDir: THREE.Vector3,
+    count: number
+  ) => void;
   onConvoyRespawned?: () => void;
 }
 
 export interface ShipEntity {
   id: number;
   shipClass: ShipClass;
-  code: 'DDG' | 'FFG' | 'CRG';
+  code: 'CV' | 'DDG' | 'FFG' | 'CRG';
   name: string;
   priority: 1 | 2 | 3;
   threatTag: string;
@@ -60,7 +70,7 @@ export interface ShipEntity {
   formForwardM: number;
   formRightM: number;
   phaseSeed: number;
-  // DDG / FFG SAM launcher
+  // DDG / FFG / CV SAM launcher
   hasSam: boolean;
   samMaxRangeM: number;
   samCooldownMin: number;
@@ -86,6 +96,8 @@ export interface ShipEntity {
   ciwsBurstTimer: number;
   ciwsBurstCooldown: number;
   ciwsFiring: boolean;
+  // Hostile CV dynamic bandit spawner
+  carrierSpawnTimer: number;
   // Damage & sinking
   smokeAccum: number;
   sinkTimer: number;
@@ -103,7 +115,9 @@ export interface ShipEntity {
   fireLocalOffset: THREE.Vector3;
 }
 
-const MAX_SHIPS = 4;
+const MAX_SHIPS = 5;
+const CV_SPAWN_MAX_RANGE_M = 24000;
+const CV_SAM_MAX_RANGE_M = 12000;
 const CONVOY_ORBIT_RADIUS = 18200; // Stays inside 16–21 km (~8.5–11.5 NM) band around CVN-76
 const CONVOY_RESPAWN_DELAY_S = 25.0;
 const MIN_PLAYER_SPAWN_CLEARANCE_M = 14000;
@@ -219,6 +233,7 @@ export class EnemyFleetManager {
   // Fleet state (default OFF in Free Flight; toggled via [N] or UI button)
   private fleetEnabled = false;
   private autoRespawnConvoy = true;
+  private samCadenceScale = 1.0;
   private convoyOrbitRadius = CONVOY_ORBIT_RADIUS;
   private convoyAngleRad = -Math.PI * 0.5 + CONVOY_START_BEARING_RAD;
   private aliveCount = 0;
@@ -267,11 +282,12 @@ export class EnemyFleetManager {
     });
     this.fireGeo = new THREE.PlaneGeometry(14, 18);
 
-    // Pre-allocate the 4-ship hostile convoy (Priority 1: DDG, 2: FFG, 3: 2x CARGO)
+    // Pre-allocate hostile fleet pool (0: DDG, 1: FFG, 2-3: CARGO, 4: CV Ski-Jump Carrier)
     this.ships.push(this.createShipEntity(0, 'DDG', 'DDG', 'DESTROYER', 200, 82.5, 10.6, 26.5, 520, -180, true, 0.6));
     this.ships.push(this.createShipEntity(1, 'FFG', 'FFG', 'FRIGATE', 120, 55.0, 7.4, 19.5, -460, 420, true, 0.4));
     this.ships.push(this.createShipEntity(2, 'CARGO', 'CRG', 'CARGO FREIGHTER', 100, 72.5, 12.2, 23.0, 80, -420, false, 0.0));
     this.ships.push(this.createShipEntity(3, 'CARGO', 'CRG', 'SUPPLY FREIGHTER', 100, 72.5, 12.2, 23.0, -220, 110, false, 0.0));
+    this.ships.push(this.createShipEntity(4, 'CV', 'CV', 'HOSTILE CARRIER', 550, 130.0, 29.0, 34.0, 0, 0, true, 0.72));
 
     for (let i = 0; i < MAX_SHIPS; i++) {
       const sh = this.ships[i];
@@ -479,20 +495,24 @@ export class EnemyFleetManager {
   public startMissionConvoy(
     carrierPos: THREE.Vector3,
     bearingDeg: number,
-    distanceM: number
+    distanceM: number,
+    classes: ShipClass[] = ['DDG', 'FFG', 'CARGO', 'CARGO'],
+    samCadenceScale = 1.0
   ): void {
     this.fleetEnabled = true;
     this.autoRespawnConvoy = false;
+    this.samCadenceScale = samCadenceScale;
     this.convoyRespawnTimer = 0;
     this.convoyOrbitRadius = distanceM;
     this.clearThreatLocks();
     const fixedAngleRad = (bearingDeg - 90) * DEG_TO_RAD;
-    this.spawnConvoy(carrierPos, undefined, fixedAngleRad);
+    this.spawnConvoy(carrierPos, undefined, fixedAngleRad, classes);
   }
 
   public stopFleetSilent(): void {
     this.fleetEnabled = false;
     this.autoRespawnConvoy = true;
+    this.samCadenceScale = 1.0;
     this.convoyOrbitRadius = CONVOY_ORBIT_RADIUS;
     this.convoyRespawnTimer = 0;
     this.clearThreatLocks();
@@ -519,6 +539,7 @@ export class EnemyFleetManager {
     if (!this.fleetEnabled) {
       this.fleetEnabled = true;
       this.autoRespawnConvoy = true;
+      this.samCadenceScale = 1.0;
       this.convoyOrbitRadius = CONVOY_ORBIT_RADIUS;
       this.convoyRespawnTimer = 0;
       this.clearThreatLocks();
@@ -567,7 +588,8 @@ export class EnemyFleetManager {
   public spawnConvoy(
     carrierPos: THREE.Vector3,
     playerPos?: THREE.Vector3,
-    fixedAngleRad?: number
+    fixedAngleRad?: number,
+    classes?: ShipClass[]
   ): void {
     this.convoyAngleRad =
       fixedAngleRad !== undefined
@@ -584,8 +606,32 @@ export class EnemyFleetManager {
     const rightZ = tangX;
     const headingRad = Math.atan2(-tangX, -tangZ);
 
+    // Count how many of each class should be activated
+    const remaining = new Map<ShipClass, number>();
+    const activeClasses = classes ?? ['DDG', 'FFG', 'CARGO', 'CARGO'];
+    for (const c of activeClasses) {
+      remaining.set(c, (remaining.get(c) ?? 0) + 1);
+    }
+
     for (let i = 0; i < this.ships.length; i++) {
       const s = this.ships[i];
+      const want = remaining.get(s.shipClass) ?? 0;
+      if (want <= 0) {
+        s.active = false;
+        s.sinking = false;
+        s.crippled = false;
+        s.root.visible = false;
+        s.wakeMesh.visible = false;
+        s.fireGroup.visible = false;
+        this.blips[i].active = false;
+        const nb = i * 3;
+        this.navAlphas[nb + 0] = 0;
+        this.navAlphas[nb + 1] = 0;
+        this.navAlphas[nb + 2] = 0;
+        continue;
+      }
+      remaining.set(s.shipClass, want - 1);
+
       s.active = true;
       s.sinking = false;
       s.crippled = false;
@@ -595,7 +641,8 @@ export class EnemyFleetManager {
       s.smokeAccum = 0;
       s.samLocking = false;
       s.samLockTimer = 0;
-      s.samCooldown = s.shipClass === 'DDG' ? 6.0 : 9.0;
+      s.samCooldown = (s.shipClass === 'DDG' ? 6.0 : 9.0) * this.samCadenceScale;
+      s.carrierSpawnTimer = s.shipClass === 'CV' ? 24.0 : 0;
       s.ciwsTargetType = 'NONE';
       s.ciwsTargetMissileIdx = -1;
       s.ciwsTrackTime = 0;
@@ -752,7 +799,8 @@ export class EnemyFleetManager {
     shipId: number,
     damage: number,
     hitPos: THREE.Vector3,
-    isMajor = true
+    isMajor = true,
+    weaponKind: ShipDamageWeapon = 'HARPOON'
   ): boolean {
     const s = this.getShipById(shipId);
     if (!s) return false;
@@ -781,7 +829,7 @@ export class EnemyFleetManager {
       s.sinkPitchTargetRad = (Math.random() < 0.5 ? 1 : -1) * (6 + Math.random() * 6) * DEG_TO_RAD;
       this.shipsSunkCount += 1;
       this.recountAlive();
-      this.callbacks.onShipSunk(s.pos, s.name, s.shipClass);
+      this.callbacks.onShipSunk(s.pos, s.name, s.shipClass, weaponKind);
 
       if (this.aliveCount === 0 && this.fleetEnabled && this.autoRespawnConvoy) {
         this.convoyRespawnTimer = CONVOY_RESPAWN_DELAY_S;
@@ -891,7 +939,8 @@ export class EnemyFleetManager {
         }
 
         // Fade wake & deck fire glow as ship plunges beneath waves (keep wake anchored astern)
-        const sinkWakeOff = s.halfLength + (s.shipClass === 'FFG' ? 78 : 96);
+        const sinkWakeOff =
+          s.halfLength + (s.shipClass === 'CV' ? 170 : s.shipClass === 'FFG' ? 78 : 96);
         s.wakeMesh.position.set(
           s.pos.x + Math.sin(s.headingRad) * sinkWakeOff,
           0.14,
@@ -964,7 +1013,8 @@ export class EnemyFleetManager {
       }
 
       // Update stern wake foam trail (anchored behind ship in vfxGroup)
-      const wakeOffsetDist = s.halfLength + (s.shipClass === 'FFG' ? 78 : 96);
+      const wakeOffsetDist =
+        s.halfLength + (s.shipClass === 'CV' ? 170 : s.shipClass === 'FFG' ? 78 : 96);
       const sternX = Math.sin(s.headingRad) * wakeOffsetDist;
       const sternZ = Math.cos(s.headingRad) * wakeOffsetDist;
       s.wakeMesh.visible = true;
@@ -1020,7 +1070,8 @@ export class EnemyFleetManager {
             s.samLockTimer = 0;
             s.samLocking = false;
             s.samCooldown =
-              s.samCooldownMin + Math.random() * (s.samCooldownMax - s.samCooldownMin);
+              (s.samCooldownMin + Math.random() * (s.samCooldownMax - s.samCooldownMin)) *
+              this.samCadenceScale;
             this.fleetSamStaggerTimer = FLEET_SAM_STAGGER_S;
             activeNavalSamCount += 1;
             const samKind = s.shipClass === 'DDG' ? 'LR_SAM' : 'MR_SAM';
@@ -1038,6 +1089,24 @@ export class EnemyFleetManager {
       } else {
         s.samLocking = false;
         s.samLockTimer = 0;
+      }
+
+      // Hostile Aircraft Carrier (CV) dynamic ski-jump bandit spawner (45–55s healthy, 90s <50% HP)
+      if (
+        s.shipClass === 'CV' &&
+        !s.sinking &&
+        s.hp > 0 &&
+        distToPlayer <= CV_SPAWN_MAX_RANGE_M &&
+        this.callbacks.onCarrierLaunchBandits
+      ) {
+        s.carrierSpawnTimer -= dt;
+        if (s.carrierSpawnTimer <= 0) {
+          s.carrierSpawnTimer = s.crippled ? 90.0 : 45.0 + Math.random() * 10.0;
+          const count = s.crippled ? 1 : Math.random() < 0.55 ? 2 : 1;
+          this.tmpVecA.set(0, 23.5, -124.0).applyEuler(s.root.rotation).add(s.pos);
+          this.tmpDir.set(-Math.sin(s.headingRad), 0.24, -Math.cos(s.headingRad)).normalize();
+          this.callbacks.onCarrierLaunchBandits(this.tmpVecA, this.tmpDir, count);
+        }
       }
 
       // Phalanx CIWS Point-Defense (DDG & FFG): single-target lock + 0.85s re-acquisition delay
@@ -1128,7 +1197,7 @@ export class EnemyFleetManager {
             s.ciwsTargetMissileIdx = -1;
             s.ciwsTrackTime = 0;
             s.ciwsInterceptRolled = false;
-            s.ciwsReacquireTimer = CIWS_REACQUIRE_DELAY_S;
+            s.ciwsReacquireTimer = s.shipClass === 'CV' ? 0.55 : CIWS_REACQUIRE_DELAY_S;
           }
         } else if (
           s.ciwsReacquireTimer <= 0 &&
@@ -1179,11 +1248,18 @@ export class EnemyFleetManager {
       // Sync pooled nav lights (port red, stbd green, masthead white) visible in NIGHT / N-STORM
       const navAlpha = 0.5 + darkFactor * 0.5;
       const navSize = 4.2 + darkFactor * 4.8;
-      const mastH = s.shipClass === 'DDG' ? 25.0 : s.shipClass === 'FFG' ? 21.0 : 25.5;
-      const mastZ = s.shipClass === 'CARGO' ? 48.0 : -8.0;
-      const bridgeZ = s.shipClass === 'CARGO' ? 48.0 : -14.0;
+      const mastH =
+        s.shipClass === 'CV'
+          ? 44.0
+          : s.shipClass === 'DDG'
+            ? 25.0
+            : s.shipClass === 'FFG'
+              ? 21.0
+              : 25.5;
+      const mastZ = s.shipClass === 'CV' ? 10.0 : s.shipClass === 'CARGO' ? 48.0 : -8.0;
+      const bridgeZ = s.shipClass === 'CV' ? 12.0 : s.shipClass === 'CARGO' ? 48.0 : -14.0;
       const sideX = s.halfBeam * 0.96;
-      const sideY = s.shipClass === 'CARGO' ? 16.0 : 12.5;
+      const sideY = s.shipClass === 'CV' ? 20.0 : s.shipClass === 'CARGO' ? 16.0 : 12.5;
 
       // Port Red
       this.tmpWorldOff.set(-sideX, sideY, bridgeZ).applyEuler(s.root.rotation).add(s.pos);
@@ -1282,7 +1358,7 @@ export class EnemyFleetManager {
   private createShipEntity(
     id: number,
     shipClass: ShipClass,
-    code: 'DDG' | 'FFG' | 'CRG',
+    code: 'CV' | 'DDG' | 'FFG' | 'CRG',
     name: string,
     maxHp: number,
     halfLength: number,
@@ -1297,22 +1373,59 @@ export class EnemyFleetManager {
     root.name = `ship-${id}-${code.toLowerCase()}`;
     root.visible = false;
 
-    const priority: 1 | 2 | 3 = shipClass === 'DDG' ? 1 : shipClass === 'FFG' ? 2 : 3;
+    const priority: 1 | 2 | 3 =
+      shipClass === 'CV' || shipClass === 'DDG' ? 1 : shipClass === 'FFG' ? 2 : 3;
     const threatTag =
-      shipClass === 'DDG' ? 'SAM+CIWS' : shipClass === 'FFG' ? 'SAM/CIWS' : 'UNARMED';
-    const hasSam = shipClass === 'DDG' || shipClass === 'FFG';
-    const samMaxRangeM = shipClass === 'DDG' ? DDG_SAM_MAX_RANGE_M : FFG_SAM_MAX_RANGE_M;
-    const samCooldownMin = shipClass === 'DDG' ? 16.0 : 20.0;
-    const samCooldownMax = shipClass === 'DDG' ? 22.0 : 26.0;
-    const samLockDuration = shipClass === 'DDG' ? 2.2 : 2.6;
+      shipClass === 'CV'
+        ? 'TRÄGER · SAM+CIWS'
+        : shipClass === 'DDG'
+          ? 'SAM+CIWS'
+          : shipClass === 'FFG'
+            ? 'SAM/CIWS'
+            : 'UNARMED';
+    const hasSam = shipClass === 'CV' || shipClass === 'DDG' || shipClass === 'FFG';
+    const samMaxRangeM =
+      shipClass === 'CV'
+        ? CV_SAM_MAX_RANGE_M
+        : shipClass === 'DDG'
+          ? DDG_SAM_MAX_RANGE_M
+          : FFG_SAM_MAX_RANGE_M;
+    const samCooldownMin = shipClass === 'CV' ? 15.0 : shipClass === 'DDG' ? 16.0 : 20.0;
+    const samCooldownMax = shipClass === 'CV' ? 21.0 : shipClass === 'DDG' ? 22.0 : 26.0;
+    const samLockDuration = shipClass === 'CV' ? 2.1 : shipClass === 'DDG' ? 2.2 : 2.6;
 
     let radarMesh: THREE.Mesh | null = null;
     let ciwsTurretPivot: THREE.Group | null = null;
-    const ciwsLocalOffset = new THREE.Vector3(0, shipClass === 'DDG' ? 15.2 : 11.4, shipClass === 'DDG' ? 26 : 16);
-    const vlsLocalOffset = new THREE.Vector3(0, shipClass === 'DDG' ? 8.4 : 6.4, shipClass === 'DDG' ? -44 : -26);
-    const fireLocalOffset = new THREE.Vector3(0, shipClass === 'CARGO' ? 14.5 : 13.0, shipClass === 'CARGO' ? 6.0 : -4.0);
+    const ciwsLocalOffset = new THREE.Vector3(
+      shipClass === 'CV' ? 25.0 : 0,
+      shipClass === 'CV' ? 21.5 : shipClass === 'DDG' ? 15.2 : 11.4,
+      shipClass === 'CV' ? -48.0 : shipClass === 'DDG' ? 26 : 16
+    );
+    const vlsLocalOffset = new THREE.Vector3(
+      shipClass === 'CV' ? 24.0 : 0,
+      shipClass === 'CV' ? 19.5 : shipClass === 'DDG' ? 8.4 : 6.4,
+      shipClass === 'CV' ? 22.0 : shipClass === 'DDG' ? -44 : -26
+    );
+    const fireLocalOffset = new THREE.Vector3(
+      0,
+      shipClass === 'CV' ? 21.0 : shipClass === 'CARGO' ? 14.5 : 13.0,
+      shipClass === 'CV' ? -18.0 : shipClass === 'CARGO' ? 6.0 : -4.0
+    );
 
-    if (shipClass === 'DDG') {
+    if (shipClass === 'CV') {
+      const hullMesh = new THREE.Mesh(this.buildCarrierHull(), this.hullMat);
+      hullMesh.castShadow = false;
+      hullMesh.receiveShadow = false;
+      root.add(hullMesh);
+
+      radarMesh = new THREE.Mesh(this.buildRadarBar(14.0, 1.8), this.ciwsDomeMat);
+      radarMesh.position.set(22.5, 45.2, 10.0);
+      root.add(radarMesh);
+
+      ciwsTurretPivot = this.buildCiwsTurret();
+      ciwsTurretPivot.position.copy(ciwsLocalOffset);
+      root.add(ciwsTurretPivot);
+    } else if (shipClass === 'DDG') {
       const hullMesh = new THREE.Mesh(this.buildDestroyerHull(), this.hullMat);
       hullMesh.castShadow = false;
       hullMesh.receiveShadow = false;
@@ -1355,8 +1468,9 @@ export class EnemyFleetManager {
 
     // Subtle stern wake foam trail (in vfxGroup, excluded from 256px Water reflection pass)
     const wakeMat = this.createWakeMaterial();
-    const wakeLen = shipClass === 'FFG' ? 160 : 210;
-    const wakeGeo = new THREE.PlaneGeometry(halfBeam * 2.5, wakeLen, 1, 1);
+    const wakeLen = shipClass === 'CV' ? 360 : shipClass === 'FFG' ? 160 : 210;
+    const wakeW = shipClass === 'CV' ? 62 : halfBeam * 2.5;
+    const wakeGeo = new THREE.PlaneGeometry(wakeW, wakeLen, 1, 1);
     const wakeMesh = new THREE.Mesh(wakeGeo, wakeMat);
     wakeMesh.rotation.x = -Math.PI / 2;
     wakeMesh.position.y = 0.14;
@@ -1425,9 +1539,10 @@ export class EnemyFleetManager {
       ciwsBurstTimer: 0,
       ciwsBurstCooldown: 1.0,
       ciwsFiring: false,
+      carrierSpawnTimer: 0,
       smokeAccum: 0,
       sinkTimer: 0,
-      sinkDuration: 12.0,
+      sinkDuration: shipClass === 'CV' ? 16.0 : 12.0,
       sinkRollTargetRad: 0.72,
       sinkPitchTargetRad: 0.14,
       secondaryBlastStage: 0,
@@ -1443,7 +1558,14 @@ export class EnemyFleetManager {
 
   private buildThermalParts(shipClass: ShipClass): THREE.BufferGeometry {
     const parts: ColoredGeoPart[] = [];
-    if (shipClass === 'DDG') {
+    if (shipClass === 'CV') {
+      const funnel = new THREE.BoxGeometry(8.5, 4.2, 16.0);
+      funnel.translate(22.5, 34.5, 16.0);
+      parts.push({ geo: funnel, color: 0xffffff });
+      const deckStrip = new THREE.BoxGeometry(12.0, 0.8, 120.0);
+      deckStrip.translate(-4.0, 19.8, -10.0);
+      parts.push({ geo: deckStrip, color: 0xffffff });
+    } else if (shipClass === 'DDG') {
       for (const fz of [-2, 14]) {
         const cap = new THREE.BoxGeometry(5.8, 1.8, 7.2);
         cap.translate(0, 19.6, fz);
@@ -1467,6 +1589,83 @@ export class EnemyFleetManager {
       boiler.translate(0, 19.6, 48);
       parts.push({ geo: boiler, color: 0xffffff });
     }
+    return mergeColoredGeometries(parts);
+  }
+
+  private buildCarrierHull(): THREE.BufferGeometry {
+    const HULL_GRAY = 0x3b444f;
+    const HULL_DARK = 0x262d36;
+    const DECK_DARK = 0x1d2229;
+    const ISLAND_GRAY = 0x4b5563;
+    const MARK_WHITE = 0xdbe4ee;
+    const MARK_AMBER = 0xf0a528;
+    const JET_DARK = 0x2c3540;
+    const parts: ColoredGeoPart[] = [];
+
+    const lowerHull = new THREE.BoxGeometry(42.0, 15.0, 242.0);
+    lowerHull.translate(0, 7.5, 4.0);
+    parts.push({ geo: lowerHull, color: HULL_DARK });
+
+    const flightDeck = new THREE.BoxGeometry(56.0, 4.2, 260.0);
+    flightDeck.translate(0, 17.1, 0);
+    parts.push({ geo: flightDeck, color: DECK_DARK });
+
+    const angledDeck = new THREE.BoxGeometry(20.0, 0.35, 165.0);
+    angledDeck.rotateY(7 * DEG_TO_RAD);
+    angledDeck.translate(-9.5, 19.3, 28.0);
+    parts.push({ geo: angledDeck, color: 0x232931 });
+
+    // Bow ski-jump ramp curved upward at -Z
+    const skiRamp = new THREE.BoxGeometry(24.0, 3.2, 46.0);
+    skiRamp.rotateX(11.5 * DEG_TO_RAD);
+    skiRamp.translate(0, 21.8, -108.0);
+    parts.push({ geo: skiRamp, color: HULL_GRAY });
+
+    const centerLine = new THREE.BoxGeometry(1.1, 0.16, 150.0);
+    centerLine.rotateY(7 * DEG_TO_RAD);
+    centerLine.translate(-9.5, 19.52, 28.0);
+    parts.push({ geo: centerLine, color: MARK_WHITE });
+
+    const rampLineL = new THREE.BoxGeometry(0.9, 0.18, 44.0);
+    rampLineL.rotateX(11.5 * DEG_TO_RAD);
+    rampLineL.translate(-9.5, 23.48, -108.0);
+    parts.push({ geo: rampLineL, color: MARK_AMBER });
+
+    const rampLineR = new THREE.BoxGeometry(0.9, 0.18, 44.0);
+    rampLineR.rotateX(11.5 * DEG_TO_RAD);
+    rampLineR.translate(9.5, 23.48, -108.0);
+    parts.push({ geo: rampLineR, color: MARK_AMBER });
+
+    const islandBase = new THREE.BoxGeometry(12.0, 14.0, 44.0);
+    islandBase.translate(22.5, 26.2, 12.0);
+    parts.push({ geo: islandBase, color: ISLAND_GRAY });
+
+    const bridge = new THREE.BoxGeometry(13.5, 5.2, 22.0);
+    bridge.translate(22.5, 35.8, 4.0);
+    parts.push({ geo: bridge, color: HULL_GRAY });
+
+    const mast = new THREE.BoxGeometry(2.6, 11.5, 2.6);
+    mast.translate(22.5, 40.2, 10.0);
+    parts.push({ geo: mast, color: HULL_DARK });
+
+    for (const [jx, jz] of [
+      [15.0, 74.0],
+      [15.0, 96.0],
+      [6.0, 110.0],
+      [-14.0, 94.0],
+    ]) {
+      const fus = new THREE.BoxGeometry(2.4, 1.4, 14.0);
+      fus.translate(jx, 20.1, jz);
+      parts.push({ geo: fus, color: JET_DARK });
+      const wng = new THREE.BoxGeometry(10.5, 0.35, 4.2);
+      wng.translate(jx, 20.0, jz + 1.0);
+      parts.push({ geo: wng, color: JET_DARK });
+    }
+
+    const aftCiws = new THREE.BoxGeometry(4.2, 3.2, 4.2);
+    aftCiws.translate(-26.0, 18.2, 102.0);
+    parts.push({ geo: aftCiws, color: HULL_GRAY });
+
     return mergeColoredGeometries(parts);
   }
 

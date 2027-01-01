@@ -105,7 +105,7 @@ export interface TrainingConfig {
 
 export type WeaponMode = 'GUN' | 'AIM-9X' | 'AIM-120' | 'HARPOON' | 'MK-83' | 'ZUNI';
 
-export type ShipClass = 'DDG' | 'FFG' | 'CARGO';
+export type ShipClass = 'CV' | 'DDG' | 'FFG' | 'CARGO';
 
 export type EnemyMissileKind = 'LR_SAM' | 'MR_SAM' | 'BVR_AAM' | 'IR_AAM';
 
@@ -138,7 +138,7 @@ export interface RadarShipBlip {
   active: boolean;
   sinking: boolean;
   shipClass: ShipClass;
-  code: 'DDG' | 'FFG' | 'CRG';
+  code: 'CV' | 'DDG' | 'FFG' | 'CRG';
   name: string;
   priority: 1 | 2 | 3;
   threatTag: string;
@@ -218,7 +218,7 @@ export interface CombatHudSnapshot {
   shootCue: boolean;
   lockedShipId: number | null;
   lockedShipClass: ShipClass | null;
-  lockedShipCode: 'DDG' | 'FFG' | 'CRG' | null;
+  lockedShipCode: 'CV' | 'DDG' | 'FFG' | 'CRG' | null;
   lockedShipName: string | null;
   lockedShipPos: Vec3Like;
   lockedShipDistanceM: number;
@@ -261,7 +261,7 @@ export interface CombatHudSnapshot {
 export type WingmanOrder = 'FORM_UP' | 'ENGAGE';
 
 export interface AlliedContactBlip {
-  id: 'DDG' | 'VIPER2';
+  id: string;
   label: string;
   kind: 'SHIP' | 'AIRCRAFT';
   active: boolean;
@@ -279,6 +279,7 @@ export interface AlliedHudSnapshot {
   ddgActive: boolean;
   ddgEngaging: boolean;
   wingmanActive: boolean;
+  squadronCount: number;
   wingmanOrder: WingmanOrder;
   wingmanTargetBanditId: number | null;
   radioText: string | null;
@@ -286,57 +287,135 @@ export interface AlliedHudSnapshot {
   contacts: readonly AlliedContactBlip[];
 }
 
-export type MissionArchetype =
-  | 'FLEET_STRIKE'
-  | 'CAP_SUPERIORITY'
-  | 'COMBINED_ARMS'
-  | 'NIGHT_STORM_STRIKE';
+export type MissionDifficulty = 'LEICHT' | 'MITTEL' | 'SCHWER';
 
-export type MissionStatus = 'INACTIVE' | 'ACTIVE' | 'RTB' | 'DEBRIEF';
+export type MissionArchetype =
+  | 'LUFTSCHLACHT'
+  | 'FLOTTENSCHLAG'
+  | 'STAFFELANGRIFF'
+  | 'TRAEGERJAGD'
+  | 'NACHT_EINSATZ';
+
+export type MissionStatus = 'INACTIVE' | 'ACTIVE' | 'RTB' | 'DEBRIEF' | 'FAILED';
+
+export type MissionFailReason = 'TIME_EXPIRED' | DestructionReason;
 
 export type MissionGrade = 'S' | 'A' | 'B' | 'C';
+
+export type PilotRankId =
+  | 'ENSIGN'
+  | 'LIEUTENANT'
+  | 'LT_COMMANDER'
+  | 'COMMANDER'
+  | 'CAPTAIN'
+  | 'TOP_GUN_ACE';
+
+export type MedalId =
+  | 'TRAEGERJAEGER'
+  | 'EIN_TRIEBWERK'
+  | 'EISENBOMBER'
+  | 'NACHTEULE'
+  | 'ASS_AN_EINEM_TAG'
+  | 'UNANTASTBAR';
+
+export type HornetSkinId = 'vfa27' | 'vfa103' | 'night_ops' | 'arctic' | 'blue_angels';
+
+export type LoadoutRackId = 'ALLROUND' | 'LUFTUEBERLEGENHEIT' | 'SCHWERER_SCHLAG';
+
+export type ShipDamageWeapon = 'HARPOON' | 'MK-83' | 'ZUNI' | 'GUN' | 'ALLY';
+
+export interface MissionLoadoutCounts {
+  gun: number;
+  aim9x: number;
+  aim120: number;
+  harpoon: number;
+  mk83: number;
+  zuni: number;
+  flares: number;
+}
+
+export interface CareerSnapshot {
+  xp: number;
+  rankId: PilotRankId;
+  rankLabel: string;
+  rankIndex: number;
+  nextRankXp: number | null;
+  nextRankLabel: string | null;
+  progressPct: number;
+  missionsCompleted: number;
+  totalBanditKills: number;
+  totalShipsSunk: number;
+  carriersSunk: number;
+  unlockedMedals: MedalId[];
+  unlockedSkins: HornetSkinId[];
+  unlockedRacks: LoadoutRackId[];
+  activeSkin: HornetSkinId;
+  activeRack: LoadoutRackId;
+}
 
 export interface GeneratedMission {
   id: number;
   codeName: string;
+  difficulty: MissionDifficulty;
   archetype: MissionArchetype;
   archetypeLabel: string;
   briefingText: string;
   weather: WeatherPreset;
   seaState: SeaState;
+  timeLimitSec: number;
   convoyBearingDeg: number;
   convoyDistanceKm: number;
   hasFleet: boolean;
+  hasCarrier: boolean;
+  shipClasses: ShipClass[];
   hvtOnly: boolean;
   totalTargetShips: number;
   banditWaves: number;
   wave1Count: number;
   wave2Count: number;
   totalTargetBandits: number;
+  wingmanCount: number;
+  samCadenceScale: number;
+  banditAggroScale: number;
+  baseLoadout: MissionLoadoutCounts;
   recommendedWeapons: string;
 }
 
 export interface MissionDebrief {
   codeName: string;
+  difficulty: MissionDifficulty;
   archetypeLabel: string;
   elapsedSeconds: number;
+  remainingSeconds: number;
+  timeLimitSec: number;
   shipsDestroyed: number;
   banditsDestroyed: number;
   totalTargetsDestroyed: number;
   damageTakenPct: number;
+  trappedOnCarrier: boolean;
   trappedWire: number;
   rearmsCount: number;
   grade: MissionGrade;
+  xpEarned: number;
+  rtbBonusXp: number;
+  newMedals: MedalId[];
+  newSkins: HornetSkinId[];
+  rankUpLabel: string | null;
 }
 
 export interface MissionSnapshot {
   status: MissionStatus;
+  selectedDifficulty: MissionDifficulty;
   activeMission: GeneratedMission | null;
   previewMissions: readonly GeneratedMission[];
   selectedArchetype: MissionArchetype;
   elapsedSeconds: number;
+  remainingSeconds: number;
+  timeLimitSec: number;
+  failReason: MissionFailReason | null;
   shipsRemaining: number;
   shipsDestroyed: number;
+  carrierSunk: boolean;
   ddgSunk: boolean;
   cargoSunkCount: number;
   banditsRemaining: number;
@@ -344,6 +423,8 @@ export interface MissionSnapshot {
   currentWave: number;
   totalWaves: number;
   objectivesComplete: boolean;
+  canQuickComplete: boolean;
+  wingmanCount: number;
   objectivePrimaryLine: string;
   objectiveDetailLine: string;
   damageTakenPct: number;
@@ -402,13 +483,19 @@ export interface TelemetrySnapshot {
   };
   mission?: MissionSnapshot;
   wingmanOrder?: WingmanOrder;
+  alliedCount?: number;
+  career?: CareerSnapshot;
+  activeSkin?: HornetSkinId;
+  activeRack?: LoadoutRackId;
   menuOpen?: boolean;
   sessionStarted?: boolean;
   trainingConfig?: TrainingConfig;
   sortieElapsedSec?: number;
   fatalThreatKind?: EnemyMissileKind | null;
+  missionFailReason?: MissionFailReason | null;
 }
 
 export const STORAGE_KEYS = {
   FLIP_JET: 'rolling_thunder_flip_jet_v2',
+  CAREER: 'rolling_thunder_career_v1',
 } as const;

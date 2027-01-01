@@ -1767,11 +1767,13 @@ export class Cockpit {
           const py = clampS ? (ry / rLen) * (outerR - 14) : ry;
 
           const pCol =
-            sh.shipClass === 'DDG'
-              ? '#ff4d4d'
-              : sh.shipClass === 'FFG'
-                ? '#ff9e2c'
-                : '#ffd166';
+            sh.shipClass === 'CV'
+              ? '#f0a528'
+              : sh.shipClass === 'DDG'
+                ? '#ff4d4d'
+                : sh.shipClass === 'FFG'
+                  ? '#ff9e2c'
+                  : '#ffd166';
 
           ctx.save();
           ctx.translate(px, py);
@@ -1802,7 +1804,30 @@ export class Cockpit {
           ctx.fillStyle = pCol;
           ctx.strokeStyle = pCol;
           ctx.lineWidth = 1.6;
-          if (sh.shipClass === 'DDG') {
+          if (sh.shipClass === 'CV') {
+            // Hostile Carrier: crimson/amber diamond-star
+            ctx.strokeStyle = '#ff4d4d';
+            ctx.fillStyle = '#f0a528';
+            ctx.beginPath();
+            ctx.moveTo(0, -9);
+            ctx.lineTo(9, 0);
+            ctx.lineTo(0, 9);
+            ctx.lineTo(-9, 0);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+            ctx.strokeStyle = '#fff3d6';
+            ctx.beginPath();
+            ctx.moveTo(0, -12);
+            ctx.lineTo(0, -6);
+            ctx.moveTo(0, 6);
+            ctx.lineTo(0, 12);
+            ctx.moveTo(-12, 0);
+            ctx.lineTo(-6, 0);
+            ctx.moveTo(6, 0);
+            ctx.lineTo(12, 0);
+            ctx.stroke();
+          } else if (sh.shipClass === 'DDG') {
             // Priority 1: crimson diamond-square
             ctx.strokeRect(-5.5, -5.5, 11, 11);
             ctx.beginPath();
@@ -1968,7 +1993,9 @@ export class Cockpit {
               ? `120 ${combat.infiniteAmmo ? '∞' : combat.aim120Ammo}`
               : combat.weaponMode === 'HARPOON'
                 ? `HARP ${combat.harpoonAmmo}`
-                : `MK83 ${combat.mk83Ammo}`;
+                : combat.weaponMode === 'MK-83'
+                  ? `MK83 ${combat.mk83Ammo}`
+                  : `ZUNI ${combat.infiniteAmmo ? '∞' : combat.zuniAmmo}`;
       ctx.fillStyle =
         combat.weaponMode === 'AIM-9X'
           ? '#d9ff4d'
@@ -1978,7 +2005,9 @@ export class Cockpit {
               ? '#ff9e2c'
               : combat.weaponMode === 'MK-83'
                 ? '#ffd166'
-                : '#2bff6e';
+                : combat.weaponMode === 'ZUNI'
+                  ? '#39ff7a'
+                  : '#2bff6e';
       ctx.fillText(wLabel, W - 24, H - 42);
       ctx.fillStyle = '#47f0ff';
       const scoreText =

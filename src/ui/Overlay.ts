@@ -1,10 +1,17 @@
+import { MEDAL_DEFS, PILOT_RANKS, RACK_DEFS, SKIN_DEFS } from '../career/CareerManager';
 import type { Engine } from '../engine/Engine';
+import { MISSION_ARCHETYPES, MISSION_DIFFICULTIES } from '../missions/MissionManager';
 import type {
   AssetStatus,
   CameraMode,
+  CareerSnapshot,
   DropInAssetKey,
   GeneratedMission,
+  HornetSkinId,
+  LoadoutRackId,
   MissionArchetype,
+  MissionDifficulty,
+  MissionLoadoutCounts,
   SeaState,
   TelemetrySnapshot,
   TrainingConfig,
@@ -37,6 +44,16 @@ const DROP_IN_ASSETS: { key: DropInAssetKey; folder: string }[] = [
   { key: 'thunder.mp3', folder: 'audio/' },
 ];
 
+const ARCHETYPE_SHORT_LABELS: Record<MissionArchetype, string> = {
+  LUFTSCHLACHT: 'LUFTSCHLACHT',
+  FLOTTENSCHLAG: 'FLOTTENSCHLAG',
+  STAFFELANGRIFF: 'STAFFELANGRIFF',
+  TRAEGERJAGD: 'TRÄGERJAGD',
+  NACHT_EINSATZ: 'NACHT-EINSATZ',
+};
+
+type MenuScreen = 'HOME' | 'HANGAR' | 'MISSIONS' | 'CAREER';
+
 function formatMissionTime(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));
   const m = Math.floor(s / 60);
@@ -44,10 +61,83 @@ function formatMissionTime(seconds: number): string {
   return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
 
+function applyRackPreview(base: MissionLoadoutCounts, rack: LoadoutRackId): MissionLoadoutCounts {
+  if (rack === 'LUFTUEBERLEGENHEIT') {
+    return {
+      gun: base.gun,
+      aim9x: base.aim9x + 2,
+      aim120: base.aim120 + 2,
+      harpoon: Math.max(0, base.harpoon - 2),
+      mk83: Math.max(0, base.mk83 - 4),
+      zuni: base.zuni,
+      flares: Math.max(base.flares, 120),
+    };
+  }
+  if (rack === 'SCHWERER_SCHLAG') {
+    return {
+      gun: base.gun,
+      aim9x: Math.max(2, base.aim9x - 2),
+      aim120: Math.max(2, base.aim120 - 2),
+      harpoon: base.harpoon + 2,
+      mk83: base.mk83 + 4,
+      zuni: Math.max(base.zuni, 32),
+      flares: base.flares,
+    };
+  }
+  return { ...base };
+}
+
+function formatShipComposition(m: GeneratedMission): string {
+  if (!m.hasFleet || m.shipClasses.length === 0) return 'KEINE';
+  const counts = new Map<string, number>();
+  for (const c of m.shipClasses) {
+    const label = c === 'CARGO' ? 'CRG' : c;
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  const order = ['CV', 'DDG', 'FFG', 'CRG'];
+  const parts: string[] = [];
+  for (const key of order) {
+    const n = counts.get(key);
+    if (!n) continue;
+    parts.push(n > 1 ? `${n}× ${key}` : key);
+  }
+  return parts.join(' + ');
+}
+
+function renderRankStripesSvg(stripes: number): string {
+  const count = Math.max(1, Math.min(6, stripes));
+  const bars: string[] = [];
+  const gap = 5;
+  const w = 4;
+  const totalW = count * w + (count - 1) * gap;
+  const startX = Math.max(2, (56 - totalW) * 0.5);
+  for (let i = 0; i < count; i++) {
+    const x = startX + i * (w + gap);
+    bars.push(`<rect x="${x}" y="3" width="${w}" height="18" fill="#f0a528" />`);
+  }
+  return `<svg viewBox="0 0 56 24" class="rt-rank-stripes-svg" aria-hidden="true">${bars.join('')}</svg>`;
+}
+
+function renderMedalRibbonSvg(ribbonHex: string, stripeHex: string, earned: boolean): string {
+  const star = earned
+    ? `<polygon points="22,6 23.2,9.2 26.6,9.2 23.8,11.1 24.8,14.2 22,12.3 19.2,14.2 20.2,11.1 17.4,9.2 20.8,9.2" fill="#f8fafc" />`
+    : '';
+  return `<svg viewBox="0 0 44 20" class="rt-medal-ribbon-svg" aria-hidden="true">
+    <rect x="0" y="0" width="44" height="20" fill="${ribbonHex}" />
+    <rect x="7" y="0" width="4" height="20" fill="${stripeHex}" opacity="0.9" />
+    <rect x="33" y="0" width="4" height="20" fill="${stripeHex}" opacity="0.9" />
+    <rect x="0" y="0" width="44" height="20" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="1" />
+    ${star}
+  </svg>`;
+}
+
 /**
- * Responsive naval tactical HUD with 12px safe viewport margins,
- * weather/sea/camera/audio controls, Mission Briefing & Debrief modals,
- * live Objective Tracker, and the [F3] Telemetry & Drop-In Assets panel.
+ * Unified AAA military HUD & menu shell matching the ÜBUNGSPLATZ slate/amber design system:
+ * - Single-row top-left command strip + collapsible [O] options drawer
+ * - Sleek bottom-left camera strip & unified [?] STEUERUNG modal
+ * - Top-right countdown Mission Objective Tracker & [F3] Telemetry
+ * - 4-screen zero-scrollbar Main Menu (HOME, ÜBUNGSPLATZ, MISSIONEN, KARRIERE)
+ * - Cinematic Destruction / MISSION GESCHEITERT overlay & EINSATZ-AUSWERTUNG debrief
  */
 export class Overlay {
   private readonly root: HTMLElement;
@@ -59,10 +149,13 @@ export class Overlay {
   private readonly assetBadgeEls = new Map<DropInAssetKey, HTMLElement>();
 
   private hudEl!: HTMLElement;
-  private topLeftPanel!: HTMLElement;
-  private menuCollapsedPill!: HTMLButtonElement;
-  private menuPillDot!: HTMLElement;
-  private phaseEl!: HTMLElement;
+  private topLeftCmdStrip!: HTMLElement;
+  private optionsToggleBtn!: HTMLButtonElement;
+  private optionsDrawer!: HTMLElement;
+  private bottomLeftBar!: HTMLElement;
+  private topRightStack!: HTMLElement;
+
+  private optionsModeEl!: HTMLElement;
   private audioButton!: HTMLButtonElement;
   private banditsButton!: HTMLButtonElement;
   private fleetButton!: HTMLButtonElement;
@@ -72,43 +165,51 @@ export class Overlay {
   private tgpZoomBtn!: HTMLButtonElement;
   private tgpFlirBtn!: HTMLButtonElement;
 
-  // Phase 5 Mission Tracker, Briefing Modal & Debrief Card
+  // Top-right Mission Objective Tracker
   private missionTracker!: HTMLElement;
   private trackerOpEl!: HTMLElement;
+  private trackerDiffEl!: HTMLElement;
   private trackerTimeEl!: HTMLElement;
   private trackerPrimaryEl!: HTMLElement;
   private trackerDetailEl!: HTMLElement;
   private trackerWingmanEl!: HTMLElement;
+  private trackerRtbBtn!: HTMLButtonElement;
 
-  private missionModal!: HTMLElement;
-  private missionGrid!: HTMLElement;
-  private missionAbortBtn!: HTMLButtonElement;
-  private missionBriefingOpen = false;
-  private lastPreviewSignature = '';
-
+  // Mission Debrief Modal (EINSATZ-AUSWERTUNG)
   private debriefModal!: HTMLElement;
   private debriefGradeEl!: HTMLElement;
+  private debriefKickerEl!: HTMLElement;
   private debriefOpEl!: HTMLElement;
   private debriefArchEl!: HTMLElement;
   private debriefTimeEl!: HTMLElement;
-  private debriefWireEl!: HTMLElement;
   private debriefKillsEl!: HTMLElement;
+  private debriefShipsEl!: HTMLElement;
   private debriefDmgEl!: HTMLElement;
-  private debriefRearmsEl!: HTMLElement;
+  private debriefLandEl!: HTMLElement;
+  private debriefXpEl!: HTMLElement;
+  private debriefRankLabelEl!: HTMLElement;
+  private debriefXpBarFillEl!: HTMLElement;
+  private debriefUnlocksEl!: HTMLElement;
   private debriefDismissed = false;
 
-  // AAA Military Main Menu (Screen A: HOME, Screen B: HANGAR), Controls Modal & Cinematic Destruction
-  private activeMenuScreen: 'HOME' | 'HANGAR' = 'HOME';
+  // Main Menu (HOME | HANGAR | MISSIONS | CAREER) + unified STEUERUNG modal
+  private activeMenuScreen: MenuScreen = 'HOME';
+  private pendingMenuScreen: MenuScreen | null = null;
   private controlsModalOpen = false;
   private mainMenuEl!: HTMLElement;
   private menuHomeScreenEl!: HTMLElement;
   private menuHangarScreenEl!: HTMLElement;
+  private menuMissionsScreenEl!: HTMLElement;
+  private menuCareerScreenEl!: HTMLElement;
+  private menuCareerLineEl!: HTMLElement;
   private menuResumeBtn!: HTMLButtonElement;
   private menuQuickStartBtn!: HTMLButtonElement;
   private menuRailButtons: HTMLElement[] = [];
   private menuDescEl!: HTMLElement;
   private menuEnvStripTextEl!: HTMLElement;
   private menuControlsModalEl!: HTMLElement;
+
+  // Screen B: ÜBUNGSPLATZ state
   private menuDraftConfig: TrainingConfig = {
     startMode: 'CAT1',
     gunAmmo: 578,
@@ -129,14 +230,47 @@ export class Overlay {
   private menuSummaryStartEl!: HTMLElement;
   private menuSummaryBurstsEl!: HTMLElement;
   private menuSummaryAmmoEl!: HTMLElement;
-  private lastMenuOpen = false;
-  private lastSessionStarted = false;
 
+  // Screen C: MISSIONEN // EINSATZBRIEFING elements
+  private briefDiffBtns = new Map<MissionDifficulty, HTMLButtonElement>();
+  private briefArchBtns = new Map<MissionArchetype, HTMLButtonElement>();
+  private briefCodenameEl!: HTMLElement;
+  private briefArchEl!: HTMLElement;
+  private briefTimeEl!: HTMLElement;
+  private briefEnvEl!: HTMLElement;
+  private briefSquadEl!: HTMLElement;
+  private briefSeaEl!: HTMLElement;
+  private briefAirEl!: HTMLElement;
+  private briefSectorEl!: HTMLElement;
+  private briefTextEl!: HTMLElement;
+  private briefLoadoutEl!: HTMLElement;
+  private briefRackBtns = new Map<LoadoutRackId, HTMLButtonElement>();
+  private briefSkinBtns = new Map<HornetSkinId, HTMLButtonElement>();
+  private briefAbortBtn!: HTMLButtonElement;
+
+  // Screen D: KARRIERE // PILOTENAKTE elements
+  private careerStripesEl!: HTMLElement;
+  private careerRankNameEl!: HTMLElement;
+  private careerXpTextEl!: HTMLElement;
+  private careerXpBarFillEl!: HTMLElement;
+  private careerStatMissionsEl!: HTMLElement;
+  private careerStatKillsEl!: HTMLElement;
+  private careerStatShipsEl!: HTMLElement;
+  private careerMedalGridEl!: HTMLElement;
+  private careerSkinGridEl!: HTMLElement;
+  private careerRackGridEl!: HTMLElement;
+  private lastCareerSig = '';
+
+  // Destruction / Mission Fail overlay
   private destroyOverlayEl!: HTMLElement;
+  private destroySignalEl!: HTMLElement;
+  private destroyTitleEl!: HTMLElement;
   private destroyCauseEl!: HTMLElement;
   private destroyStatsEl!: HTMLElement;
+  private destroyRetryBtn!: HTMLButtonElement;
   private wasDestroyVisible = false;
 
+  // [F3] Telemetry elements
   private fpsEl!: HTMLElement;
   private frameEl!: HTMLElement;
   private drawEl!: HTMLElement;
@@ -146,8 +280,12 @@ export class Overlay {
   private flipJetBtn!: HTMLButtonElement;
   private stormFlashBtn!: HTMLButtonElement;
 
+  private lastMenuOpen = false;
+  private lastSessionStarted = false;
+  private lastCanQuickComplete = false;
+  private lastCrashedOrFailed = false;
   private telemetryVisible = false;
-  private topPanelCollapsed = false;
+  private optionsDrawerOpen = false;
   private unsubscribeTelemetry: () => void;
 
   constructor(root: HTMLElement, engine: Engine) {
@@ -155,6 +293,7 @@ export class Overlay {
     this.engine = engine;
 
     this.renderShell();
+    this.engine.registerControlsOpener(() => this.setControlsModalOpen(true));
     this.bindKeyboard();
     this.unsubscribeTelemetry = this.engine.subscribeTelemetry((snap) => {
       this.sync(snap);
@@ -172,177 +311,175 @@ export class Overlay {
     hud.className = 'rt-hud';
     this.hudEl = hud;
 
-    // Top-left control dock
-    const topLeft = document.createElement('section');
-    topLeft.className = 'rt-panel rt-top-left';
-    this.topLeftPanel = topLeft;
+    // ─── Top-Left Single-Row Command Strip (Unified AAA Slate + Amber Left Tick) ───
+    const cmdStrip = document.createElement('nav');
+    cmdStrip.className = 'rt-cmd-strip';
+    this.topLeftCmdStrip = cmdStrip;
 
-    const header = document.createElement('div');
-    header.className = 'rt-header';
-    header.innerHTML = `
-      <div class="rt-title-wrap">
-        <span class="rt-dot"></span>
-        <span class="rt-title">ROLLING THUNDER</span>
-      </div>
-      <div class="rt-header-right">
-        <span class="rt-phase">CVN-76 // FREE FLIGHT</span>
-        <button type="button" class="rt-btn-collapse rt-btn-menu-open" title="Open Main Menu / Übungsplatz ([Esc])">MENU</button>
-        <button type="button" class="rt-btn-collapse" title="Hide top-left settings panel ([O])" aria-label="Hide top-left settings panel">&minus; [O]</button>
-      </div>
-    `;
-    this.phaseEl = header.querySelector('.rt-phase') as HTMLElement;
-    const menuOpenBtn = header.querySelector('.rt-btn-menu-open') as HTMLButtonElement;
+    this.optionsToggleBtn = document.createElement('button');
+    this.optionsToggleBtn.type = 'button';
+    this.optionsToggleBtn.className = 'rt-cmd-btn rt-cmd-opt';
+    this.optionsToggleBtn.innerHTML = `[O] OPTIONEN <span class="rt-cmd-caret">&#9662;</span>`;
+    this.optionsToggleBtn.title = 'Wetter, Seegang, Audio & [F3] Telemetrie umschalten ([O])';
+    this.attachUiAudio(this.optionsToggleBtn);
+    this.optionsToggleBtn.addEventListener('click', () => {
+      this.optionsToggleBtn.blur();
+      this.toggleOptionsDrawer();
+    });
+
+    this.banditsButton = document.createElement('button');
+    this.banditsButton.type = 'button';
+    this.banditsButton.className = 'rt-cmd-btn';
+    this.banditsButton.textContent = '[K] BANDITS';
+    this.banditsButton.title = 'Bandits umschalten ([K])';
+    this.attachUiAudio(this.banditsButton);
+    this.banditsButton.addEventListener('click', () => {
+      this.banditsButton.blur();
+      this.engine.toggleBandits();
+    });
+
+    this.fleetButton = document.createElement('button');
+    this.fleetButton.type = 'button';
+    this.fleetButton.className = 'rt-cmd-btn';
+    this.fleetButton.textContent = '[N] FLEET';
+    this.fleetButton.title = 'Feindflotte umschalten ([N])';
+    this.attachUiAudio(this.fleetButton);
+    this.fleetButton.addEventListener('click', () => {
+      this.fleetButton.blur();
+      this.engine.toggleFleet();
+    });
+
+    this.missionsButton = document.createElement('button');
+    this.missionsButton.type = 'button';
+    this.missionsButton.className = 'rt-cmd-btn';
+    this.missionsButton.textContent = '[J] MISSIONEN';
+    this.missionsButton.title = 'Einsatzbriefing öffnen ([J])';
+    this.attachUiAudio(this.missionsButton);
+    this.missionsButton.addEventListener('click', () => {
+      this.missionsButton.blur();
+      this.openMenuOn('MISSIONS');
+    });
+
+    const menuOpenBtn = document.createElement('button');
+    menuOpenBtn.type = 'button';
+    menuOpenBtn.className = 'rt-cmd-btn rt-cmd-menu';
+    menuOpenBtn.textContent = 'MENÜ';
+    menuOpenBtn.title = 'Hauptmenü öffnen ([Esc])';
+    this.attachUiAudio(menuOpenBtn);
     menuOpenBtn.addEventListener('click', () => {
       menuOpenBtn.blur();
-      this.engine.openMainMenu();
+      this.openMenuOn('HOME');
     });
-    const collapseBtn = header.querySelectorAll('.rt-btn-collapse')[1] as HTMLButtonElement;
-    collapseBtn.addEventListener('click', () => {
-      collapseBtn.blur();
-      this.toggleTopPanel();
-    });
-    topLeft.appendChild(header);
 
-    // Floating collapsed pill shown when top-left panel is hidden ([O])
-    const menuPill = document.createElement('button');
-    menuPill.type = 'button';
-    menuPill.className = 'rt-panel rt-menu-pill is-hidden';
-    menuPill.title = 'Show settings panel ([O])';
-    menuPill.innerHTML = `<span class="rt-menu-pill-dot"></span><span>[O] MENU</span>`;
-    menuPill.addEventListener('click', () => {
-      menuPill.blur();
-      this.toggleTopPanel();
-    });
-    this.menuCollapsedPill = menuPill;
-    this.menuPillDot = menuPill.querySelector('.rt-menu-pill-dot') as HTMLElement;
+    cmdStrip.append(
+      this.optionsToggleBtn,
+      this.banditsButton,
+      this.fleetButton,
+      this.missionsButton,
+      menuOpenBtn
+    );
 
-    // Weather preset row
-    const weatherRow = document.createElement('div');
-    weatherRow.className = 'rt-row';
-    const weatherLabel = document.createElement('span');
-    weatherLabel.className = 'rt-label';
-    weatherLabel.textContent = 'SKY';
-    weatherRow.appendChild(weatherLabel);
+    // ─── Collapsible [O] Options Drawer ───
+    const optDrawer = document.createElement('section');
+    optDrawer.className = 'rt-options-drawer is-hidden';
+    this.optionsDrawer = optDrawer;
 
-    const weatherGroup = document.createElement('div');
-    weatherGroup.className = 'rt-btn-group';
+    const skyRow = document.createElement('div');
+    skyRow.className = 'rt-opt-row';
+    const skyLbl = document.createElement('span');
+    skyLbl.className = 'rt-opt-lbl';
+    skyLbl.textContent = 'WETTER';
+    const skyGrp = document.createElement('div');
+    skyGrp.className = 'rt-opt-seg-row';
     for (const preset of WEATHER_PRESETS) {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'rt-btn';
+      btn.className = 'rt-seg-btn rt-opt-btn';
       btn.textContent = preset;
+      this.attachUiAudio(btn);
       btn.addEventListener('click', () => {
         btn.blur();
         this.engine.setWeather(preset);
       });
       this.weatherButtons.set(preset, btn);
-      weatherGroup.appendChild(btn);
+      skyGrp.appendChild(btn);
     }
     const rndBtn = document.createElement('button');
     rndBtn.type = 'button';
-    rndBtn.className = 'rt-btn rt-btn-rnd';
-    rndBtn.textContent = 'RND';
-    rndBtn.title = 'Roll random sky preset & matching sea state';
+    rndBtn.className = 'rt-seg-btn rt-opt-btn rt-opt-rnd';
+    rndBtn.textContent = 'ZUFALL';
+    rndBtn.title = 'Zufälliges Wetter & passenden Seegang wählen';
+    this.attachUiAudio(rndBtn);
     rndBtn.addEventListener('click', () => {
       rndBtn.blur();
       this.engine.rollRandomWeather();
     });
-    weatherGroup.appendChild(rndBtn);
-    weatherRow.appendChild(weatherGroup);
-    topLeft.appendChild(weatherRow);
+    skyGrp.appendChild(rndBtn);
+    skyRow.append(skyLbl, skyGrp);
 
-    // Sea state + audio + bandits + F3 row
     const seaRow = document.createElement('div');
-    seaRow.className = 'rt-row';
-    const seaLabel = document.createElement('span');
-    seaLabel.className = 'rt-label';
-    seaLabel.textContent = 'SEA';
-    seaRow.appendChild(seaLabel);
-
-    const seaGroup = document.createElement('div');
-    seaGroup.className = 'rt-btn-group';
+    seaRow.className = 'rt-opt-row';
+    const seaLbl = document.createElement('span');
+    seaLbl.className = 'rt-opt-lbl';
+    seaLbl.textContent = 'SEEGANG';
+    const seaGrp = document.createElement('div');
+    seaGrp.className = 'rt-opt-seg-row';
     for (const sea of SEA_STATES) {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'rt-btn';
+      btn.className = 'rt-seg-btn rt-opt-btn';
       btn.textContent = sea;
+      this.attachUiAudio(btn);
       btn.addEventListener('click', () => {
         btn.blur();
         this.engine.setSeaState(sea);
       });
       this.seaButtons.set(sea, btn);
-      seaGroup.appendChild(btn);
+      seaGrp.appendChild(btn);
     }
+    seaRow.append(seaLbl, seaGrp);
+
+    const utilRow = document.createElement('div');
+    utilRow.className = 'rt-opt-row rt-opt-util-row';
+    const utilBtns = document.createElement('div');
+    utilBtns.className = 'rt-opt-seg-row';
 
     this.audioButton = document.createElement('button');
     this.audioButton.type = 'button';
-    this.audioButton.className = 'rt-btn rt-btn-audio rt-btn-audio-locked';
-    this.audioButton.textContent = 'CLICK FOR AUDIO';
-    this.audioButton.title =
-      'Click anywhere, press any key, or scroll to enable Jet & Storm Audio ([M] mute)';
+    this.audioButton.className = 'rt-seg-btn rt-opt-btn';
+    this.audioButton.textContent = 'TON AKTIVIEREN';
     this.audioButton.addEventListener('click', () => {
       this.audioButton.blur();
       this.engine.handleAudioButtonClick();
     });
-    seaGroup.appendChild(this.audioButton);
-
-    this.banditsButton = document.createElement('button');
-    this.banditsButton.type = 'button';
-    this.banditsButton.className = 'rt-btn rt-btn-bandits rt-btn-bandits-off';
-    this.banditsButton.textContent = '[K] BANDITS: OFF';
-    this.banditsButton.title =
-      'Free Flight — Click or press [K] to spawn Bandits (∞ Ammo)';
-    this.banditsButton.addEventListener('click', () => {
-      this.banditsButton.blur();
-      this.engine.toggleBandits();
-    });
-    seaGroup.appendChild(this.banditsButton);
-
-    this.fleetButton = document.createElement('button');
-    this.fleetButton.type = 'button';
-    this.fleetButton.className = 'rt-btn rt-btn-fleet rt-btn-fleet-off';
-    this.fleetButton.textContent = '[N] FLEET: OFF';
-    this.fleetButton.title =
-      'Free Flight — Click or press [N] to spawn Enemy Naval Flotilla (DDG / FFG / 2× Cargo)';
-    this.fleetButton.addEventListener('click', () => {
-      this.fleetButton.blur();
-      this.engine.toggleFleet();
-    });
-    seaGroup.appendChild(this.fleetButton);
-
-    this.missionsButton = document.createElement('button');
-    this.missionsButton.type = 'button';
-    this.missionsButton.className = 'rt-btn rt-btn-missions';
-    this.missionsButton.textContent = '[J] MISSIONS';
-    this.missionsButton.title = 'Open Procedural Mission Generator & Briefing ([J])';
-    this.missionsButton.addEventListener('click', () => {
-      this.missionsButton.blur();
-      this.toggleMissionBriefing();
-    });
-    seaGroup.appendChild(this.missionsButton);
 
     this.f3ToggleButton = document.createElement('button');
     this.f3ToggleButton.type = 'button';
-    this.f3ToggleButton.className = 'rt-btn rt-btn-f3';
-    this.f3ToggleButton.textContent = '[F3]';
-    this.f3ToggleButton.title = 'Toggle Telemetry & Drop-In Assets';
+    this.f3ToggleButton.className = 'rt-seg-btn rt-opt-btn';
+    this.f3ToggleButton.textContent = '[F3] TELEMETRIE';
+    this.attachUiAudio(this.f3ToggleButton);
     this.f3ToggleButton.addEventListener('click', () => {
       this.f3ToggleButton.blur();
       this.toggleTelemetry();
     });
-    seaGroup.appendChild(this.f3ToggleButton);
 
-    seaRow.appendChild(seaGroup);
-    topLeft.appendChild(seaRow);
+    utilBtns.append(this.audioButton, this.f3ToggleButton);
 
-    // Top-right [F3] Telemetry & Drop-In Assets panel
+    this.optionsModeEl = document.createElement('span');
+    this.optionsModeEl.className = 'rt-opt-mode';
+    this.optionsModeEl.textContent = 'CVN-76 // FREIFLUG';
+
+    utilRow.append(utilBtns, this.optionsModeEl);
+    optDrawer.append(skyRow, seaRow, utilRow);
+
+    // ─── Top-Right [F3] Telemetry Panel ───
     const telemetry = document.createElement('aside');
-    telemetry.className = 'rt-panel rt-telemetry is-hidden';
+    telemetry.className = 'rt-aaa-box rt-telemetry is-hidden';
     this.telemetryPanel = telemetry;
 
     const telHeader = document.createElement('div');
     telHeader.className = 'rt-section-title';
-    telHeader.innerHTML = `<span>TELEMETRY</span><span class="rt-kbd">F3</span>`;
+    telHeader.innerHTML = `<span>TELEMETRIE</span><span class="rt-kbd">F3</span>`;
     telemetry.appendChild(telHeader);
 
     const metricsGrid = document.createElement('div');
@@ -394,32 +531,67 @@ export class Overlay {
     }
     telemetry.appendChild(assetList);
 
-    // GLB jet orientation toggle
     const flipRow = document.createElement('div');
     flipRow.className = 'rt-flip-row';
-
     this.flipJetBtn = document.createElement('button');
     this.flipJetBtn.type = 'button';
-    this.flipJetBtn.className = 'rt-btn rt-btn-compact';
+    this.flipJetBtn.className = 'rt-seg-btn rt-btn-compact';
     this.flipJetBtn.addEventListener('click', () => {
       this.flipJetBtn.blur();
       this.engine.toggleFlipJet();
     });
-
     flipRow.appendChild(this.flipJetBtn);
     telemetry.appendChild(flipRow);
 
-    // Bottom-left camera selector dock
+    // ─── Top-Right Stack: Mission Objective Tracker + [F3] Telemetry ───
+    const topRightStack = document.createElement('div');
+    topRightStack.className = 'rt-top-right-stack';
+    this.topRightStack = topRightStack;
+
+    const tracker = document.createElement('aside');
+    tracker.className = 'rt-aaa-box rt-mission-tracker is-hidden';
+    tracker.innerHTML = `
+      <div class="rt-tracker-head">
+        <div class="rt-tracker-op-wrap">
+          <span class="rt-tracker-op" data-tr="op">OP EISENFLUT</span>
+          <span class="rt-tracker-diff" data-tr="diff">MITTEL</span>
+        </div>
+        <span class="rt-tracker-time" data-tr="time">08:00</span>
+      </div>
+      <div class="rt-tracker-primary" data-tr="primary">FEINDFLOTTE VERSENKEN</div>
+      <div class="rt-tracker-detail" data-tr="detail">BRG 000° · 18.0 KM</div>
+      <div class="rt-tracker-wing" data-tr="wing">[Y] STAFFEL (2 JETS): FORMATION</div>
+      <button type="button" class="rt-tracker-rtb-btn is-hidden" data-tr="rtb">[ENTER] ABSCHLIESSEN &middot; CVN-76 (+150 XP)</button>
+    `;
+    this.missionTracker = tracker;
+    this.trackerOpEl = tracker.querySelector('[data-tr="op"]') as HTMLElement;
+    this.trackerDiffEl = tracker.querySelector('[data-tr="diff"]') as HTMLElement;
+    this.trackerTimeEl = tracker.querySelector('[data-tr="time"]') as HTMLElement;
+    this.trackerPrimaryEl = tracker.querySelector('[data-tr="primary"]') as HTMLElement;
+    this.trackerDetailEl = tracker.querySelector('[data-tr="detail"]') as HTMLElement;
+    this.trackerWingmanEl = tracker.querySelector('[data-tr="wing"]') as HTMLElement;
+    this.trackerRtbBtn = tracker.querySelector('[data-tr="rtb"]') as HTMLButtonElement;
+    this.attachUiAudio(this.trackerRtbBtn);
+    this.trackerRtbBtn.addEventListener('click', () => {
+      this.trackerRtbBtn.blur();
+      this.engine.completeMissionQuick();
+    });
+
+    topRightStack.append(tracker, telemetry);
+
+    // ─── Bottom-Left Camera Strip (Flat Slate + 2px Amber Active Underline) ───
     const bottomLeft = document.createElement('section');
-    bottomLeft.className = 'rt-panel rt-bottom-left';
+    bottomLeft.className = 'rt-bottom-left';
+    this.bottomLeftBar = bottomLeft;
 
     const camGroup = document.createElement('div');
-    camGroup.className = 'rt-btn-group';
+    camGroup.className = 'rt-cam-group';
     for (const cam of CAMERA_MODES) {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'rt-btn';
+      btn.className = 'rt-cam-btn';
       btn.textContent = `[${cam.key}] ${cam.label}`;
+      this.attachUiAudio(btn);
       btn.addEventListener('click', () => {
         btn.blur();
         this.engine.setCameraMode(cam.mode);
@@ -430,9 +602,10 @@ export class Overlay {
 
     const resetBtn = document.createElement('button');
     resetBtn.type = 'button';
-    resetBtn.className = 'rt-btn';
+    resetBtn.className = 'rt-cam-btn';
     resetBtn.textContent = '[R] CAT 1';
-    resetBtn.title = 'Reset F/A-18E onto Catapult 1';
+    resetBtn.title = 'F/A-18E auf Katapult 1 zurücksetzen';
+    this.attachUiAudio(resetBtn);
     resetBtn.addEventListener('click', () => {
       resetBtn.blur();
       this.engine.resetToCat1();
@@ -441,9 +614,10 @@ export class Overlay {
 
     this.stormFlashBtn = document.createElement('button');
     this.stormFlashBtn.type = 'button';
-    this.stormFlashBtn.className = 'rt-btn rt-btn-lightning';
-    this.stormFlashBtn.textContent = '[L] BOLT';
-    this.stormFlashBtn.title = 'Trigger Lightning & Delayed Thunder (STORM / N-STORM)';
+    this.stormFlashBtn.className = 'rt-cam-btn';
+    this.stormFlashBtn.textContent = '[L] BLITZ';
+    this.stormFlashBtn.title = 'Blitz & verzögerten Donner auslösen (STORM / N-STORM)';
+    this.attachUiAudio(this.stormFlashBtn);
     this.stormFlashBtn.addEventListener('click', () => {
       this.stormFlashBtn.blur();
       this.engine.triggerLightningTest();
@@ -452,10 +626,11 @@ export class Overlay {
 
     this.tgpZoomBtn = document.createElement('button');
     this.tgpZoomBtn.type = 'button';
-    this.tgpZoomBtn.className = 'rt-btn rt-btn-tgp';
+    this.tgpZoomBtn.className = 'rt-cam-btn';
     this.tgpZoomBtn.textContent = '[Z] WIDE 1X';
-    this.tgpZoomBtn.title = 'Cycle LITENING TGP Optical Zoom (1X / 4X / 10X / 22X)';
+    this.tgpZoomBtn.title = 'LITENING TGP Zoom (1X / 4X / 10X / 22X)';
     this.tgpZoomBtn.style.display = 'none';
+    this.attachUiAudio(this.tgpZoomBtn);
     this.tgpZoomBtn.addEventListener('click', () => {
       this.tgpZoomBtn.blur();
       this.engine.cycleTgpZoom();
@@ -464,10 +639,11 @@ export class Overlay {
 
     this.tgpFlirBtn = document.createElement('button');
     this.tgpFlirBtn.type = 'button';
-    this.tgpFlirBtn.className = 'rt-btn rt-btn-tgp';
+    this.tgpFlirBtn.className = 'rt-cam-btn';
     this.tgpFlirBtn.textContent = '[I] WHOT';
-    this.tgpFlirBtn.title = 'Toggle FLIR Thermal Polarity (WHOT / BHOT)';
+    this.tgpFlirBtn.title = 'FLIR Polarität umschalten (WHOT / BHOT)';
     this.tgpFlirBtn.style.display = 'none';
+    this.attachUiAudio(this.tgpFlirBtn);
     this.tgpFlirBtn.addEventListener('click', () => {
       this.tgpFlirBtn.blur();
       this.engine.toggleTgpFlirMode();
@@ -476,128 +652,73 @@ export class Overlay {
 
     bottomLeft.appendChild(camGroup);
 
-    // Top-right stacked Mission Objective Tracker + [F3] Telemetry panel
-    const topRightStack = document.createElement('div');
-    topRightStack.className = 'rt-top-right-stack';
-
-    const tracker = document.createElement('aside');
-    tracker.className = 'rt-panel rt-mission-tracker is-hidden';
-    tracker.innerHTML = `
-      <div class="rt-tracker-head">
-        <span class="rt-tracker-op" data-tr="op">OP IRON TIDE</span>
-        <span class="rt-tracker-time" data-tr="time">00:00</span>
-      </div>
-      <div class="rt-tracker-primary" data-tr="primary">SINK HOSTILE CONVOY</div>
-      <div class="rt-tracker-detail" data-tr="detail">BRG 000° · 18.0 KM</div>
-      <div class="rt-tracker-wing" data-tr="wing">[Y] VIPER 2: FORM UP</div>
-    `;
-    this.missionTracker = tracker;
-    this.trackerOpEl = tracker.querySelector('[data-tr="op"]') as HTMLElement;
-    this.trackerTimeEl = tracker.querySelector('[data-tr="time"]') as HTMLElement;
-    this.trackerPrimaryEl = tracker.querySelector('[data-tr="primary"]') as HTMLElement;
-    this.trackerDetailEl = tracker.querySelector('[data-tr="detail"]') as HTMLElement;
-    this.trackerWingmanEl = tracker.querySelector('[data-tr="wing"]') as HTMLElement;
-
-    topRightStack.appendChild(tracker);
-    topRightStack.appendChild(telemetry);
-
-    // Procedural Mission Briefing Modal ([J])
-    const mModal = document.createElement('div');
-    mModal.className = 'rt-modal-backdrop is-hidden';
-    mModal.innerHTML = `
-      <section class="rt-panel rt-mission-modal" role="dialog" aria-label="Mission Briefing">
-        <header class="rt-modal-header">
-          <div>
-            <div class="rt-modal-kicker">CARRIER AIR WING 5 // USS RONALD REAGAN (CVN-76)</div>
-            <h2 class="rt-modal-title">PROCEDURAL MISSION GENERATOR</h2>
-          </div>
-          <div class="rt-modal-header-actions">
-            <button type="button" class="rt-btn" data-mb="regen">GENERATE NEW</button>
-            <button type="button" class="rt-btn rt-btn-danger is-hidden" data-mb="abort">FREE FLIGHT</button>
-            <button type="button" class="rt-btn" data-mb="close">&times; [ESC]</button>
-          </div>
-        </header>
-        <div class="rt-mission-grid" data-mb="grid"></div>
-        <footer class="rt-modal-footer">
-          <div class="rt-modal-note">FINITE LOADOUT: 578 VULCAN &middot; 4&times; AIM-9X &middot; 4&times; AIM-120 &middot; 4&times; HARPOON &middot; 8&times; MK-83 &middot; 96 FLARES (16 BURSTS)</div>
-          <button type="button" class="rt-btn rt-btn-launch" data-mb="launch">LAUNCH MISSION</button>
-        </footer>
-      </section>
-    `;
-    this.missionModal = mModal;
-    this.missionGrid = mModal.querySelector('[data-mb="grid"]') as HTMLElement;
-    this.missionAbortBtn = mModal.querySelector('[data-mb="abort"]') as HTMLButtonElement;
-    (mModal.querySelector('[data-mb="regen"]') as HTMLButtonElement).addEventListener('click', () => {
-      this.engine.generateNewMissions();
-    });
-    this.missionAbortBtn.addEventListener('click', () => {
-      this.closeMissionBriefing();
-      this.debriefDismissed = true;
-      this.engine.returnToFreeFlight();
-    });
-    (mModal.querySelector('[data-mb="close"]') as HTMLButtonElement).addEventListener('click', () => {
-      this.closeMissionBriefing();
-    });
-    (mModal.querySelector('[data-mb="launch"]') as HTMLButtonElement).addEventListener('click', () => {
-      this.closeMissionBriefing();
-      this.debriefDismissed = false;
-      this.engine.launchMission();
-    });
-    mModal.addEventListener('click', (e) => {
-      if (e.target === mModal) this.closeMissionBriefing();
-    });
-
-    // Mission Debrief Card (shown on RTB wire trap after objectives complete)
+    // ─── Mission Debrief Card (EINSATZ-AUSWERTUNG — exact ÜBUNGSPLATZ style) ───
     const dModal = document.createElement('div');
     dModal.className = 'rt-modal-backdrop is-hidden';
     dModal.innerHTML = `
-      <section class="rt-panel rt-debrief-modal" role="dialog" aria-label="Mission Debrief">
+      <section class="rt-debrief-modal" role="dialog" aria-label="Einsatz-Auswertung">
         <div class="rt-debrief-top">
           <div class="rt-debrief-grade" data-db="grade">S</div>
           <div class="rt-debrief-meta">
-            <div class="rt-modal-kicker">MISSION DEBRIEF // SORTIE COMPLETE</div>
-            <h2 class="rt-modal-title" data-db="op">OP IRON TIDE</h2>
-            <div class="rt-debrief-arch" data-db="arch">FLEET STRIKE</div>
+            <div class="rt-hangar-kicker" data-db="kicker">EINSATZ-AUSWERTUNG // MITTEL</div>
+            <h2 class="rt-debrief-op" data-db="op">OP EISENFLUT</h2>
+            <div class="rt-debrief-arch" data-db="arch">STAFFELANGRIFF</div>
           </div>
         </div>
         <div class="rt-debrief-stats">
-          <div class="rt-debrief-stat"><span>ELAPSED</span><strong data-db="time">00:00</strong></div>
-          <div class="rt-debrief-stat"><span>WIRE TRAP</span><strong data-db="wire">3-WIRE</strong></div>
-          <div class="rt-debrief-stat"><span>TARGETS</span><strong data-db="kills">0</strong></div>
-          <div class="rt-debrief-stat"><span>DAMAGE</span><strong data-db="dmg">0%</strong></div>
-          <div class="rt-debrief-stat"><span>REARMS</span><strong data-db="rearms">0</strong></div>
+          <div class="rt-debrief-stat"><span>RESTZEIT</span><strong data-db="time">04:12</strong></div>
+          <div class="rt-debrief-stat"><span>ABSCHÜSSE</span><strong data-db="kills">0</strong></div>
+          <div class="rt-debrief-stat"><span>SCHIFFE</span><strong data-db="ships">0</strong></div>
+          <div class="rt-debrief-stat"><span>SCHADEN</span><strong data-db="dmg">0%</strong></div>
+          <div class="rt-debrief-stat"><span>LANDUNG</span><strong data-db="land">3-WIRE</strong></div>
+          <div class="rt-debrief-stat"><span>ERHALTENE XP</span><strong class="is-amber" data-db="xp">+400 XP</strong></div>
+        </div>
+        <div class="rt-debrief-career">
+          <div class="rt-rank-bar-head">
+            <span data-db="rank">ENSIGN</span>
+            <span data-db="unlocks" class="rt-debrief-unlocks"></span>
+          </div>
+          <div class="rt-rank-bar"><div class="rt-rank-bar-fill" data-db="xpfill"></div></div>
         </div>
         <div class="rt-debrief-actions">
-          <button type="button" class="rt-btn rt-btn-launch" data-db="next">NEXT MISSION</button>
-          <button type="button" class="rt-btn" data-db="free">FREE FLIGHT</button>
+          <button type="button" class="rt-cta-amber rt-debrief-next" data-db="next">NÄCHSTE MISSION &#9656;</button>
+          <button type="button" class="rt-hangar-back rt-debrief-menu" data-db="menu">HAUPTMENÜ</button>
         </div>
       </section>
     `;
     this.debriefModal = dModal;
     this.debriefGradeEl = dModal.querySelector('[data-db="grade"]') as HTMLElement;
+    this.debriefKickerEl = dModal.querySelector('[data-db="kicker"]') as HTMLElement;
     this.debriefOpEl = dModal.querySelector('[data-db="op"]') as HTMLElement;
     this.debriefArchEl = dModal.querySelector('[data-db="arch"]') as HTMLElement;
     this.debriefTimeEl = dModal.querySelector('[data-db="time"]') as HTMLElement;
-    this.debriefWireEl = dModal.querySelector('[data-db="wire"]') as HTMLElement;
     this.debriefKillsEl = dModal.querySelector('[data-db="kills"]') as HTMLElement;
+    this.debriefShipsEl = dModal.querySelector('[data-db="ships"]') as HTMLElement;
     this.debriefDmgEl = dModal.querySelector('[data-db="dmg"]') as HTMLElement;
-    this.debriefRearmsEl = dModal.querySelector('[data-db="rearms"]') as HTMLElement;
-    (dModal.querySelector('[data-db="next"]') as HTMLButtonElement).addEventListener('click', () => {
+    this.debriefLandEl = dModal.querySelector('[data-db="land"]') as HTMLElement;
+    this.debriefXpEl = dModal.querySelector('[data-db="xp"]') as HTMLElement;
+    this.debriefRankLabelEl = dModal.querySelector('[data-db="rank"]') as HTMLElement;
+    this.debriefXpBarFillEl = dModal.querySelector('[data-db="xpfill"]') as HTMLElement;
+    this.debriefUnlocksEl = dModal.querySelector('[data-db="unlocks"]') as HTMLElement;
+
+    const dbNextBtn = dModal.querySelector('[data-db="next"]') as HTMLButtonElement;
+    this.attachUiAudio(dbNextBtn);
+    dbNextBtn.addEventListener('click', () => {
+      dbNextBtn.blur();
       this.debriefDismissed = false;
       this.engine.launchNextMission();
     });
-    (dModal.querySelector('[data-db="free"]') as HTMLButtonElement).addEventListener('click', () => {
+    const dbMenuBtn = dModal.querySelector('[data-db="menu"]') as HTMLButtonElement;
+    this.attachUiAudio(dbMenuBtn);
+    dbMenuBtn.addEventListener('click', () => {
+      dbMenuBtn.blur();
       this.debriefDismissed = true;
-      this.engine.returnToFreeFlight();
+      this.openMenuOn('HOME');
     });
 
-    hud.appendChild(topLeft);
-    hud.appendChild(this.menuCollapsedPill);
-    hud.appendChild(topRightStack);
-    hud.appendChild(bottomLeft);
-    hud.appendChild(mModal);
-    hud.appendChild(dModal);
+    hud.append(cmdStrip, optDrawer, topRightStack, bottomLeft, dModal);
     this.buildMainMenu(hud);
+    this.buildControlsModal(hud);
     this.buildDestroyOverlay(hud);
     this.root.appendChild(hud);
   }
@@ -643,7 +764,9 @@ export class Overlay {
       <h1 class="rt-menu-display-title">ROLLING THUNDER</h1>
       <div class="rt-menu-accent-bar"></div>
       <div class="rt-menu-tagline">F/A-18E SUPER HORNET // CARRIER STRIKE SIM</div>
+      <div class="rt-menu-career-line">RANG: ENSIGN &middot; 0 XP &middot; VFA-27</div>
     `;
+    this.menuCareerLineEl = brand.querySelector('.rt-menu-career-line') as HTMLElement;
     home.appendChild(brand);
 
     const rail = document.createElement('nav');
@@ -652,7 +775,7 @@ export class Overlay {
 
     const setActiveRailItem = (el: HTMLElement | null, desc: string): void => {
       for (const item of this.menuRailButtons) {
-        item.classList.toggle('is-active', item === el && !item.classList.contains('rt-rail-locked'));
+        item.classList.toggle('is-active', item === el);
       }
       if (this.menuDescEl) {
         this.menuDescEl.textContent = desc;
@@ -662,7 +785,8 @@ export class Overlay {
     const descResume = 'Laufenden Einsatz auf CVN-76 ohne Unterbrechung fortsetzen.';
     const descQuick = 'Sofortstart auf Katapult 1 — ausgeglichene Allround-Bewaffnung.';
     const descHangar = 'Bewaffnung, Munitionsmodus und Startposition im Hangar konfigurieren.';
-    const descMission = 'Phase 5B — Kampfgruppen, KI-Flügelmann & prozedurale Einsätze.';
+    const descMission = 'Prozedurale Einsätze (Leicht / Mittel / Schwer), Staffel-Kommando & Zeitlimit.';
+    const descCareer = 'US-Navy-Ränge, Medaillen, F/A-18E Lackierungen & Rollen-Zuladungen.';
     const descCtrl = 'Kompakte Übersicht aller Flug-, Waffen-, TGP- und ACLS-Tasten.';
 
     this.menuResumeBtn = document.createElement('button');
@@ -682,7 +806,6 @@ export class Overlay {
     this.menuRailButtons.push(this.menuResumeBtn);
     rail.appendChild(this.menuResumeBtn);
 
-    // 1. SCHNELLSTART
     const quickBtn = document.createElement('button');
     quickBtn.type = 'button';
     quickBtn.className = 'rt-rail-item is-active';
@@ -692,6 +815,7 @@ export class Overlay {
     quickBtn.addEventListener('focus', () => setActiveRailItem(quickBtn, descQuick));
     quickBtn.addEventListener('click', () => {
       quickBtn.blur();
+      this.debriefDismissed = false;
       this.engine.startTrainingGround({
         startMode: 'CAT1',
         gunAmmo: 578,
@@ -708,7 +832,6 @@ export class Overlay {
     this.menuRailButtons.push(quickBtn);
     rail.appendChild(quickBtn);
 
-    // 2. ÜBUNGSPLATZ (Opens Screen B Hangar)
     const hangarBtn = document.createElement('button');
     hangarBtn.type = 'button';
     hangarBtn.className = 'rt-rail-item';
@@ -723,18 +846,34 @@ export class Overlay {
     this.menuRailButtons.push(hangarBtn);
     rail.appendChild(hangarBtn);
 
-    // 3. MISSIONEN (Muted Phase 5B floating item)
-    const missionItem = document.createElement('div');
-    missionItem.className = 'rt-rail-item rt-rail-locked';
-    missionItem.innerHTML = `
-      <span class="rt-rail-title">MISSIONEN</span>
-      <span class="rt-rail-micro rt-micro-muted">PHASE 5B</span>
-    `;
-    missionItem.addEventListener('pointerenter', () => setActiveRailItem(null, descMission));
-    this.menuRailButtons.push(missionItem);
-    rail.appendChild(missionItem);
+    const missionBtn = document.createElement('button');
+    missionBtn.type = 'button';
+    missionBtn.className = 'rt-rail-item';
+    missionBtn.innerHTML = `<span class="rt-rail-title">MISSIONEN</span>`;
+    this.attachUiAudio(missionBtn);
+    missionBtn.addEventListener('pointerenter', () => setActiveRailItem(missionBtn, descMission));
+    missionBtn.addEventListener('focus', () => setActiveRailItem(missionBtn, descMission));
+    missionBtn.addEventListener('click', () => {
+      missionBtn.blur();
+      this.setMenuScreen('MISSIONS');
+    });
+    this.menuRailButtons.push(missionBtn);
+    rail.appendChild(missionBtn);
 
-    // 4. STEUERUNG (Opens compact keybind modal)
+    const careerBtn = document.createElement('button');
+    careerBtn.type = 'button';
+    careerBtn.className = 'rt-rail-item';
+    careerBtn.innerHTML = `<span class="rt-rail-title">KARRIERE</span>`;
+    this.attachUiAudio(careerBtn);
+    careerBtn.addEventListener('pointerenter', () => setActiveRailItem(careerBtn, descCareer));
+    careerBtn.addEventListener('focus', () => setActiveRailItem(careerBtn, descCareer));
+    careerBtn.addEventListener('click', () => {
+      careerBtn.blur();
+      this.setMenuScreen('CAREER');
+    });
+    this.menuRailButtons.push(careerBtn);
+    rail.appendChild(careerBtn);
+
     const ctrlBtn = document.createElement('button');
     ctrlBtn.type = 'button';
     ctrlBtn.className = 'rt-rail-item';
@@ -751,7 +890,6 @@ export class Overlay {
 
     home.appendChild(rail);
 
-    // Bottom Safe-Area Row: Tactical Description (Left) + Minimalist Weather Status Strip (Right)
     const bottomBar = document.createElement('footer');
     bottomBar.className = 'rt-menu-bottom-bar';
 
@@ -786,7 +924,21 @@ export class Overlay {
     home.appendChild(bottomBar);
     overlay.appendChild(home);
 
-    // ─── Screen B: ÜBUNGSPLATZ (Compact Hangar Panel ~560px, ZERO Scrollbars) ───
+    // ─── Screen B: ÜBUNGSPLATZ // BEWAFFNUNG ───
+    overlay.appendChild(this.buildHangarScreen());
+
+    // ─── Screen C: MISSIONEN // EINSATZBRIEFING ───
+    overlay.appendChild(this.buildMissionsScreen());
+
+    // ─── Screen D: KARRIERE // PILOTENAKTE ───
+    overlay.appendChild(this.buildCareerScreen());
+
+    hud.appendChild(overlay);
+    this.setMenuScreen('HOME');
+    this.syncMenuDraftUI();
+  }
+
+  private buildHangarScreen(): HTMLElement {
     const hangar = document.createElement('section');
     hangar.className = 'rt-hangar-panel is-hidden';
     this.menuHangarScreenEl = hangar;
@@ -808,7 +960,6 @@ export class Overlay {
     hTop.append(backBtn, hTitle);
     hangar.appendChild(hTop);
 
-    // 4 Quick Preset Pills
     const presetDefs: {
       id: string;
       label: string;
@@ -836,7 +987,6 @@ export class Overlay {
     }
     hangar.appendChild(presetRow);
 
-    // 2 Compact Segmented Toggles side-by-side
     const segPair = document.createElement('div');
     segPair.className = 'rt-hangar-seg-pair';
 
@@ -895,7 +1045,6 @@ export class Overlay {
     segPair.append(startBlock, ammoBlock);
     hangar.appendChild(segPair);
 
-    // 2-Column Compact Weapon Grid (7 SVG weapon tiles + 1 live summary tile)
     const wGrid = document.createElement('div');
     wGrid.className = 'rt-weapon-grid';
 
@@ -952,63 +1101,48 @@ export class Overlay {
     };
 
     makeWeaponTile(
-      'gun',
-      'M61A2 VULCAN',
-      '20MM KANONE',
+      'gun', 'M61A2 VULCAN', '20MM KANONE',
       () => this.menuDraftConfig.gunAmmo,
       () => { this.menuDraftConfig.gunAmmo = cycleVal([0, 578], this.menuDraftConfig.gunAmmo, -1); },
       () => { this.menuDraftConfig.gunAmmo = cycleVal([0, 578], this.menuDraftConfig.gunAmmo, 1); }
     );
     makeWeaponTile(
-      'aim9x',
-      'AIM-9X',
-      'IR NAHKAMPF',
+      'aim9x', 'AIM-9X', 'IR NAHKAMPF',
       () => this.menuDraftConfig.aim9xAmmo,
       () => { this.menuDraftConfig.aim9xAmmo = Math.max(0, this.menuDraftConfig.aim9xAmmo - 1); },
       () => { this.menuDraftConfig.aim9xAmmo = Math.min(8, this.menuDraftConfig.aim9xAmmo + 1); }
     );
     makeWeaponTile(
-      'aim120',
-      'AIM-120',
-      'BVR RADAR',
+      'aim120', 'AIM-120', 'BVR RADAR',
       () => this.menuDraftConfig.aim120Ammo,
       () => { this.menuDraftConfig.aim120Ammo = Math.max(0, this.menuDraftConfig.aim120Ammo - 1); },
       () => { this.menuDraftConfig.aim120Ammo = Math.min(8, this.menuDraftConfig.aim120Ammo + 1); }
     );
     makeWeaponTile(
-      'harpoon',
-      'AGM-84 HARPOON',
-      'ANTI-SCHIFF',
+      'harpoon', 'AGM-84 HARPOON', 'ANTI-SCHIFF',
       () => this.menuDraftConfig.harpoonAmmo,
       () => { this.menuDraftConfig.harpoonAmmo = Math.max(0, this.menuDraftConfig.harpoonAmmo - 1); },
       () => { this.menuDraftConfig.harpoonAmmo = Math.min(6, this.menuDraftConfig.harpoonAmmo + 1); }
     );
     makeWeaponTile(
-      'mk83',
-      'MK-83 BOMBEN',
-      '1000 LB CCIP',
+      'mk83', 'MK-83 BOMBEN', '1000 LB CCIP',
       () => this.menuDraftConfig.mk83Ammo,
       () => { this.menuDraftConfig.mk83Ammo = Math.max(0, this.menuDraftConfig.mk83Ammo - 1); },
       () => { this.menuDraftConfig.mk83Ammo = Math.min(12, this.menuDraftConfig.mk83Ammo + 1); }
     );
     makeWeaponTile(
-      'zuni',
-      'ZUNI 127MM',
-      'RAKETEN-SALVE',
+      'zuni', 'ZUNI 127MM', 'RAKETEN-SALVE',
       () => this.menuDraftConfig.zuniAmmo,
       () => { this.menuDraftConfig.zuniAmmo = cycleVal([0, 8, 16, 32], this.menuDraftConfig.zuniAmmo, -1); },
       () => { this.menuDraftConfig.zuniAmmo = cycleVal([0, 8, 16, 32], this.menuDraftConfig.zuniAmmo, 1); }
     );
     makeWeaponTile(
-      'flares',
-      'FLARES / CHAFF',
-      'TÄUSCHKÖRPER',
+      'flares', 'FLARES / CHAFF', 'TÄUSCHKÖRPER',
       () => this.menuDraftConfig.flares,
       () => { this.menuDraftConfig.flares = cycleVal([48, 96, 144], this.menuDraftConfig.flares, -1); },
       () => { this.menuDraftConfig.flares = cycleVal([48, 96, 144], this.menuDraftConfig.flares, 1); }
     );
 
-    // 8th balanced summary tile
     const sumTile = document.createElement('div');
     sumTile.className = 'rt-wpn-tile rt-wpn-summary';
     sumTile.innerHTML = `
@@ -1024,10 +1158,8 @@ export class Overlay {
     this.menuSummaryBurstsEl = sumTile.querySelector('[data-s="bursts"]') as HTMLElement;
     this.menuSummaryAmmoEl = sumTile.querySelector('[data-s="ammo"]') as HTMLElement;
     wGrid.appendChild(sumTile);
-
     hangar.appendChild(wGrid);
 
-    // Pinned Footer CTA
     const hFoot = document.createElement('div');
     hFoot.className = 'rt-hangar-footer';
     const launchBtn = document.createElement('button');
@@ -1037,14 +1169,375 @@ export class Overlay {
     this.attachUiAudio(launchBtn);
     launchBtn.addEventListener('click', () => {
       launchBtn.blur();
+      this.debriefDismissed = false;
       this.engine.startTrainingGround({ ...this.menuDraftConfig });
     });
     hFoot.appendChild(launchBtn);
     hangar.appendChild(hFoot);
 
-    overlay.appendChild(hangar);
+    return hangar;
+  }
 
-    // ─── Compact Tactical Keybind Modal (STEUERUNG) ───
+  private buildMissionsScreen(): HTMLElement {
+    const panel = document.createElement('section');
+    panel.className = 'rt-hangar-panel rt-briefing-panel is-hidden';
+    this.menuMissionsScreenEl = panel;
+
+    const top = document.createElement('div');
+    top.className = 'rt-hangar-top';
+    const backBtn = document.createElement('button');
+    backBtn.type = 'button';
+    backBtn.className = 'rt-hangar-back';
+    backBtn.textContent = '← ZURÜCK';
+    this.attachUiAudio(backBtn);
+    backBtn.addEventListener('click', () => {
+      backBtn.blur();
+      this.setMenuScreen('HOME');
+    });
+    const title = document.createElement('div');
+    title.className = 'rt-hangar-title';
+    title.innerHTML = `<span class="rt-hangar-kicker">MISSIONEN</span> // EINSATZBRIEFING`;
+    const regenBtn = document.createElement('button');
+    regenBtn.type = 'button';
+    regenBtn.className = 'rt-hangar-back rt-btn-regen';
+    regenBtn.textContent = 'NEUER EINSATZ ↻';
+    this.attachUiAudio(regenBtn);
+    regenBtn.addEventListener('click', () => {
+      regenBtn.blur();
+      this.engine.generateNewMissions();
+    });
+    top.append(backBtn, title, regenBtn);
+    panel.appendChild(top);
+
+    // Difficulty segmented tabs (LEICHT | MITTEL | SCHWER)
+    const diffGrp = document.createElement('div');
+    diffGrp.className = 'rt-seg-group rt-diff-group';
+    for (const d of MISSION_DIFFICULTIES) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rt-seg-btn rt-diff-btn';
+      btn.textContent = d;
+      this.attachUiAudio(btn);
+      btn.addEventListener('click', () => {
+        btn.blur();
+        this.engine.setMissionDifficulty(d);
+      });
+      this.briefDiffBtns.set(d, btn);
+      diffGrp.appendChild(btn);
+    }
+    panel.appendChild(diffGrp);
+
+    // 5 Archetype selector pills
+    const archRow = document.createElement('div');
+    archRow.className = 'rt-arch-row';
+    for (const a of MISSION_ARCHETYPES) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rt-arch-pill';
+      btn.textContent = ARCHETYPE_SHORT_LABELS[a];
+      this.attachUiAudio(btn);
+      btn.addEventListener('click', () => {
+        btn.blur();
+        this.engine.selectMissionArchetype(a);
+      });
+      this.briefArchBtns.set(a, btn);
+      archRow.appendChild(btn);
+    }
+    panel.appendChild(archRow);
+
+    // Active Mission Intel Card
+    const intel = document.createElement('div');
+    intel.className = 'rt-mission-intel';
+    intel.innerHTML = `
+      <div class="rt-intel-head">
+        <div>
+          <div class="rt-intel-arch" data-br="arch">STAFFELANGRIFF</div>
+          <div class="rt-intel-code" data-br="code">OP EISENFLUT</div>
+        </div>
+        <div class="rt-intel-badges">
+          <span class="rt-intel-badge" data-br="time">ZEITLIMIT 09:00</span>
+          <span class="rt-intel-badge is-env" data-br="env">GOLDEN · MOD</span>
+        </div>
+      </div>
+      <div class="rt-intel-grid">
+        <div class="rt-intel-cell"><span>STAFFEL</span><strong data-br="squad">4× F/A-18E</strong></div>
+        <div class="rt-intel-cell"><span>SEEZIELE</span><strong data-br="sea">DDG + FFG + 2× CRG</strong></div>
+        <div class="rt-intel-cell"><span>LUFTBEDROHUNG</span><strong data-br="air">2 WELLEN · 4 JÄGER</strong></div>
+        <div class="rt-intel-cell"><span>SEKTOR</span><strong data-br="sector">BRG 045° · 18.0 KM</strong></div>
+      </div>
+      <div class="rt-intel-brief" data-br="brief">Einsatzdaten werden geladen...</div>
+      <div class="rt-intel-loadout">
+        <span>BEWAFFNUNG</span>
+        <strong data-br="loadout">4× AIM-120 · 4× AIM-9X · 4× HARP · 8× MK-83 · 16× ZUNI · 96 FLR</strong>
+      </div>
+    `;
+    this.briefArchEl = intel.querySelector('[data-br="arch"]') as HTMLElement;
+    this.briefCodenameEl = intel.querySelector('[data-br="code"]') as HTMLElement;
+    this.briefTimeEl = intel.querySelector('[data-br="time"]') as HTMLElement;
+    this.briefEnvEl = intel.querySelector('[data-br="env"]') as HTMLElement;
+    this.briefSquadEl = intel.querySelector('[data-br="squad"]') as HTMLElement;
+    this.briefSeaEl = intel.querySelector('[data-br="sea"]') as HTMLElement;
+    this.briefAirEl = intel.querySelector('[data-br="air"]') as HTMLElement;
+    this.briefSectorEl = intel.querySelector('[data-br="sector"]') as HTMLElement;
+    this.briefTextEl = intel.querySelector('[data-br="brief"]') as HTMLElement;
+    this.briefLoadoutEl = intel.querySelector('[data-br="loadout"]') as HTMLElement;
+    panel.appendChild(intel);
+
+    // Inline Role Loadout Rack & Skin selector
+    const selPair = document.createElement('div');
+    selPair.className = 'rt-hangar-seg-pair';
+
+    const rackBlock = document.createElement('div');
+    rackBlock.className = 'rt-seg-block';
+    rackBlock.innerHTML = `<div class="rt-seg-lbl">ROLLEN-ZULADUNG</div>`;
+    const rackGrp = document.createElement('div');
+    rackGrp.className = 'rt-inline-rack-row';
+    for (const r of RACK_DEFS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rt-seg-btn rt-mini-btn';
+      btn.textContent = r.shortLabel;
+      btn.title = `${r.label}: ${r.desc} (${r.hint})`;
+      this.attachUiAudio(btn);
+      btn.addEventListener('click', () => {
+        btn.blur();
+        this.engine.setActiveRack(r.id);
+      });
+      this.briefRackBtns.set(r.id, btn);
+      rackGrp.appendChild(btn);
+    }
+    rackBlock.appendChild(rackGrp);
+
+    const skinBlock = document.createElement('div');
+    skinBlock.className = 'rt-seg-block';
+    skinBlock.innerHTML = `<div class="rt-seg-lbl">LACKIERUNG</div>`;
+    const skinGrp = document.createElement('div');
+    skinGrp.className = 'rt-skin-mini-row';
+    for (const sk of SKIN_DEFS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rt-skin-mini-btn';
+      btn.title = `${sk.label} (${sk.hint})`;
+      btn.innerHTML = `<span class="rt-skin-swatch" style="background:linear-gradient(135deg, ${sk.swatchPrimary} 55%, ${sk.swatchAccent} 55%)"></span><span class="rt-skin-mini-lbl">${sk.shortLabel.slice(0, 6)}</span>`;
+      this.attachUiAudio(btn);
+      btn.addEventListener('click', () => {
+        btn.blur();
+        this.engine.setActiveSkin(sk.id);
+      });
+      this.briefSkinBtns.set(sk.id, btn);
+      skinGrp.appendChild(btn);
+    }
+    skinBlock.appendChild(skinGrp);
+
+    selPair.append(rackBlock, skinBlock);
+    panel.appendChild(selPair);
+
+    // Pinned Footer
+    const foot = document.createElement('div');
+    foot.className = 'rt-hangar-footer rt-brief-footer';
+    const launchBtn = document.createElement('button');
+    launchBtn.type = 'button';
+    launchBtn.className = 'rt-cta-amber';
+    launchBtn.textContent = 'EINSATZ STARTEN ▸';
+    this.attachUiAudio(launchBtn);
+    launchBtn.addEventListener('click', () => {
+      launchBtn.blur();
+      this.debriefDismissed = false;
+      this.engine.launchMission();
+    });
+    this.briefAbortBtn = document.createElement('button');
+    this.briefAbortBtn.type = 'button';
+    this.briefAbortBtn.className = 'rt-hangar-back rt-brief-abort is-hidden';
+    this.briefAbortBtn.textContent = 'FREIFLUG';
+    this.attachUiAudio(this.briefAbortBtn);
+    this.briefAbortBtn.addEventListener('click', () => {
+      this.briefAbortBtn.blur();
+      this.debriefDismissed = true;
+      this.engine.returnToFreeFlight();
+      this.engine.resumeFromMainMenu();
+    });
+    foot.append(launchBtn, this.briefAbortBtn);
+    panel.appendChild(foot);
+
+    return panel;
+  }
+
+  private buildCareerScreen(): HTMLElement {
+    const panel = document.createElement('section');
+    panel.className = 'rt-hangar-panel rt-career-panel is-hidden';
+    this.menuCareerScreenEl = panel;
+
+    const top = document.createElement('div');
+    top.className = 'rt-hangar-top';
+    const backBtn = document.createElement('button');
+    backBtn.type = 'button';
+    backBtn.className = 'rt-hangar-back';
+    backBtn.textContent = '← ZURÜCK';
+    this.attachUiAudio(backBtn);
+    backBtn.addEventListener('click', () => {
+      backBtn.blur();
+      this.setMenuScreen('HOME');
+    });
+    const title = document.createElement('div');
+    title.className = 'rt-hangar-title';
+    title.innerHTML = `<span class="rt-hangar-kicker">KARRIERE</span> // PILOTENAKTE`;
+    top.append(backBtn, title);
+    panel.appendChild(top);
+
+    // Rank & XP Header Card
+    const rankCard = document.createElement('div');
+    rankCard.className = 'rt-career-rank-card';
+    rankCard.innerHTML = `
+      <div class="rt-rank-top">
+        <div class="rt-rank-left">
+          <div data-cr="stripes"></div>
+          <div>
+            <div class="rt-seg-lbl">DIENSTGRAD</div>
+            <div class="rt-rank-name" data-cr="rank">ENSIGN</div>
+          </div>
+        </div>
+        <div class="rt-rank-stats">
+          <div><span>EINSÄTZE</span><strong data-cr="missions">0</strong></div>
+          <div><span>ABSCHÜSSE</span><strong data-cr="kills">0</strong></div>
+          <div><span>SCHIFFE</span><strong data-cr="ships">0</strong></div>
+        </div>
+      </div>
+      <div class="rt-rank-bar-head">
+        <span data-cr="xp">0 / 500 XP</span>
+        <span data-cr="next">NÄCHSTER RANG: LIEUTENANT</span>
+      </div>
+      <div class="rt-rank-bar"><div class="rt-rank-bar-fill" data-cr="xpfill"></div></div>
+    `;
+    this.careerStripesEl = rankCard.querySelector('[data-cr="stripes"]') as HTMLElement;
+    this.careerRankNameEl = rankCard.querySelector('[data-cr="rank"]') as HTMLElement;
+    this.careerXpTextEl = rankCard.querySelector('[data-cr="xp"]') as HTMLElement;
+    this.careerXpBarFillEl = rankCard.querySelector('[data-cr="xpfill"]') as HTMLElement;
+    this.careerStatMissionsEl = rankCard.querySelector('[data-cr="missions"]') as HTMLElement;
+    this.careerStatKillsEl = rankCard.querySelector('[data-cr="kills"]') as HTMLElement;
+    this.careerStatShipsEl = rankCard.querySelector('[data-cr="ships"]') as HTMLElement;
+    panel.appendChild(rankCard);
+
+    // 6 Medals (3×2 grid)
+    const mHead = document.createElement('div');
+    mHead.className = 'rt-seg-lbl';
+    mHead.textContent = 'AUSZEICHNUNGEN & MEDAILLEN';
+    panel.appendChild(mHead);
+    const medalGrid = document.createElement('div');
+    medalGrid.className = 'rt-medal-grid';
+    this.careerMedalGridEl = medalGrid;
+    panel.appendChild(medalGrid);
+
+    // 5 F/A-18E Skins
+    const sHead = document.createElement('div');
+    sHead.className = 'rt-seg-lbl';
+    sHead.textContent = 'F/A-18E LACKIERUNGEN (LIVE-VORSCHAU)';
+    panel.appendChild(sHead);
+    const skinGrid = document.createElement('div');
+    skinGrid.className = 'rt-skin-grid';
+    this.careerSkinGridEl = skinGrid;
+    panel.appendChild(skinGrid);
+
+    // 3 Role Loadout Racks
+    const rHead = document.createElement('div');
+    rHead.className = 'rt-seg-lbl';
+    rHead.textContent = 'ROLLEN-ZULADUNGEN';
+    panel.appendChild(rHead);
+    const rackGrid = document.createElement('div');
+    rackGrid.className = 'rt-rack-grid';
+    this.careerRackGridEl = rackGrid;
+    panel.appendChild(rackGrid);
+
+    return panel;
+  }
+
+  private renderCareerContent(career: CareerSnapshot): void {
+    const rankDef = PILOT_RANKS[career.rankIndex] ?? PILOT_RANKS[0];
+    this.careerStripesEl.innerHTML = renderRankStripesSvg(rankDef.stripes);
+    this.careerRankNameEl.textContent = career.rankLabel;
+    this.careerXpTextEl.textContent =
+      career.nextRankXp !== null
+        ? `${career.xp} / ${career.nextRankXp} XP`
+        : `${career.xp} XP · MAX`;
+    const nextEl = this.menuCareerScreenEl.querySelector('[data-cr="next"]') as HTMLElement | null;
+    if (nextEl) {
+      nextEl.textContent = career.nextRankLabel
+        ? `NÄCHSTER RANG: ${career.nextRankLabel}`
+        : 'HÖCHSTER RANG ERREICHT';
+    }
+    this.careerXpBarFillEl.style.width = `${Math.max(0, Math.min(100, career.progressPct))}%`;
+    this.careerStatMissionsEl.textContent = String(career.missionsCompleted);
+    this.careerStatKillsEl.textContent = String(career.totalBanditKills);
+    this.careerStatShipsEl.textContent = String(career.totalShipsSunk);
+
+    // Medals
+    this.careerMedalGridEl.innerHTML = '';
+    for (const m of MEDAL_DEFS) {
+      const earned = career.unlockedMedals.includes(m.id);
+      const tile = document.createElement('div');
+      tile.className = `rt-medal-tile${earned ? ' is-earned' : ''}`;
+      tile.innerHTML = `
+        ${renderMedalRibbonSvg(m.ribbonHex, m.stripeHex, earned)}
+        <div class="rt-medal-info">
+          <div class="rt-medal-name">${m.label}</div>
+          <div class="rt-medal-hint">${earned ? 'VERLIEHEN' : m.hint}</div>
+        </div>
+      `;
+      this.careerMedalGridEl.appendChild(tile);
+    }
+
+    // Skins
+    this.careerSkinGridEl.innerHTML = '';
+    for (const sk of SKIN_DEFS) {
+      const unlocked = career.unlockedSkins.includes(sk.id);
+      const active = career.activeSkin === sk.id;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `rt-skin-tile${active ? ' is-active' : ''}${unlocked ? '' : ' is-locked'}`;
+      btn.disabled = !unlocked;
+      btn.title = `${sk.label} (${unlocked ? 'Klicken zum Aktivieren' : sk.hint})`;
+      btn.innerHTML = `
+        <span class="rt-skin-tile-bar" style="background:linear-gradient(120deg, ${sk.swatchPrimary} 55%, ${sk.swatchAccent} 55%)"></span>
+        <span class="rt-skin-tile-name">${sk.shortLabel}</span>
+        <span class="rt-skin-tile-hint">${active ? 'AKTIV' : unlocked ? 'BEREIT' : sk.hint}</span>
+      `;
+      if (unlocked) {
+        this.attachUiAudio(btn);
+        btn.addEventListener('click', () => {
+          btn.blur();
+          this.engine.setActiveSkin(sk.id);
+        });
+      }
+      this.careerSkinGridEl.appendChild(btn);
+    }
+
+    // Role Loadout Racks
+    this.careerRackGridEl.innerHTML = '';
+    for (const r of RACK_DEFS) {
+      const unlocked = career.unlockedRacks.includes(r.id);
+      const active = career.activeRack === r.id;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `rt-rack-tile${active ? ' is-active' : ''}${unlocked ? '' : ' is-locked'}`;
+      btn.disabled = !unlocked;
+      btn.innerHTML = `
+        <div class="rt-rack-head">
+          <span>${r.shortLabel}</span>
+          <strong>${active ? 'AKTIV' : unlocked ? 'BEREIT' : r.hint}</strong>
+        </div>
+        <div class="rt-rack-desc">${r.desc}</div>
+      `;
+      if (unlocked) {
+        this.attachUiAudio(btn);
+        btn.addEventListener('click', () => {
+          btn.blur();
+          this.engine.setActiveRack(r.id);
+        });
+      }
+      this.careerRackGridEl.appendChild(btn);
+    }
+  }
+
+  private buildControlsModal(hud: HTMLElement): void {
     const ctrlModal = document.createElement('div');
     ctrlModal.className = 'rt-ctrl-modal-backdrop is-hidden';
     ctrlModal.innerHTML = `
@@ -1054,7 +1547,7 @@ export class Overlay {
             <div class="rt-hangar-kicker">CVN-76 // REFERENZ</div>
             <h3>STEUERUNG &amp; TASTENBELEGUNG</h3>
           </div>
-          <button type="button" class="rt-hangar-back rt-ctrl-close">SCHLIESSEN [ESC]</button>
+          <button type="button" class="rt-hangar-back rt-ctrl-close">&larr; ZURÜCK [ESC]</button>
         </div>
         <div class="rt-ctrl-modal-grid">
           <div class="rt-ctrl-col">
@@ -1066,17 +1559,20 @@ export class Overlay {
             <div class="rt-km-row"><span>Fahrwerk / Klappen</span><strong>G / F</strong></div>
             <div class="rt-km-row"><span>Fanghaken / Luftbremse</span><strong>H / B</strong></div>
             <div class="rt-km-row"><span>ACLS Autoland (&le;4 NM)</span><strong>P</strong></div>
+            <div class="rt-km-row"><span>Optionen / Missionen</span><strong>O / J</strong></div>
             <div class="rt-km-row"><span>Neustart / Hauptmenü</span><strong>R / Esc</strong></div>
           </div>
           <div class="rt-ctrl-col">
-            <div class="rt-ctrl-sec">WAFFEN &amp; SENSOREN</div>
+            <div class="rt-ctrl-sec">WAFFEN, STAFFEL &amp; SENSOREN</div>
             <div class="rt-km-row"><span>Feuern / Salve</span><strong>Space</strong></div>
-            <div class="rt-km-row"><span>Waffe wechseln (6)</span><strong>Tab / U</strong></div>
+            <div class="rt-km-row"><span>6 Waffen (inkl. ZUNI)</span><strong>Tab / U</strong></div>
             <div class="rt-km-row"><span>Ziel-Lock / Unlock</span><strong>T</strong></div>
             <div class="rt-km-row"><span>Flares / Chaff (6er Burst)</span><strong>C</strong></div>
+            <div class="rt-km-row"><span>Staffel (Formation / Angriff)</span><strong>Y</strong></div>
+            <div class="rt-km-row"><span>Mission abschließen (RTB)</span><strong>Enter</strong></div>
             <div class="rt-km-row"><span>Bandits / Flotte umschalten</span><strong>K / N</strong></div>
-            <div class="rt-km-row"><span>Schnellkamera (Cockpit/Chase/TGP)</span><strong>V</strong></div>
-            <div class="rt-km-row"><span>TGP Zoom / FLIR WHOT-BHOT</span><strong>Z / I (in TGP)</strong></div>
+            <div class="rt-km-row"><span>Schnellkamera (1 / 2 / 5)</span><strong>V</strong></div>
+            <div class="rt-km-row"><span>TGP Zoom / FLIR</span><strong>Z / I (in TGP)</strong></div>
             <div class="rt-km-row"><span>Kopf-Drehung / Pointer-Lock</span><strong>Maus / X</strong></div>
           </div>
         </div>
@@ -1089,22 +1585,32 @@ export class Overlay {
       if (e.target === ctrlModal) this.setControlsModalOpen(false);
     });
     this.menuControlsModalEl = ctrlModal;
-    overlay.appendChild(ctrlModal);
-
-    hud.appendChild(overlay);
-    this.setMenuScreen('HOME');
-    this.syncMenuDraftUI();
+    hud.appendChild(ctrlModal);
   }
 
-  private setMenuScreen(screen: 'HOME' | 'HANGAR'): void {
+  private setMenuScreen(screen: MenuScreen): void {
     this.activeMenuScreen = screen;
     this.menuHomeScreenEl.classList.toggle('is-hidden', screen !== 'HOME');
     this.menuHangarScreenEl.classList.toggle('is-hidden', screen !== 'HANGAR');
+    this.menuMissionsScreenEl.classList.toggle('is-hidden', screen !== 'MISSIONS');
+    this.menuCareerScreenEl.classList.toggle('is-hidden', screen !== 'CAREER');
+  }
+
+  private openMenuOn(screen: MenuScreen): void {
+    this.pendingMenuScreen = screen;
+    this.setMenuScreen(screen);
+    this.engine.openMainMenu();
   }
 
   private setControlsModalOpen(open: boolean): void {
     this.controlsModalOpen = open;
     this.menuControlsModalEl.classList.toggle('is-hidden', !open);
+  }
+
+  private toggleOptionsDrawer(): void {
+    this.optionsDrawerOpen = !this.optionsDrawerOpen;
+    this.optionsDrawer.classList.toggle('is-hidden', !this.optionsDrawerOpen);
+    this.optionsToggleBtn.classList.toggle('is-active', this.optionsDrawerOpen);
   }
 
   private syncMenuDraftUI(): void {
@@ -1176,84 +1682,30 @@ export class Overlay {
         <button type="button" class="rt-destroy-btn rt-destroy-menu">HAUPTMEN&Uuml;</button>
       </div>
     `;
+    this.destroySignalEl = el.querySelector('.rt-destroy-signal') as HTMLElement;
+    this.destroyTitleEl = el.querySelector('.rt-destroy-title') as HTMLElement;
     this.destroyCauseEl = el.querySelector('.rt-destroy-cause') as HTMLElement;
     this.destroyStatsEl = el.querySelector('.rt-destroy-stats') as HTMLElement;
-    const retryBtn = el.querySelector('.rt-destroy-retry') as HTMLButtonElement;
-    this.attachUiAudio(retryBtn);
-    retryBtn.addEventListener('click', () => {
-      retryBtn.blur();
+    this.destroyRetryBtn = el.querySelector('.rt-destroy-retry') as HTMLButtonElement;
+    this.attachUiAudio(this.destroyRetryBtn);
+    this.destroyRetryBtn.addEventListener('click', () => {
+      this.destroyRetryBtn.blur();
       this.engine.restartSortie();
     });
     const menuBtn = el.querySelector('.rt-destroy-menu') as HTMLButtonElement;
     this.attachUiAudio(menuBtn);
     menuBtn.addEventListener('click', () => {
       menuBtn.blur();
-      this.setMenuScreen('HOME');
-      this.engine.openMainMenu();
+      this.openMenuOn('HOME');
     });
     this.destroyOverlayEl = el;
     hud.appendChild(el);
-  }
-
-  private toggleMissionBriefing(): void {
-    this.missionBriefingOpen = !this.missionBriefingOpen;
-    this.missionModal.classList.toggle('is-hidden', !this.missionBriefingOpen);
-    this.missionsButton.classList.toggle('is-active', this.missionBriefingOpen);
-  }
-
-  private closeMissionBriefing(): void {
-    this.missionBriefingOpen = false;
-    this.missionModal.classList.add('is-hidden');
-    this.missionsButton.classList.remove('is-active');
-  }
-
-  private renderMissionCards(
-    missions: readonly GeneratedMission[],
-    selectedArchetype: MissionArchetype
-  ): void {
-    this.missionGrid.innerHTML = '';
-    for (const m of missions) {
-      const card = document.createElement('button');
-      card.type = 'button';
-      card.className = `rt-mission-card${m.archetype === selectedArchetype ? ' is-selected' : ''}`;
-      const threatLine =
-        m.hasFleet && m.banditWaves > 0
-          ? `4 Ships + ${m.wave1Count} Bandits`
-          : m.hasFleet
-            ? m.hvtOnly
-              ? 'HVT: DDG + 2× Cargo'
-              : 'DDG + FFG + 2× Cargo'
-            : `${m.banditWaves} Waves (${m.totalTargetBandits} Bandits)`;
-      card.innerHTML = `
-        <div class="rt-mc-top">
-          <span class="rt-mc-arch">${m.archetypeLabel}</span>
-          <span class="rt-mc-env">${m.weather} · ${m.seaState}</span>
-        </div>
-        <div class="rt-mc-code">${m.codeName}</div>
-        <div class="rt-mc-desc">${m.briefingText}</div>
-        <div class="rt-mc-meta">
-          <span>${threatLine}</span>
-          <span>${m.hasFleet ? `BRG ${String(m.convoyBearingDeg).padStart(3, '0')}° · ${m.convoyDistanceKm.toFixed(1)} KM` : 'CVN-76 AIRSPACE'}</span>
-        </div>
-        <div class="rt-mc-wpn">${m.recommendedWeapons}</div>
-      `;
-      card.addEventListener('click', () => {
-        this.engine.selectMissionArchetype(m.archetype);
-      });
-      this.missionGrid.appendChild(card);
-    }
   }
 
   private toggleTelemetry(): void {
     this.telemetryVisible = !this.telemetryVisible;
     this.telemetryPanel.classList.toggle('is-hidden', !this.telemetryVisible);
     this.f3ToggleButton.classList.toggle('is-active', this.telemetryVisible);
-  }
-
-  private toggleTopPanel(): void {
-    this.topPanelCollapsed = !this.topPanelCollapsed;
-    this.topLeftPanel.classList.toggle('is-collapsed', this.topPanelCollapsed);
-    this.menuCollapsedPill.classList.toggle('is-hidden', !this.topPanelCollapsed);
   }
 
   private sync(snap: TelemetrySnapshot): void {
@@ -1267,35 +1719,48 @@ export class Overlay {
       btn.classList.toggle('is-active', snap.cameraMode === mode);
     }
 
-    // Audio button state synced with unified AudioCore (JetAudio + StormAudio)
-    this.audioButton.classList.remove(
-      'is-active',
-      'rt-btn-audio-locked',
-      'rt-btn-audio-on',
-      'rt-btn-audio-muted'
-    );
+    // Audio button state
+    this.audioButton.classList.remove('is-active', 'is-audio-locked', 'is-audio-on');
     if (snap.audio.muted) {
-      this.audioButton.textContent = '[M] MUTED';
-      this.audioButton.title = 'Audio Muted — Click or press [M] to unmute Jet & Storm Audio';
-      this.audioButton.classList.add('rt-btn-audio-muted');
+      this.audioButton.textContent = '[M] STUMM';
+      this.audioButton.title = 'Audio stumm — Klicken oder [M] zum Aktivieren';
     } else if (!snap.audio.unlocked) {
-      this.audioButton.textContent = 'CLICK FOR AUDIO';
-      this.audioButton.title =
-        'Click anywhere, press any key, or scroll to enable Jet & Storm Audio ([M] mute)';
-      this.audioButton.classList.add('rt-btn-audio-locked');
+      this.audioButton.textContent = 'TON AKTIVIEREN';
+      this.audioButton.title = 'Klicken oder beliebige Taste drücken für Audio';
+      this.audioButton.classList.add('is-audio-locked');
     } else {
-      this.audioButton.textContent = '[M] AUDIO ON';
-      this.audioButton.title = 'Jet & Storm Audio Active — Click or press [M] to mute';
-      this.audioButton.classList.add('rt-btn-audio-on');
+      this.audioButton.textContent = '[M] AUDIO AN';
+      this.audioButton.title = 'Audio aktiv — [M] zum Stummschalten';
+      this.audioButton.classList.add('is-audio-on', 'is-active');
     }
 
     const menuOpen = Boolean(snap.menuOpen);
     const sessionStarted = Boolean(snap.sessionStarted);
     const isCrashed = snap.flight.phase === 'CRASHED';
+    const mission = snap.mission;
+    const missionFailed = mission?.status === 'FAILED';
+    const missionActive = mission?.status === 'ACTIVE' || mission?.status === 'RTB';
+    const showDestroy = (isCrashed || missionFailed) && !menuOpen;
+    const showDebrief =
+      Boolean(mission) &&
+      mission?.status === 'DEBRIEF' &&
+      Boolean(mission.debrief) &&
+      !this.debriefDismissed &&
+      !menuOpen;
+
+    this.lastCanQuickComplete = Boolean(mission?.canQuickComplete);
+    this.lastCrashedOrFailed = isCrashed || missionFailed;
+
     if (menuOpen && !this.lastMenuOpen) {
-      this.setMenuScreen('HOME');
+      if (this.pendingMenuScreen) {
+        this.setMenuScreen(this.pendingMenuScreen);
+        this.pendingMenuScreen = null;
+      } else {
+        this.setMenuScreen('HOME');
+      }
       this.setControlsModalOpen(false);
-      const defaultItem = sessionStarted && !isCrashed ? this.menuResumeBtn : this.menuQuickStartBtn;
+      const defaultItem =
+        sessionStarted && !isCrashed && !missionFailed ? this.menuResumeBtn : this.menuQuickStartBtn;
       for (const item of this.menuRailButtons) {
         item.classList.toggle('is-active', item === defaultItem);
       }
@@ -1307,13 +1772,39 @@ export class Overlay {
     this.lastMenuOpen = menuOpen;
     this.lastSessionStarted = sessionStarted;
 
+    // Clean menu separation: hide ALL in-flight bars whenever menu, debrief or destroy screen is open
+    const hideInFlightChrome = menuOpen || showDestroy || showDebrief;
     this.mainMenuEl.classList.toggle('is-hidden', !menuOpen);
-    this.menuEnvStripTextEl.textContent = `WETTER: ${snap.weather} · SEE: ${snap.seaState}`;
-    this.menuResumeBtn.classList.toggle('is-hidden', !sessionStarted || isCrashed);
-    this.topLeftPanel.classList.toggle('is-hidden', menuOpen || this.topPanelCollapsed);
-    this.menuCollapsedPill.classList.toggle('is-hidden', menuOpen || !this.topPanelCollapsed);
+    this.topLeftCmdStrip.classList.toggle('is-hidden', hideInFlightChrome);
+    this.optionsDrawer.classList.toggle('is-hidden', hideInFlightChrome || !this.optionsDrawerOpen);
+    this.bottomLeftBar.classList.toggle('is-hidden', hideInFlightChrome);
+    this.topRightStack.classList.toggle('is-hidden', hideInFlightChrome);
 
-    const showDestroy = isCrashed && !menuOpen;
+    this.menuEnvStripTextEl.textContent = `WETTER: ${snap.weather} · SEE: ${snap.seaState}`;
+    this.menuResumeBtn.classList.toggle('is-hidden', !sessionStarted || isCrashed || missionFailed);
+
+    // Career summary line on HOME + full CAREER screen sync
+    if (snap.career) {
+      const skinDef = SKIN_DEFS.find((s) => s.id === snap.career!.activeSkin) ?? SKIN_DEFS[0];
+      this.menuCareerLineEl.textContent = `RANG: ${snap.career.rankLabel} · ${snap.career.xp} XP · ${skinDef.shortLabel}`;
+      const cSig = [
+        snap.career.xp,
+        snap.career.missionsCompleted,
+        snap.career.totalBanditKills,
+        snap.career.totalShipsSunk,
+        snap.career.activeSkin,
+        snap.career.activeRack,
+        snap.career.unlockedMedals.join(','),
+        snap.career.unlockedSkins.join(','),
+        snap.career.unlockedRacks.join(','),
+      ].join('|');
+      if (cSig !== this.lastCareerSig) {
+        this.lastCareerSig = cSig;
+        this.renderCareerContent(snap.career);
+      }
+    }
+
+    // Destruction / MISSION GESCHEITERT overlay
     this.destroyOverlayEl.classList.toggle('is-hidden', !showDestroy);
     if (showDestroy && !this.wasDestroyVisible) {
       this.destroyOverlayEl.classList.remove('is-active');
@@ -1335,7 +1826,7 @@ export class Overlay {
               : snap.fatalThreatKind === 'IR_AAM'
                 ? 'IR-AAM'
                 : 'RAKETE';
-      const causeText =
+      const crashCause =
         snap.flight.crashReason === 'MISSILE'
           ? `URSACHE: ABGESCHOSSEN — ${threatLabel}`
           : snap.flight.crashReason === 'GUNFIRE'
@@ -1347,7 +1838,23 @@ export class Overlay {
                 : snap.flight.crashReason === 'COLLISION'
                   ? 'URSACHE: LUFTKOLLISION'
                   : 'URSACHE: DECK-AUFPRALL';
-      this.destroyCauseEl.textContent = causeText;
+
+      if (missionFailed) {
+        this.destroyTitleEl.textContent = 'MISSION GESCHEITERT';
+        this.destroySignalEl.textContent =
+          snap.missionFailReason === 'TIME_EXPIRED'
+            ? 'EINSATZZEIT ABGELAUFEN // OPERATION ABGEBROCHEN'
+            : 'SIGNAL VERLOREN // EINSATZ GESCHEITERT';
+        this.destroyCauseEl.textContent =
+          snap.missionFailReason === 'TIME_EXPIRED' ? 'URSACHE: ZEIT ABGELAUFEN' : crashCause;
+        this.destroyRetryBtn.textContent = '[R] MISSION WIEDERHOLEN';
+      } else {
+        this.destroyTitleEl.textContent = 'FLUGZEUG ZERSTÖRT';
+        this.destroySignalEl.textContent =
+          'SIGNAL VERLOREN // VIPER 1 — TELEMETRIE ABGEBROCHEN';
+        this.destroyCauseEl.textContent = crashCause;
+        this.destroyRetryBtn.textContent = '[R] ERNEUT STARTEN';
+      }
       const elapsedSec = Math.max(0, Math.floor(snap.sortieElapsedSec ?? 0));
       const mm = String(Math.floor(elapsedSec / 60)).padStart(2, '0');
       const ss = String(elapsedSec % 60).padStart(2, '0');
@@ -1356,89 +1863,136 @@ export class Overlay {
       this.destroyStatsEl.textContent = `FLUGZEIT ${mm}:${ss} · ABSCHÜSSE ${airKills} · SCHIFFE ${shipsSunk}`;
     }
 
-    const mission = snap.mission;
-    const missionActive = mission?.status === 'ACTIVE' || mission?.status === 'RTB';
+    // Mode states on top-left command strip
     const banditsOn = Boolean(snap.combat?.combatEnabled);
     const fleetOn = Boolean(snap.combat?.fleetEnabled);
-    this.phaseEl.textContent = missionActive && mission?.activeMission
-      ? `CVN-76 // ${mission.activeMission.codeName}`
-      : banditsOn && fleetOn
-        ? 'CVN-76 // AIR + SEA OPS'
-        : banditsOn
-          ? 'CVN-76 // COMBAT OPS'
-          : fleetOn
-            ? 'CVN-76 // NAVAL STRIKE'
-            : 'CVN-76 // FREE FLIGHT';
-    this.menuPillDot.classList.toggle('is-bandits', banditsOn);
-    this.menuPillDot.classList.toggle('is-fleet', !banditsOn && fleetOn);
-    this.menuPillDot.classList.toggle(
-      'is-audio-locked',
-      !banditsOn && !fleetOn && !snap.audio.muted && !snap.audio.unlocked
-    );
-    this.banditsButton.classList.remove('rt-btn-bandits-off', 'rt-btn-bandits-on');
-    if (banditsOn) {
-      this.banditsButton.textContent = '[K] BANDITS: ON';
-      this.banditsButton.title =
-        'Combat Mode Active (∞ Ammo in Free Flight) — Click or press [K] for Free Flight';
-      this.banditsButton.classList.add('rt-btn-bandits-on');
-    } else {
-      this.banditsButton.textContent = '[K] BANDITS: OFF';
-      this.banditsButton.title =
-        'Free Flight — Click or press [K] to spawn Bandits (∞ Ammo)';
-      this.banditsButton.classList.add('rt-btn-bandits-off');
-    }
+    this.optionsModeEl.textContent =
+      missionActive && mission?.activeMission
+        ? `CVN-76 // ${mission.activeMission.codeName}`
+        : banditsOn && fleetOn
+          ? 'CVN-76 // LUFT + SEE'
+          : banditsOn
+            ? 'CVN-76 // LUFTKAMPF'
+            : fleetOn
+              ? 'CVN-76 // SEEZIEL'
+              : 'CVN-76 // FREIFLUG';
 
-    this.fleetButton.classList.remove('rt-btn-fleet-off', 'rt-btn-fleet-on');
-    if (fleetOn) {
-      this.fleetButton.textContent = '[N] FLEET: ON';
-      this.fleetButton.title =
-        'Enemy Naval Flotilla Active (DDG / FFG / 2× Cargo) — Click or press [N] to remove';
-      this.fleetButton.classList.add('rt-btn-fleet-on');
-    } else {
-      this.fleetButton.textContent = '[N] FLEET: OFF';
-      this.fleetButton.title =
-        'Sea Lanes Clear — Click or press [N] to spawn Enemy Naval Flotilla';
-      this.fleetButton.classList.add('rt-btn-fleet-off');
-    }
+    this.banditsButton.classList.toggle('is-active-alert', banditsOn);
+    this.banditsButton.textContent = banditsOn ? '[K] BANDITS ●' : '[K] BANDITS';
+    this.fleetButton.classList.toggle('is-active-amber', fleetOn);
+    this.fleetButton.textContent = fleetOn ? '[N] FLEET ●' : '[N] FLEET';
+    this.missionsButton.classList.toggle('is-active-amber', missionActive);
 
-    // Mission button & top-right Objective Tracker
-    this.missionsButton.classList.toggle('is-mission-live', missionActive);
-    this.missionAbortBtn.classList.toggle('is-hidden', !missionActive);
+    // Sync Screen C: MISSIONEN // EINSATZBRIEFING
     if (mission) {
-      const sig = `${mission.selectedArchetype}|${mission.previewMissions.map((m) => m.id).join(',')}`;
-      if (sig !== this.lastPreviewSignature) {
-        this.lastPreviewSignature = sig;
-        this.renderMissionCards(mission.previewMissions, mission.selectedArchetype);
+      for (const [d, btn] of this.briefDiffBtns) {
+        btn.classList.toggle('is-active', d === mission.selectedDifficulty);
+      }
+      for (const [a, btn] of this.briefArchBtns) {
+        btn.classList.toggle('is-active', a === mission.selectedArchetype);
+      }
+      const selected =
+        mission.previewMissions.find((m) => m.archetype === mission.selectedArchetype) ??
+        mission.previewMissions[0];
+      if (selected) {
+        this.briefArchEl.textContent = `${selected.archetypeLabel} · ${selected.difficulty}`;
+        this.briefCodenameEl.textContent = selected.codeName;
+        this.briefTimeEl.textContent = `ZEITLIMIT ${formatMissionTime(selected.timeLimitSec)}`;
+        this.briefEnvEl.textContent = `${selected.weather} · ${selected.seaState}`;
+        this.briefSquadEl.textContent = `${selected.wingmanCount + 1}× F/A-18E`;
+        this.briefSeaEl.textContent = formatShipComposition(selected);
+        this.briefAirEl.textContent =
+          selected.banditWaves > 0
+            ? `${selected.banditWaves} WELLEN · ${selected.totalTargetBandits} JÄGER`
+            : selected.hasCarrier
+              ? 'TRÄGER-DECK'
+              : 'KEINE';
+        this.briefSectorEl.textContent = selected.hasFleet
+          ? `BRG ${String(selected.convoyBearingDeg).padStart(3, '0')}° · ${selected.convoyDistanceKm.toFixed(1)} KM`
+          : 'CVN-76 LUFTRAUM';
+        this.briefTextEl.textContent = selected.briefingText;
+        const activeRack = snap.career?.activeRack ?? 'ALLROUND';
+        const l = applyRackPreview(selected.baseLoadout, activeRack);
+        this.briefLoadoutEl.textContent = `${l.aim120}× AIM-120 · ${l.aim9x}× AIM-9X · ${l.harpoon}× HARP · ${l.mk83}× MK-83 · ${l.zuni}× ZUNI · ${l.flares} FLR`;
+      }
+      this.briefAbortBtn.classList.toggle('is-hidden', !missionActive);
+
+      if (snap.career) {
+        for (const [rId, btn] of this.briefRackBtns) {
+          const unlocked = snap.career.unlockedRacks.includes(rId);
+          btn.disabled = !unlocked;
+          btn.classList.toggle('is-active', unlocked && snap.career.activeRack === rId);
+          btn.classList.toggle('is-locked', !unlocked);
+          const def = RACK_DEFS.find((x) => x.id === rId);
+          if (def) {
+            btn.textContent = unlocked ? def.shortLabel : `🔒 ${rId === 'LUFTUEBERLEGENHEIT' ? 'LT' : 'LT CMDR'}`;
+          }
+        }
+        for (const [sId, btn] of this.briefSkinBtns) {
+          const unlocked = snap.career.unlockedSkins.includes(sId);
+          btn.disabled = !unlocked;
+          btn.classList.toggle('is-active', unlocked && snap.career.activeSkin === sId);
+          btn.classList.toggle('is-locked', !unlocked);
+        }
       }
 
+      // Top-right Mission Objective Tracker
       if (missionActive && mission.activeMission) {
         this.missionTracker.classList.remove('is-hidden');
         this.missionTracker.classList.toggle('is-rtb', mission.status === 'RTB');
+        const rem = mission.remainingSeconds;
+        const urgent = mission.status === 'ACTIVE' && rem <= 30;
+        const warn = mission.status === 'ACTIVE' && rem > 30 && rem <= 120;
+        this.missionTracker.classList.toggle('is-urgent', urgent);
         this.trackerOpEl.textContent = mission.activeMission.codeName;
-        this.trackerTimeEl.textContent = formatMissionTime(mission.elapsedSeconds);
+        this.trackerDiffEl.textContent = mission.activeMission.difficulty;
+        this.trackerTimeEl.textContent = formatMissionTime(rem);
+        this.trackerTimeEl.classList.toggle('is-warn', warn);
+        this.trackerTimeEl.classList.toggle('is-urgent', urgent);
         this.trackerPrimaryEl.textContent = mission.objectivePrimaryLine;
         this.trackerDetailEl.textContent = mission.objectiveDetailLine;
-        this.trackerWingmanEl.textContent =
-          snap.wingmanOrder === 'ENGAGE'
-            ? '[Y] VIPER 2: ENGAGING'
-            : '[Y] VIPER 2: FORM UP';
+        const jetCount = Math.max(2, snap.alliedCount ?? mission.wingmanCount + 1);
+        const orderTxt = snap.wingmanOrder === 'ENGAGE' ? 'ANGRIFF' : 'FORMATION';
+        this.trackerWingmanEl.textContent = `[Y] STAFFEL (${jetCount} JETS): ${orderTxt}`;
+        this.trackerWingmanEl.classList.toggle('is-engage', snap.wingmanOrder === 'ENGAGE');
+        this.trackerRtbBtn.classList.toggle('is-hidden', mission.status !== 'RTB');
       } else {
         this.missionTracker.classList.add('is-hidden');
       }
 
-      const showDebrief = mission.status === 'DEBRIEF' && Boolean(mission.debrief) && !this.debriefDismissed;
+      // Debrief Modal (EINSATZ-AUSWERTUNG)
       this.debriefModal.classList.toggle('is-hidden', !showDebrief);
       if (showDebrief && mission.debrief) {
         const db = mission.debrief;
         this.debriefGradeEl.textContent = db.grade;
         this.debriefGradeEl.className = `rt-debrief-grade is-grade-${db.grade.toLowerCase()}`;
+        this.debriefKickerEl.textContent = `EINSATZ-AUSWERTUNG // ${db.difficulty}`;
         this.debriefOpEl.textContent = db.codeName;
         this.debriefArchEl.textContent = db.archetypeLabel;
-        this.debriefTimeEl.textContent = formatMissionTime(db.elapsedSeconds);
-        this.debriefWireEl.textContent = `${db.trappedWire}-WIRE`;
-        this.debriefKillsEl.textContent = `${db.totalTargetsDestroyed} (${db.shipsDestroyed}S / ${db.banditsDestroyed}A)`;
+        this.debriefTimeEl.textContent = formatMissionTime(db.remainingSeconds);
+        this.debriefKillsEl.textContent = String(db.banditsDestroyed);
+        this.debriefShipsEl.textContent = String(db.shipsDestroyed);
         this.debriefDmgEl.textContent = `${db.damageTakenPct}%`;
-        this.debriefRearmsEl.textContent = String(db.rearmsCount);
+        this.debriefLandEl.textContent = db.trappedOnCarrier
+          ? `${db.trappedWire}-WIRE (+${db.rtbBonusXp} XP)`
+          : 'SCHNELLABSCHLUSS';
+        this.debriefXpEl.textContent = `+${db.xpEarned} XP`;
+        if (snap.career) {
+          this.debriefRankLabelEl.textContent = db.rankUpLabel
+            ? `${db.rankUpLabel} · BEFÖRDERUNG!`
+            : `${snap.career.rankLabel} · ${snap.career.xp} XP`;
+          this.debriefXpBarFillEl.style.width = `${Math.max(0, Math.min(100, snap.career.progressPct))}%`;
+        }
+        const chips: string[] = [];
+        for (const mId of db.newMedals) {
+          const def = MEDAL_DEFS.find((x) => x.id === mId);
+          if (def) chips.push(`+${def.label}`);
+        }
+        for (const sId of db.newSkins) {
+          const def = SKIN_DEFS.find((x) => x.id === sId);
+          if (def) chips.push(`+${def.shortLabel}`);
+        }
+        this.debriefUnlocksEl.textContent = chips.join(' · ');
       }
     }
 
@@ -1470,7 +2024,7 @@ export class Overlay {
           ? `${hp}% · ENG FIRE`
           : `${hp}%`;
     this.hpEl.style.color =
-      snap.flight.phase === 'CRASHED' || snap.flight.engineFire ? '#ff5a5a' : '#6ee7b7';
+      snap.flight.phase === 'CRASHED' || snap.flight.engineFire ? '#e03e3e' : '#f0a528';
 
     // Drop-in asset badges
     for (const item of DROP_IN_ASSETS) {
@@ -1495,7 +2049,6 @@ export class Overlay {
       }
     }
 
-    // Flip Jet indicator (debug toggle inside [F3] Telemetry — [J] reassigned to Missions)
     this.flipJetBtn.textContent = `Flip Jet ${snap.jetFlipped ? '180°' : '0°'}`;
     this.flipJetBtn.classList.toggle('is-active', snap.jetFlipped);
   }
@@ -1528,24 +2081,55 @@ export class Overlay {
       event.preventDefault();
       if (this.controlsModalOpen) {
         this.setControlsModalOpen(false);
-      } else if (this.missionBriefingOpen) {
-        this.closeMissionBriefing();
       } else if (!this.debriefModal.classList.contains('is-hidden')) {
         this.debriefDismissed = true;
-        this.debriefModal.classList.add('is-hidden');
-      } else if (this.lastMenuOpen && this.activeMenuScreen === 'HANGAR') {
+        this.openMenuOn('HOME');
+      } else if (this.lastMenuOpen && this.activeMenuScreen !== 'HOME') {
         this.setMenuScreen('HOME');
-      } else if (this.lastMenuOpen && this.lastSessionStarted) {
+      } else if (this.lastMenuOpen && this.lastSessionStarted && !this.lastCrashedOrFailed) {
         this.engine.resumeFromMainMenu();
       } else {
-        this.setMenuScreen('HOME');
-        this.engine.openMainMenu();
+        this.openMenuOn('HOME');
       }
+      return;
+    }
+
+    if (event.key === '?') {
+      event.preventDefault();
+      this.setControlsModalOpen(!this.controlsModalOpen);
       return;
     }
 
     if (k === 'm') {
       this.engine.toggleAudioMute();
+      return;
+    }
+
+    if (k === 'j') {
+      event.preventDefault();
+      if (!this.lastMenuOpen) {
+        this.openMenuOn('MISSIONS');
+      } else if (
+        this.activeMenuScreen === 'MISSIONS' &&
+        this.lastSessionStarted &&
+        !this.lastCrashedOrFailed
+      ) {
+        this.engine.resumeFromMainMenu();
+      } else {
+        this.setMenuScreen('HOME');
+      }
+      return;
+    }
+
+    if (k === 'r' && this.wasDestroyVisible && !this.lastMenuOpen) {
+      event.preventDefault();
+      this.engine.restartSortie();
+      return;
+    }
+
+    if (k === 'enter' && !this.lastMenuOpen && this.lastCanQuickComplete) {
+      event.preventDefault();
+      this.engine.completeMissionQuick();
       return;
     }
 
@@ -1588,10 +2172,6 @@ export class Overlay {
         event.preventDefault();
         this.engine.cycleWingmanOrder();
         break;
-      case 'j':
-        event.preventDefault();
-        this.toggleMissionBriefing();
-        break;
       case 'z':
         if (this.engine.getCameraMode() === 'TGP') {
           event.preventDefault();
@@ -1612,7 +2192,7 @@ export class Overlay {
         break;
       case 'o':
         event.preventDefault();
-        this.toggleTopPanel();
+        this.toggleOptionsDrawer();
         break;
       default:
         break;

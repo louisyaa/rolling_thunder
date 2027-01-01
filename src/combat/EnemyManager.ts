@@ -69,7 +69,7 @@ export interface BanditEntity {
   vaporMat: THREE.ShaderMaterial;
 }
 
-const MAX_BANDITS = 4;
+const MAX_BANDITS = 7;
 const BANDIT_MAX_HP = 100;
 const BANDIT_GLOBAL_STAGGER_S = 6.0;
 const BANDIT_MISSILE_CD_MIN = 15.0;
@@ -166,6 +166,7 @@ export class EnemyManager {
   private autoRespawnWaves = true;
   private missionMaxWaves = 0;
   private missionWave2Count = 3;
+  private banditAggroScale = 1.0;
   private waveNumber = 1;
   private splashCount = 0;
   private aliveCount = 0;
@@ -564,25 +565,76 @@ export class EnemyManager {
     totalWaves: number,
     wave1Count: number,
     wave2Count: number,
-    carrierPos: THREE.Vector3
+    carrierPos: THREE.Vector3,
+    aggroScale = 1.0
   ): void {
     this.combatEnabled = true;
     this.autoRespawnWaves = false;
     this.missionMaxWaves = Math.max(1, totalWaves);
-    this.missionWave2Count = Math.max(1, wave2Count);
+    this.missionWave2Count = Math.max(1, Math.min(MAX_BANDITS, wave2Count));
+    this.banditAggroScale = aggroScale;
     this.waveNumber = 1;
     this.waveRespawnTimer = 0;
     this.clearThreatLocks();
-    this.spawnWave(1, carrierPos, wave1Count);
+    this.spawnWave(1, carrierPos, Math.min(MAX_BANDITS, wave1Count));
     this.navPoints.visible = this.aliveCount > 0;
-    this.waveBannerText = `WAVE 1 / ${this.missionMaxWaves} — INTERCEPT BANDITS`;
+    this.waveBannerText = `WELLE 1 / ${this.missionMaxWaves} — ABFANGEN`;
     this.waveBannerTimer = 3.8;
+  }
+
+  public ensureMissionAirspaceActive(aggroScale = 1.0): void {
+    this.combatEnabled = true;
+    this.autoRespawnWaves = false;
+    this.missionMaxWaves = 0;
+    this.banditAggroScale = aggroScale;
+    this.clearThreatLocks();
+  }
+
+  /**
+   * Launches 1–2 hostile fighters straight off the enemy carrier's ski-jump deck,
+   * strictly respecting the global MAX_BANDITS (7) cap for locked 60 FPS.
+   */
+  public spawnCarrierBandit(
+    origin: THREE.Vector3,
+    forwardDir: THREE.Vector3,
+    count: number
+  ): number {
+    this.combatEnabled = true;
+    let launched = 0;
+    for (let i = 0; i < MAX_BANDITS && launched < count; i++) {
+      const b = this.bandits[i];
+      if (b.active) continue;
+      b.active = true;
+      b.hp = BANDIT_MAX_HP;
+      b.smokeAccum = 0;
+      b.isLockingPlayer = false;
+      b.lockTimer = 0;
+      b.missileCooldown = (6.5 + Math.random() * 4.5) * this.banditAggroScale;
+      b.gunBurstTimer = 0;
+      b.orbitAngle = Math.random() * Math.PI * 2;
+      b.speed = 175;
+      b.pos.copy(origin);
+      b.pos.y += launched * 12;
+      b.pos.x += (launched === 0 ? 0 : 18) * -forwardDir.z;
+      b.pos.z += (launched === 0 ? 0 : 18) * forwardDir.x;
+      b.dir.copy(forwardDir).normalize();
+      b.up.set(0, 1, 0);
+      b.vel.copy(b.dir).multiplyScalar(b.speed);
+      b.root.visible = true;
+      b.root.position.copy(b.pos);
+      this.orientBandit(b);
+      launched += 1;
+      this.aliveCount += 1;
+    }
+    this.navPoints.visible = this.aliveCount > 0;
+    return launched;
   }
 
   public stopAllSilent(): void {
     this.combatEnabled = false;
     this.autoRespawnWaves = true;
     this.missionMaxWaves = 0;
+    this.banditAggroScale = 1.0;
     this.waveNumber = 1;
     this.waveRespawnTimer = 0;
     this.waveBannerText = null;
