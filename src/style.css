@@ -12,16 +12,16 @@
   --fallback-bg: rgba(245, 158, 11, 0.15);
 
   /* AAA Military Design System */
-  --font-display: 'Barlow Condensed', 'Rajdhani', 'Bahnschrift', 'Arial Narrow', sans-serif;
-  --font-ui: 'Inter', system-ui, -apple-system, sans-serif;
+  --font-display: 'Barlow Condensed', 'Bahnschrift', 'Arial Narrow', sans-serif;
+  --font-ui: 'Rajdhani', 'Segoe UI', system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', 'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace;
-  --aaa-surface: rgba(11, 15, 22, 0.84);
-  --aaa-surface-soft: rgba(11, 15, 22, 0.68);
-  --aaa-border: rgba(226, 236, 248, 0.14);
-  --aaa-border-strong: rgba(226, 236, 248, 0.28);
+  --aaa-surface: rgba(10, 14, 21, 0.78);
+  --aaa-surface-soft: rgba(10, 14, 21, 0.56);
+  --aaa-border: rgba(226, 236, 248, 0.13);
+  --aaa-border-strong: rgba(226, 236, 248, 0.26);
   --aaa-bone: #f1f5f9;
-  --aaa-steel: #8b9bb0;
-  --aaa-amber: #e8a838;
+  --aaa-steel: #94a3b8;
+  --aaa-amber: #f0a528;
   --aaa-amber-dark: #151006;
   --aaa-crimson: #d9383a;
   --aaa-chamfer: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%);
@@ -1049,7 +1049,7 @@ body,
   border-color: rgba(125, 211, 252, 0.35);
 }
 
-/* ─── Full-Viewport Menu Root (Zero Scrollbars, Live Hero Scrim) ─── */
+/* ─── Full-Viewport Menu Root (Zero Scrollbars, Generous Margins, Atmospheric Gradient) ─── */
 .rt-main-menu {
   position: fixed;
   inset: 0;
@@ -1060,14 +1060,10 @@ body,
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding: clamp(22px, 3.6vh, 44px) clamp(26px, 4vw, 56px);
-  background: linear-gradient(
-    90deg,
-    rgba(7, 10, 15, 0.92) 0%,
-    rgba(7, 10, 15, 0.72) 34%,
-    rgba(7, 10, 15, 0.16) 65%,
-    rgba(7, 10, 15, 0.36) 100%
-  );
+  padding: clamp(36px, 6vh, 72px) clamp(44px, 6vw, 84px);
+  background:
+    linear-gradient(90deg, rgba(6, 9, 14, 0.88) 0%, rgba(6, 9, 14, 0.58) 32%, rgba(6, 9, 14, 0.0) 64%),
+    radial-gradient(ellipse at 65% 50%, rgba(6, 9, 14, 0.0) 40%, rgba(4, 7, 12, 0.62) 100%);
   pointer-events: auto;
   font-family: var(--font-ui);
   color: var(--aaa-bone);
@@ -1077,241 +1073,208 @@ body,
   display: none;
 }
 
-/* ─── Screen A: HAUPTMENÜ Left Tactical Rail ─── */
+/* ─── Screen A: HAUPTMENÜ Borderless Floating Ace Combat / CoD Rail ─── */
 .rt-menu-home {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
+  width: 100%;
   height: 100%;
-  max-width: 520px;
 }
 
 .rt-menu-brand-block {
-  margin-top: clamp(6px, 2vh, 22px);
+  max-width: 520px;
 }
 
 .rt-menu-eyebrow {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-family: var(--font-ui);
+  font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.22em;
-  color: var(--aaa-steel);
+  letter-spacing: 0.28em;
+  color: #94a3b8;
   text-transform: uppercase;
-  margin-bottom: 6px;
+  margin-bottom: 8px;
 }
 
 .rt-menu-display-title {
   margin: 0;
   font-family: var(--font-display);
-  font-size: clamp(50px, 6.2vw, 76px);
+  font-size: clamp(42px, 5.2vw, 68px);
   font-weight: 800;
-  line-height: 0.88;
-  letter-spacing: 0.04em;
+  line-height: 0.92;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: var(--aaa-bone);
-  text-shadow: 0 2px 14px rgba(0, 0, 0, 0.55);
+  color: #f8fafc;
+  text-shadow: 0 2px 18px rgba(0, 0, 0, 0.5);
 }
 
 .rt-menu-accent-bar {
-  width: 68px;
-  height: 3px;
-  background: var(--aaa-amber);
+  width: 44px;
+  height: 2px;
+  background: #f0a528;
   margin-top: 12px;
+}
+
+.rt-menu-tagline {
+  margin-top: 10px;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.22em;
+  color: rgba(203, 213, 225, 0.72);
+  text-transform: uppercase;
 }
 
 .rt-menu-rail {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  width: min(396px, 100%);
+  gap: 4px;
+  width: min(360px, 100%);
   margin: auto 0;
-  padding: 12px 0;
+  padding: 18px 0;
 }
 
 .rt-rail-item {
   position: relative;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
+  align-items: baseline;
+  gap: 12px;
   width: 100%;
-  padding: 13px 18px 13px 18px;
+  padding: 8px 18px 8px 16px;
   text-align: left;
   cursor: pointer;
-  border: 1px solid var(--aaa-border);
+  border: none;
   border-left: 3px solid transparent;
-  background: var(--aaa-surface-soft);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  color: var(--aaa-bone);
-  clip-path: var(--aaa-chamfer);
-  transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+  background: transparent;
+  color: rgba(241, 245, 249, 0.72);
+  transition: transform 0.15s ease, color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
 }
 
-.rt-rail-item:not(.rt-rail-locked):hover {
-  transform: translateX(6px);
-  border-color: var(--aaa-border-strong);
-  border-left-color: var(--aaa-amber);
-  background: rgba(20, 27, 38, 0.9);
+.rt-rail-item::before {
+  content: '';
+  position: absolute;
+  left: -3px;
+  top: 4px;
+  bottom: 4px;
+  width: 3px;
+  background: linear-gradient(180deg, #fff4d6 0%, #f0a528 100%);
+  opacity: 0;
+  transition: opacity 0.15s ease;
 }
 
-.rt-rail-primary {
-  background: var(--aaa-amber);
-  border-color: var(--aaa-amber);
-  border-left-color: #fff4d6;
-  color: var(--aaa-amber-dark);
+.rt-rail-item:not(.rt-rail-locked):hover,
+.rt-rail-item.is-active:not(.rt-rail-locked) {
+  transform: translateX(10px);
+  background: linear-gradient(90deg, rgba(240, 165, 40, 0.16) 0%, rgba(240, 165, 40, 0.0) 100%);
+  color: #ffffff;
 }
 
-.rt-rail-primary:not(.rt-rail-locked):hover {
-  background: #f2b749;
-  border-color: #f2b749;
-  border-left-color: #ffffff;
-}
-
-.rt-rail-primary .rt-rail-sub {
-  color: rgba(21, 16, 6, 0.78);
-}
-
-.rt-rail-primary .rt-rail-arrow {
-  color: var(--aaa-amber-dark);
-}
-
-.rt-rail-resume {
-  border-left-color: var(--aaa-bone);
-  background: rgba(28, 36, 48, 0.86);
+.rt-rail-item:not(.rt-rail-locked):hover::before,
+.rt-rail-item.is-active:not(.rt-rail-locked)::before {
+  opacity: 1;
 }
 
 .rt-rail-locked {
   cursor: default;
-  opacity: 0.56;
-  background: rgba(11, 15, 22, 0.52);
-}
-
-.rt-rail-main {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  opacity: 0.48;
 }
 
 .rt-rail-title {
   font-family: var(--font-display);
-  font-size: 22px;
+  font-size: clamp(24px, 2.3vw, 28px);
   font-weight: 700;
-  line-height: 1;
-  letter-spacing: 0.08em;
+  line-height: 1.08;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
 }
 
-.rt-rail-sub {
+.rt-rail-micro {
   font-family: var(--font-ui);
   font-size: 11px;
-  font-weight: 500;
-  color: var(--aaa-steel);
-  letter-spacing: 0.02em;
-}
-
-.rt-rail-arrow {
-  font-family: var(--font-display);
-  font-size: 24px;
-  font-weight: 700;
-  line-height: 1;
-  color: var(--aaa-steel);
-  transition: transform 0.14s ease, color 0.14s ease;
-}
-
-.rt-rail-item:not(.rt-rail-locked):hover .rt-rail-arrow {
-  transform: translateX(3px);
-  color: var(--aaa-amber);
-}
-
-.rt-rail-primary:not(.rt-rail-locked):hover .rt-rail-arrow {
-  color: var(--aaa-amber-dark);
-}
-
-.rt-rail-tag {
-  font-family: var(--font-mono);
-  font-size: 9.5px;
-  font-weight: 700;
-  letter-spacing: 0.1em;
-  padding: 3px 7px;
-  border: 1px solid var(--aaa-border-strong);
-  color: var(--aaa-bone);
-  background: rgba(0, 0, 0, 0.25);
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  color: #f0a528;
+  text-transform: uppercase;
   white-space: nowrap;
 }
 
-.rt-tag-muted {
-  color: var(--aaa-steel);
-  border-color: var(--aaa-border);
+.rt-micro-muted {
+  color: rgba(148, 163, 184, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  padding: 1px 6px;
+  font-size: 10px;
 }
 
-/* ─── Bottom-Left Environment Bar ─── */
-.rt-menu-envbar {
+/* ─── Bottom Safe-Area Footer Row (Description Left + Weather Status Strip Right) ─── */
+.rt-menu-bottom-bar {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-  width: fit-content;
-  max-width: 100%;
-  padding: 9px 12px;
-  background: var(--aaa-surface-soft);
-  border: 1px solid var(--aaa-border);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 24px;
+  width: 100%;
 }
 
-.rt-env-row {
+.rt-menu-desc-wrap {
   display: flex;
   align-items: center;
   gap: 10px;
+  max-width: 520px;
 }
 
-.rt-env-lbl {
-  width: 58px;
-  font-family: var(--font-mono);
-  font-size: 9px;
-  font-weight: 700;
-  letter-spacing: 0.14em;
-  color: var(--aaa-steel);
-  text-transform: uppercase;
+.rt-menu-desc-tick {
+  width: 2px;
+  height: 14px;
+  background: #f0a528;
   flex-shrink: 0;
 }
 
-.rt-env-btns {
+.rt-menu-desc-line {
+  font-family: var(--font-ui);
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  color: rgba(226, 236, 248, 0.82);
+}
+
+.rt-menu-envstrip {
   display: flex;
   align-items: center;
-  gap: 4px;
-  flex-wrap: nowrap;
+  gap: 12px;
+  padding: 6px 12px;
+  background: rgba(7, 11, 17, 0.42);
+  border-bottom: 1px solid rgba(226, 236, 248, 0.16);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  flex-shrink: 0;
 }
 
-.rt-env-btn {
-  cursor: pointer;
-  padding: 4px 8px;
+.rt-envstrip-text {
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 10.5px;
   font-weight: 600;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.14em;
+  color: rgba(226, 236, 248, 0.78);
   text-transform: uppercase;
-  border: 1px solid var(--aaa-border);
-  background: rgba(15, 21, 30, 0.65);
-  color: var(--aaa-steel);
-  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  white-space: nowrap;
 }
 
-.rt-env-btn:hover {
-  color: var(--aaa-bone);
-  border-color: var(--aaa-border-strong);
+.rt-envstrip-btn {
+  cursor: pointer;
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: #f0a528;
+  text-transform: uppercase;
+  white-space: nowrap;
+  transition: color 0.12s ease;
 }
 
-.rt-env-btn.is-active {
-  background: rgba(232, 168, 56, 0.18);
-  border-color: var(--aaa-amber);
-  color: var(--aaa-bone);
-}
-
-.rt-env-rnd {
-  margin-left: 4px;
-  color: var(--aaa-amber);
-  border-color: rgba(232, 168, 56, 0.42);
+.rt-envstrip-btn:hover {
+  color: #ffffff;
 }
 
 /* ─── Screen B: Hangar ÜBUNGSPLATZ Panel (~560px wide, 0 Scrollbars) ─── */
@@ -1320,14 +1283,14 @@ body,
   display: flex;
   flex-direction: column;
   gap: 10px;
-  width: min(560px, calc(100vw - 48px));
-  max-height: calc(100vh - 48px);
+  width: min(560px, calc(100vw - 88px));
+  max-height: 100%;
   margin: auto 0;
   padding: 16px 18px 16px;
-  background: var(--aaa-surface);
-  border: 1px solid var(--aaa-border);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  background: rgba(10, 14, 21, 0.78);
+  border: 1px solid rgba(226, 236, 248, 0.13);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   box-shadow: 0 22px 54px rgba(0, 0, 0, 0.52);
   overflow: hidden;
 }

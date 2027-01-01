@@ -104,8 +104,10 @@ export class Overlay {
   private menuHomeScreenEl!: HTMLElement;
   private menuHangarScreenEl!: HTMLElement;
   private menuResumeBtn!: HTMLButtonElement;
-  private menuEnvWeatherBtns = new Map<WeatherPreset, HTMLButtonElement>();
-  private menuEnvSeaBtns = new Map<SeaState, HTMLButtonElement>();
+  private menuQuickStartBtn!: HTMLButtonElement;
+  private menuRailButtons: HTMLElement[] = [];
+  private menuDescEl!: HTMLElement;
+  private menuEnvStripTextEl!: HTMLElement;
   private menuControlsModalEl!: HTMLElement;
   private menuDraftConfig: TrainingConfig = {
     startMode: 'CAT1',
@@ -629,7 +631,7 @@ export class Overlay {
     overlay.className = 'rt-main-menu';
     this.mainMenuEl = overlay;
 
-    // ─── Screen A: HAUPTMENÜ (Clean Left Tactical Rail) ───
+    // ─── Screen A: HAUPTMENÜ (Borderless Floating Ace Combat / CoD Rail) ───
     const home = document.createElement('div');
     home.className = 'rt-menu-home';
     this.menuHomeScreenEl = home;
@@ -637,44 +639,57 @@ export class Overlay {
     const brand = document.createElement('header');
     brand.className = 'rt-menu-brand-block';
     brand.innerHTML = `
-      <div class="rt-menu-eyebrow">CVN-76 // USS RONALD REAGAN &middot; CARRIER AIR WING</div>
+      <div class="rt-menu-eyebrow">USS RONALD REAGAN &middot; CVN-76</div>
       <h1 class="rt-menu-display-title">ROLLING THUNDER</h1>
       <div class="rt-menu-accent-bar"></div>
+      <div class="rt-menu-tagline">F/A-18E SUPER HORNET // CARRIER STRIKE SIM</div>
     `;
     home.appendChild(brand);
 
     const rail = document.createElement('nav');
     rail.className = 'rt-menu-rail';
+    this.menuRailButtons = [];
+
+    const setActiveRailItem = (el: HTMLElement | null, desc: string): void => {
+      for (const item of this.menuRailButtons) {
+        item.classList.toggle('is-active', item === el && !item.classList.contains('rt-rail-locked'));
+      }
+      if (this.menuDescEl) {
+        this.menuDescEl.textContent = desc;
+      }
+    };
+
+    const descResume = 'Laufenden Einsatz auf CVN-76 ohne Unterbrechung fortsetzen.';
+    const descQuick = 'Sofortstart auf Katapult 1 — ausgeglichene Allround-Bewaffnung.';
+    const descHangar = 'Bewaffnung, Munitionsmodus und Startposition im Hangar konfigurieren.';
+    const descMission = 'Phase 5B — Kampfgruppen, KI-Flügelmann & prozedurale Einsätze.';
+    const descCtrl = 'Kompakte Übersicht aller Flug-, Waffen-, TGP- und ACLS-Tasten.';
 
     this.menuResumeBtn = document.createElement('button');
     this.menuResumeBtn.type = 'button';
-    this.menuResumeBtn.className = 'rt-rail-item rt-rail-resume is-hidden';
+    this.menuResumeBtn.className = 'rt-rail-item is-hidden';
     this.menuResumeBtn.innerHTML = `
-      <span class="rt-rail-main">
-        <span class="rt-rail-title">WEITERFLIEGEN</span>
-        <span class="rt-rail-sub">Laufenden Einsatz fortsetzen</span>
-      </span>
-      <span class="rt-rail-tag">[ESC]</span>
+      <span class="rt-rail-title">WEITERFLIEGEN</span>
+      <span class="rt-rail-micro">[ESC]</span>
     `;
     this.attachUiAudio(this.menuResumeBtn);
+    this.menuResumeBtn.addEventListener('pointerenter', () => setActiveRailItem(this.menuResumeBtn, descResume));
+    this.menuResumeBtn.addEventListener('focus', () => setActiveRailItem(this.menuResumeBtn, descResume));
     this.menuResumeBtn.addEventListener('click', () => {
       this.menuResumeBtn.blur();
       this.engine.resumeFromMainMenu();
     });
+    this.menuRailButtons.push(this.menuResumeBtn);
     rail.appendChild(this.menuResumeBtn);
 
-    // 1. SCHNELLSTART (Primary tactical amber CTA)
+    // 1. SCHNELLSTART
     const quickBtn = document.createElement('button');
     quickBtn.type = 'button';
-    quickBtn.className = 'rt-rail-item rt-rail-primary';
-    quickBtn.innerHTML = `
-      <span class="rt-rail-main">
-        <span class="rt-rail-title">SCHNELLSTART</span>
-        <span class="rt-rail-sub">Cat 1 &middot; Allround-Bewaffnung &middot; Sofortstart</span>
-      </span>
-      <span class="rt-rail-arrow">&rsaquo;</span>
-    `;
+    quickBtn.className = 'rt-rail-item is-active';
+    quickBtn.innerHTML = `<span class="rt-rail-title">SCHNELLSTART</span>`;
     this.attachUiAudio(quickBtn);
+    quickBtn.addEventListener('pointerenter', () => setActiveRailItem(quickBtn, descQuick));
+    quickBtn.addEventListener('focus', () => setActiveRailItem(quickBtn, descQuick));
     quickBtn.addEventListener('click', () => {
       quickBtn.blur();
       this.engine.startTrainingGround({
@@ -689,121 +704,86 @@ export class Overlay {
         infiniteAmmo: false,
       });
     });
+    this.menuQuickStartBtn = quickBtn;
+    this.menuRailButtons.push(quickBtn);
     rail.appendChild(quickBtn);
 
     // 2. ÜBUNGSPLATZ (Opens Screen B Hangar)
     const hangarBtn = document.createElement('button');
     hangarBtn.type = 'button';
     hangarBtn.className = 'rt-rail-item';
-    hangarBtn.innerHTML = `
-      <span class="rt-rail-main">
-        <span class="rt-rail-title">&Uuml;BUNGSPLATZ</span>
-        <span class="rt-rail-sub">Bewaffnung &amp; Startposition konfigurieren</span>
-      </span>
-      <span class="rt-rail-arrow">&rsaquo;</span>
-    `;
+    hangarBtn.innerHTML = `<span class="rt-rail-title">&Uuml;BUNGSPLATZ</span>`;
     this.attachUiAudio(hangarBtn);
+    hangarBtn.addEventListener('pointerenter', () => setActiveRailItem(hangarBtn, descHangar));
+    hangarBtn.addEventListener('focus', () => setActiveRailItem(hangarBtn, descHangar));
     hangarBtn.addEventListener('click', () => {
       hangarBtn.blur();
       this.setMenuScreen('HANGAR');
     });
+    this.menuRailButtons.push(hangarBtn);
     rail.appendChild(hangarBtn);
 
-    // 3. MISSIONEN (Clean muted Phase 5B placeholder)
+    // 3. MISSIONEN (Muted Phase 5B floating item)
     const missionItem = document.createElement('div');
     missionItem.className = 'rt-rail-item rt-rail-locked';
     missionItem.innerHTML = `
-      <span class="rt-rail-main">
-        <span class="rt-rail-title">MISSIONEN</span>
-        <span class="rt-rail-sub">Kampfgruppen, Staffeln &amp; dynamische Eins&auml;tze</span>
-      </span>
-      <span class="rt-rail-tag rt-tag-muted">PHASE 5B</span>
+      <span class="rt-rail-title">MISSIONEN</span>
+      <span class="rt-rail-micro rt-micro-muted">PHASE 5B</span>
     `;
+    missionItem.addEventListener('pointerenter', () => setActiveRailItem(null, descMission));
+    this.menuRailButtons.push(missionItem);
     rail.appendChild(missionItem);
 
     // 4. STEUERUNG (Opens compact keybind modal)
     const ctrlBtn = document.createElement('button');
     ctrlBtn.type = 'button';
     ctrlBtn.className = 'rt-rail-item';
-    ctrlBtn.innerHTML = `
-      <span class="rt-rail-main">
-        <span class="rt-rail-title">STEUERUNG</span>
-        <span class="rt-rail-sub">Flug-, Waffen- &amp; ACLS-Tastenbelegung</span>
-      </span>
-      <span class="rt-rail-arrow">&rsaquo;</span>
-    `;
+    ctrlBtn.innerHTML = `<span class="rt-rail-title">STEUERUNG</span>`;
     this.attachUiAudio(ctrlBtn);
+    ctrlBtn.addEventListener('pointerenter', () => setActiveRailItem(ctrlBtn, descCtrl));
+    ctrlBtn.addEventListener('focus', () => setActiveRailItem(ctrlBtn, descCtrl));
     ctrlBtn.addEventListener('click', () => {
       ctrlBtn.blur();
       this.setControlsModalOpen(true);
     });
+    this.menuRailButtons.push(ctrlBtn);
     rail.appendChild(ctrlBtn);
 
     home.appendChild(rail);
 
-    // Compact Bottom-Left Environment Bar (WETTER · SEEGANG · ZUFALL)
-    const envBar = document.createElement('div');
-    envBar.className = 'rt-menu-envbar';
+    // Bottom Safe-Area Row: Tactical Description (Left) + Minimalist Weather Status Strip (Right)
+    const bottomBar = document.createElement('footer');
+    bottomBar.className = 'rt-menu-bottom-bar';
 
-    const wRow = document.createElement('div');
-    wRow.className = 'rt-env-row';
-    const wLbl = document.createElement('span');
-    wLbl.className = 'rt-env-lbl';
-    wLbl.textContent = 'WETTER';
-    wRow.appendChild(wLbl);
-    const wBtns = document.createElement('div');
-    wBtns.className = 'rt-env-btns';
-    for (const preset of WEATHER_PRESETS) {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'rt-env-btn';
-      b.textContent = preset;
-      this.attachUiAudio(b);
-      b.addEventListener('click', () => {
-        b.blur();
-        this.engine.setWeather(preset);
-      });
-      this.menuEnvWeatherBtns.set(preset, b);
-      wBtns.appendChild(b);
-    }
-    wRow.appendChild(wBtns);
-    envBar.appendChild(wRow);
+    const descWrap = document.createElement('div');
+    descWrap.className = 'rt-menu-desc-wrap';
+    const descTick = document.createElement('span');
+    descTick.className = 'rt-menu-desc-tick';
+    const descEl = document.createElement('div');
+    descEl.className = 'rt-menu-desc-line';
+    descEl.textContent = descQuick;
+    this.menuDescEl = descEl;
+    descWrap.append(descTick, descEl);
 
-    const sRow = document.createElement('div');
-    sRow.className = 'rt-env-row';
-    const sLbl = document.createElement('span');
-    sLbl.className = 'rt-env-lbl';
-    sLbl.textContent = 'SEEGANG';
-    sRow.appendChild(sLbl);
-    const sBtns = document.createElement('div');
-    sBtns.className = 'rt-env-btns';
-    for (const sea of SEA_STATES) {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'rt-env-btn';
-      b.textContent = sea;
-      this.attachUiAudio(b);
-      b.addEventListener('click', () => {
-        b.blur();
-        this.engine.setSeaState(sea);
-      });
-      this.menuEnvSeaBtns.set(sea, b);
-      sBtns.appendChild(b);
-    }
-    const rndEnvBtn = document.createElement('button');
-    rndEnvBtn.type = 'button';
-    rndEnvBtn.className = 'rt-env-btn rt-env-rnd';
-    rndEnvBtn.textContent = 'ZUFALL';
-    this.attachUiAudio(rndEnvBtn);
-    rndEnvBtn.addEventListener('click', () => {
-      rndEnvBtn.blur();
+    const envStrip = document.createElement('div');
+    envStrip.className = 'rt-menu-envstrip';
+    const envText = document.createElement('span');
+    envText.className = 'rt-envstrip-text';
+    envText.textContent = 'WETTER: CLEAR · SEE: MOD';
+    this.menuEnvStripTextEl = envText;
+    const envCycleBtn = document.createElement('button');
+    envCycleBtn.type = 'button';
+    envCycleBtn.className = 'rt-envstrip-btn';
+    envCycleBtn.textContent = '[↻ WECHSELN]';
+    this.attachUiAudio(envCycleBtn);
+    envCycleBtn.addEventListener('click', () => {
+      envCycleBtn.blur();
       this.engine.rollRandomWeather();
     });
-    sBtns.appendChild(rndEnvBtn);
-    sRow.appendChild(sBtns);
-    envBar.appendChild(sRow);
+    envStrip.append(envText, envCycleBtn);
 
-    home.appendChild(envBar);
+    bottomBar.append(descWrap, envStrip);
+    home.appendChild(bottomBar);
     overlay.appendChild(home);
 
     // ─── Screen B: ÜBUNGSPLATZ (Compact Hangar Panel ~560px, ZERO Scrollbars) ───
@@ -1315,17 +1295,20 @@ export class Overlay {
     if (menuOpen && !this.lastMenuOpen) {
       this.setMenuScreen('HOME');
       this.setControlsModalOpen(false);
+      const defaultItem = sessionStarted && !isCrashed ? this.menuResumeBtn : this.menuQuickStartBtn;
+      for (const item of this.menuRailButtons) {
+        item.classList.toggle('is-active', item === defaultItem);
+      }
+      this.menuDescEl.textContent =
+        defaultItem === this.menuResumeBtn
+          ? 'Laufenden Einsatz auf CVN-76 ohne Unterbrechung fortsetzen.'
+          : 'Sofortstart auf Katapult 1 — ausgeglichene Allround-Bewaffnung.';
     }
     this.lastMenuOpen = menuOpen;
     this.lastSessionStarted = sessionStarted;
 
     this.mainMenuEl.classList.toggle('is-hidden', !menuOpen);
-    for (const [preset, btn] of this.menuEnvWeatherBtns) {
-      btn.classList.toggle('is-active', snap.weather === preset);
-    }
-    for (const [sea, btn] of this.menuEnvSeaBtns) {
-      btn.classList.toggle('is-active', snap.seaState === sea);
-    }
+    this.menuEnvStripTextEl.textContent = `WETTER: ${snap.weather} · SEE: ${snap.seaState}`;
     this.menuResumeBtn.classList.toggle('is-hidden', !sessionStarted || isCrashed);
     this.topLeftPanel.classList.toggle('is-hidden', menuOpen || this.topPanelCollapsed);
     this.menuCollapsedPill.classList.toggle('is-hidden', menuOpen || !this.topPanelCollapsed);

@@ -568,6 +568,13 @@ export class Engine {
     this.cockpit.syncTransform(this.flightPhysics.position, this.flightPhysics.quaternion);
     this.setCameraMode('COCKPIT');
 
+    if (this.menuOpen) {
+      this.hornetFleet.setPlayerCockpitView(false);
+      this.hornetFleet.playerGroup.visible = true;
+      this.cockpit.setVisible(false);
+      this.deckCrew.group.visible = false;
+    }
+
     // Boot in peaceful FREE FLIGHT mode (0 bandits; toggle via [K] or top-left UI button)
     this.tmpCarrierPos.set(0, this.carrier.getDeckHeight() + 2, 0);
 
@@ -676,12 +683,18 @@ export class Engine {
     this.flightPhysics.setInputEnabled(false);
     this.weaponsSystem.setInputEnabled(false);
     this.flightHud.setMenuHidden(true);
+    this.hornetFleet.setPlayerCockpitView(false);
+    this.hornetFleet.playerGroup.visible = !this.playerDestroyed;
+    this.cockpit.setVisible(false);
+    this.deckCrew.group.visible = false;
+    this.applyTgpVisualState(false);
     this.emitTelemetryNow();
   }
 
   public resumeFromMainMenu(): void {
     if (!this.sessionStarted || this.playerDestroyed) return;
     this.menuOpen = false;
+    this.deckCrew.group.visible = true;
     this.flightPhysics.setInputEnabled(true);
     this.weaponsSystem.setInputEnabled(true);
     this.flightHud.setMenuHidden(false);
@@ -711,6 +724,7 @@ export class Engine {
 
     this.sessionStarted = true;
     this.menuOpen = false;
+    this.deckCrew.group.visible = true;
     this.weaponsSystem.applyTrainingConfig(this.trainingConfig);
     if (this.trainingConfig.startMode === 'AIRBORNE') {
       this.flightPhysics.spawnAirborneOverCarrier();
@@ -735,6 +749,7 @@ export class Engine {
     }
     this.canvasElement.classList.remove('is-destroyed-fx', 'is-impact-flash');
     this.menuOpen = false;
+    this.deckCrew.group.visible = true;
     this.flightPhysics.setInputEnabled(true);
     this.weaponsSystem.setInputEnabled(true);
     this.flightHud.setMenuHidden(false);
@@ -749,6 +764,7 @@ export class Engine {
         this.flightPhysics.resetToCat1();
       }
     }
+    this.setCameraMode('COCKPIT');
     this.emitTelemetryNow();
   }
 
@@ -797,6 +813,7 @@ export class Engine {
 
   public launchMission(archetype?: MissionArchetype): void {
     const m = this.missionManager.launchMission(archetype);
+    this.deckCrew.group.visible = true;
     this.setWeather(m.weather);
     this.setSeaState(m.seaState);
 
@@ -1791,45 +1808,69 @@ export class Engine {
                     ? 0.35
                     : 0.0;
 
-      // While Main Menu or Übungsplatz is open, frame the F/A-18E in a dramatic low-angle
-      // hero shot toward the right ~60% of the viewport with slow subtle drift.
+      // While Main Menu or Übungsplatz is open, frame the complete exterior F/A-18E
+      // in a sleek telephoto hero shot toward the right ~58% of the viewport with CVN-76 island behind it.
       if (this.menuOpen) {
         this.carrier.update(delta, this.elapsed);
         this.hornetFleet.update(this.elapsed, darkFactor, weather);
-        this.deckCrew.update(delta, this.elapsed, darkFactor);
+        this.deckCrew.group.visible = false;
         this.hornetFleet.playerGroup.visible = !this.playerDestroyed;
+        if (this.hornetFleet.isInCockpitView()) {
+          this.hornetFleet.setPlayerCockpitView(false);
+        }
         this.cockpit.setVisible(false);
 
         const flightNow = this.flightPhysics.getSnapshot();
-        const drift = Math.sin(this.elapsed * 0.14);
-        const bob = Math.sin(this.elapsed * 0.21) * 0.38;
+        if (!this.sessionStarted || flightNow.phase === 'DECK_READY') {
+          const deckY = this.carrier.getDeckHeight();
+          this.hornetFleet.playerGroup.position
+            .set(CAT1_X, deckY, CAT1_START_Z)
+            .applyMatrix4(this.carrierMotionGroup.matrixWorld);
+          this.hornetFleet.playerGroup.quaternion.setFromRotationMatrix(
+            this.carrierMotionGroup.matrixWorld
+          );
+          this.hornetFleet.updateCockpitClipPlane();
+        } else {
+          this.syncPlayerTransform();
+        }
+
+        const drift = Math.sin(this.elapsed * 0.12);
+        const orbit = Math.cos(this.elapsed * 0.085);
+        const bob = Math.sin(this.elapsed * 0.18) * 0.24;
 
         if (!this.sessionStarted || flightNow.onDeck) {
           const deckY = this.carrier.getDeckHeight();
           this.tmpHeroJetPos
-            .set(CAT1_X, deckY + 1.85, CAT1_START_Z)
+            .set(CAT1_X, deckY + 2.35, CAT1_START_Z)
             .applyMatrix4(this.carrierMotionGroup.matrixWorld);
           this.tmpHeroCamPos
-            .set(CAT1_X - 11.2 - drift * 2.2, deckY + 3.45 + bob, CAT1_START_Z - 16.4 + drift * 1.4)
+            .set(
+              CAT1_X - 10.2 - drift * 1.6,
+              deckY + 2.75 + bob,
+              CAT1_START_Z - 23.3 + orbit * 1.3
+            )
             .applyMatrix4(this.carrierMotionGroup.matrixWorld);
           this.tmpHeroFwd.subVectors(this.tmpHeroJetPos, this.tmpHeroCamPos).normalize();
           this.tmpHeroRight.crossVectors(this.tmpHeroFwd, this.tmpHeroUp).normalize();
-          // Shift look target left so the F/A-18E sits cleanly around ~66% from left edge
-          this.tmpHeroLookAt.copy(this.tmpHeroJetPos).addScaledVector(this.tmpHeroRight, -4.7);
-          this.camera.fov = 40;
+          // Shift look target left so the F/A-18E sits gracefully in the right ~58% of the screen
+          // while the CVN-76 Island ("76") & radar mast rise cleanly on the right background
+          this.tmpHeroLookAt.copy(this.tmpHeroJetPos).addScaledVector(this.tmpHeroRight, -3.85);
+          this.camera.near = 0.5;
+          this.camera.fov = 37;
         } else if (!this.playerDestroyed) {
           this.flightPhysics.getForwardVector(this.tmpFwd);
           this.flightPhysics.getRightVector(this.tmpRight);
           this.tmpHeroJetPos.copy(this.flightPhysics.position);
           this.tmpHeroCamPos
             .copy(this.tmpHeroJetPos)
-            .addScaledVector(this.tmpFwd, 18.0 + drift * 1.8)
-            .addScaledVector(this.tmpRight, -10.5 - drift * 1.2)
-            .addScaledVector(this.tmpHeroUp, 2.5 + bob);
+            .addScaledVector(this.tmpFwd, 21.5 + orbit * 1.5)
+            .addScaledVector(this.tmpRight, -10.4 - drift * 1.3)
+            .addScaledVector(this.tmpHeroUp, 2.2 + bob);
           this.tmpHeroFwd.subVectors(this.tmpHeroJetPos, this.tmpHeroCamPos).normalize();
           this.tmpHeroRight.crossVectors(this.tmpHeroFwd, this.tmpHeroUp).normalize();
-          this.tmpHeroLookAt.copy(this.tmpHeroJetPos).addScaledVector(this.tmpHeroRight, -4.8);
-          this.camera.fov = 42;
+          this.tmpHeroLookAt.copy(this.tmpHeroJetPos).addScaledVector(this.tmpHeroRight, -3.95);
+          this.camera.near = 0.5;
+          this.camera.fov = 38;
         }
 
         this.camera.position.copy(this.tmpHeroCamPos);
@@ -1870,6 +1911,7 @@ export class Engine {
       // 3. Update carrier radar, deck crew, parked Hornet lights & lock cockpit transform BEFORE camera
       this.carrier.update(simDelta, this.elapsed);
       this.hornetFleet.update(this.elapsed, darkFactor, weather);
+      this.deckCrew.group.visible = true;
       this.deckCrew.update(simDelta, this.elapsed, darkFactor);
       this.cockpit.syncTransform(this.flightPhysics.position, this.flightPhysics.quaternion);
 

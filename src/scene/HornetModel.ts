@@ -259,6 +259,10 @@ export class HornetFleet {
     this.updateCockpitClipPlane();
   }
 
+  public isInCockpitView(): boolean {
+    return this.inCockpitView;
+  }
+
   private applyPlayerCockpitVisibility(): void {
     for (let i = 0; i < this.playerCockpitHiddenMeshes.length; i++) {
       this.playerCockpitHiddenMeshes[i].visible = !this.inCockpitView;
