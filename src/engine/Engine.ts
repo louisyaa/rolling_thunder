@@ -12,13 +12,14 @@ import { Cockpit } from '../flight/Cockpit';
 import { FlightPhysics } from '../flight/FlightPhysics';
 import { MissionManager } from '../missions/MissionManager';
 import { Atmosphere } from '../scene/Atmosphere';
-import { Carrier } from '../scene/Carrier';
+import { CAT1_START_Z, CAT1_X, Carrier } from '../scene/Carrier';
 import { DeckCrew } from '../scene/DeckCrew';
 import { HornetFleet } from '../scene/HornetModel';
 import { Ocean } from '../scene/Ocean';
 import type {
   CameraMode,
   DestructionReason,
+  EnemyMissileKind,
   MissionArchetype,
   MissionSnapshot,
   SeaState,
@@ -158,10 +159,18 @@ export class Engine {
   private preCrashCameraMode: CameraMode | null = null;
   private destructionElapsed = 0;
   private destructionSlowMoTimer = 0;
+  private impactFlashTimeoutId: number | null = null;
+  private sortieElapsedSec = 0;
+  private lastFatalThreatKind: EnemyMissileKind | null = null;
   private menuOpen = true;
   private sessionStarted = false;
-  private menuOrbitAngle = 0.55;
   private trainingConfig: TrainingConfig = { ...DEFAULT_TRAINING_CONFIG };
+  private readonly tmpHeroJetPos = new THREE.Vector3();
+  private readonly tmpHeroCamPos = new THREE.Vector3();
+  private readonly tmpHeroLookAt = new THREE.Vector3();
+  private readonly tmpHeroRight = new THREE.Vector3();
+  private readonly tmpHeroFwd = new THREE.Vector3();
+  private readonly tmpHeroUp = new THREE.Vector3(0, 1, 0);
   private readonly tmpOrbitEuler = new THREE.Euler(0, 0, 0, 'YXZ');
   private readonly tmpOrbitQuat = new THREE.Quaternion();
   private readonly tmpOrbitYawQuat = new THREE.Quaternion();
@@ -323,7 +332,13 @@ export class Engine {
         }
         this.playerDestroyed = false;
         this.destructionSlowMoTimer = 0;
-        this.canvasElement.classList.remove('is-destroyed-fx');
+        this.sortieElapsedSec = 0;
+        this.lastFatalThreatKind = null;
+        if (this.impactFlashTimeoutId !== null) {
+          window.clearTimeout(this.impactFlashTimeoutId);
+          this.impactFlashTimeoutId = null;
+        }
+        this.canvasElement.classList.remove('is-destroyed-fx', 'is-impact-flash');
         this.hornetFleet.playerGroup.visible = true;
         this.hornetFleet.setEngineFire(false);
         this.jetAudio?.reset();
@@ -463,6 +478,7 @@ export class Engine {
           this.emitTelemetryNow();
         } else if (outcome === 'DESTROYED') {
           this.missionManager.recordDamage(damage);
+          this.lastFatalThreatKind = this.weaponsSystem.getSnapshot().nearestThreatKind;
           this.triggerPlayerDestruction('MISSILE', impactPos);
         }
       },
@@ -612,7 +628,17 @@ export class Engine {
       menuOpen: this.menuOpen,
       sessionStarted: this.sessionStarted,
       trainingConfig: this.trainingConfig,
+      sortieElapsedSec: this.sortieElapsedSec,
+      fatalThreatKind: this.lastFatalThreatKind,
     };
+  }
+
+  public playUiHover(): void {
+    this.jetAudio.playUiHover();
+  }
+
+  public playUiConfirm(): void {
+    this.jetAudio.playUiConfirm();
   }
 
   public isMenuOpen(): boolean {
@@ -659,6 +685,7 @@ export class Engine {
     this.flightPhysics.setInputEnabled(true);
     this.weaponsSystem.setInputEnabled(true);
     this.flightHud.setMenuHidden(false);
+    this.setCameraMode(this.cameraMode);
     this.emitTelemetryNow();
   }
 
@@ -672,7 +699,13 @@ export class Engine {
 
     this.playerDestroyed = false;
     this.destructionSlowMoTimer = 0;
-    this.canvasElement.classList.remove('is-destroyed-fx');
+    this.sortieElapsedSec = 0;
+    this.lastFatalThreatKind = null;
+    if (this.impactFlashTimeoutId !== null) {
+      window.clearTimeout(this.impactFlashTimeoutId);
+      this.impactFlashTimeoutId = null;
+    }
+    this.canvasElement.classList.remove('is-destroyed-fx', 'is-impact-flash');
     this.hornetFleet.playerGroup.visible = true;
     this.hornetFleet.setEngineFire(false);
 
@@ -694,7 +727,13 @@ export class Engine {
   public restartSortie(): void {
     this.playerDestroyed = false;
     this.destructionSlowMoTimer = 0;
-    this.canvasElement.classList.remove('is-destroyed-fx');
+    this.sortieElapsedSec = 0;
+    this.lastFatalThreatKind = null;
+    if (this.impactFlashTimeoutId !== null) {
+      window.clearTimeout(this.impactFlashTimeoutId);
+      this.impactFlashTimeoutId = null;
+    }
+    this.canvasElement.classList.remove('is-destroyed-fx', 'is-impact-flash');
     this.menuOpen = false;
     this.flightPhysics.setInputEnabled(true);
     this.weaponsSystem.setInputEnabled(true);
@@ -1101,7 +1140,14 @@ export class Engine {
     this.destructionElapsed = 0;
     this.destructionSlowMoTimer = 2.4;
     this.destructionOrigin.copy(impactPos ?? this.flightPhysics.position);
-    this.canvasElement.classList.add('is-destroyed-fx');
+    this.canvasElement.classList.add('is-destroyed-fx', 'is-impact-flash');
+    if (this.impactFlashTimeoutId !== null) {
+      window.clearTimeout(this.impactFlashTimeoutId);
+    }
+    this.impactFlashTimeoutId = window.setTimeout(() => {
+      this.canvasElement.classList.remove('is-impact-flash');
+      this.impactFlashTimeoutId = null;
+    }, 140);
 
     this.flightPhysics.enterDestroyedState(reason);
     this.preCrashCameraMode = this.cameraMode;
@@ -1144,6 +1190,10 @@ export class Engine {
   }
 
   public dispose(): void {
+    if (this.impactFlashTimeoutId !== null) {
+      window.clearTimeout(this.impactFlashTimeoutId);
+      this.impactFlashTimeoutId = null;
+    }
     window.cancelAnimationFrame(this.animationFrameId);
     window.removeEventListener('resize', this.handleResize);
     this.unbindMouseControls();
@@ -1741,32 +1791,67 @@ export class Engine {
                     ? 0.35
                     : 0.0;
 
-      // While Main Menu is open, keep ocean/carrier/atmosphere alive with a smooth hero camera vista
+      // While Main Menu or Übungsplatz is open, frame the F/A-18E in a dramatic low-angle
+      // hero shot toward the right ~60% of the viewport with slow subtle drift.
       if (this.menuOpen) {
         this.carrier.update(delta, this.elapsed);
         this.hornetFleet.update(this.elapsed, darkFactor, weather);
         this.deckCrew.update(delta, this.elapsed, darkFactor);
-        if (!this.sessionStarted) {
-          this.menuOrbitAngle += delta * 0.065;
+        this.hornetFleet.playerGroup.visible = !this.playerDestroyed;
+        this.cockpit.setVisible(false);
+
+        const flightNow = this.flightPhysics.getSnapshot();
+        const drift = Math.sin(this.elapsed * 0.14);
+        const bob = Math.sin(this.elapsed * 0.21) * 0.38;
+
+        if (!this.sessionStarted || flightNow.onDeck) {
           const deckY = this.carrier.getDeckHeight();
-          this.tmpCarrierPos
-            .set(0, deckY + 6, -52)
+          this.tmpHeroJetPos
+            .set(CAT1_X, deckY + 1.85, CAT1_START_Z)
             .applyMatrix4(this.carrierMotionGroup.matrixWorld);
-          const radius = 168;
-          this.camera.position.set(
-            this.tmpCarrierPos.x + Math.sin(this.menuOrbitAngle) * radius,
-            deckY + 38 + Math.sin(this.elapsed * 0.25) * 4,
-            this.tmpCarrierPos.z - Math.cos(this.menuOrbitAngle) * radius
-          );
-          this.camera.up.set(0, 1, 0);
-          this.camera.lookAt(this.tmpCarrierPos);
-          this.camera.fov = 48;
-          this.camera.updateProjectionMatrix();
-          this.camera.updateMatrixWorld(true);
-          this.cockpit.setVisible(false);
+          this.tmpHeroCamPos
+            .set(CAT1_X - 11.2 - drift * 2.2, deckY + 3.45 + bob, CAT1_START_Z - 16.4 + drift * 1.4)
+            .applyMatrix4(this.carrierMotionGroup.matrixWorld);
+          this.tmpHeroFwd.subVectors(this.tmpHeroJetPos, this.tmpHeroCamPos).normalize();
+          this.tmpHeroRight.crossVectors(this.tmpHeroFwd, this.tmpHeroUp).normalize();
+          // Shift look target left so the F/A-18E sits cleanly around ~66% from left edge
+          this.tmpHeroLookAt.copy(this.tmpHeroJetPos).addScaledVector(this.tmpHeroRight, -4.7);
+          this.camera.fov = 40;
+        } else if (!this.playerDestroyed) {
+          this.flightPhysics.getForwardVector(this.tmpFwd);
+          this.flightPhysics.getRightVector(this.tmpRight);
+          this.tmpHeroJetPos.copy(this.flightPhysics.position);
+          this.tmpHeroCamPos
+            .copy(this.tmpHeroJetPos)
+            .addScaledVector(this.tmpFwd, 18.0 + drift * 1.8)
+            .addScaledVector(this.tmpRight, -10.5 - drift * 1.2)
+            .addScaledVector(this.tmpHeroUp, 2.5 + bob);
+          this.tmpHeroFwd.subVectors(this.tmpHeroJetPos, this.tmpHeroCamPos).normalize();
+          this.tmpHeroRight.crossVectors(this.tmpHeroFwd, this.tmpHeroUp).normalize();
+          this.tmpHeroLookAt.copy(this.tmpHeroJetPos).addScaledVector(this.tmpHeroRight, -4.8);
+          this.camera.fov = 42;
         }
+
+        this.camera.position.copy(this.tmpHeroCamPos);
+        this.camera.up.set(0, 1, 0);
+        this.camera.lookAt(this.tmpHeroLookAt);
+        this.camera.updateProjectionMatrix();
+        this.camera.updateMatrixWorld(true);
+
         this.atmosphere.update(delta, this.elapsed, this.camera.position);
         const lFlash = this.atmosphere.getLightningFlashEnergy();
+        this.hornetFleet.updatePlayerEffects(
+          delta,
+          this.elapsed,
+          flightNow.throttle,
+          flightNow.afterburner,
+          flightNow.hookDown,
+          flightNow.gearProgress,
+          this.flightPhysics.getDeckClearanceMeters(),
+          flightNow.transonicFactor,
+          weather,
+          lFlash
+        );
         this.ocean.recenter(this.camera.position.x, this.camera.position.z);
         this.ocean.update(delta, this.elapsed, this.atmosphere.getSunDirection(), lFlash);
         this.renderer.render(this.scene, this.camera);
@@ -1778,6 +1863,9 @@ export class Engine {
       this.flightPhysics.update(simDelta, this.carrierMotionGroup);
       this.syncPlayerTransform();
       const flight = this.flightPhysics.getSnapshot();
+      if (!this.playerDestroyed && flight.phase !== 'DECK_READY') {
+        this.sortieElapsedSec += simDelta;
+      }
 
       // 3. Update carrier radar, deck crew, parked Hornet lights & lock cockpit transform BEFORE camera
       this.carrier.update(simDelta, this.elapsed);

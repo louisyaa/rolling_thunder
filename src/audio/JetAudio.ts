@@ -102,6 +102,8 @@ export class JetAudio {
   private lastMissileLaunchMs = 0;
   private lastZuniLaunchMs = 0;
   private lastKillConfirmMs = 0;
+  private lastUiHoverMs = 0;
+  private lastUiConfirmMs = 0;
   private lastBombDropMs = 0;
   private lastFlarePopMs = 0;
   private lastExplosionMs = 0;
@@ -1528,15 +1530,95 @@ export class JetAudio {
 
     const now = safeTime(ctx);
 
-    // 1. Deep sub-bass drop (72 -> 32 Hz over 1.9s)
+    // 0. Crisp high-impact transient snap (65 ms)
+    const snapOsc = ctx.createOscillator();
+    const snapGain = ctx.createGain();
+    snapOsc.type = 'triangle';
+    safeSetValue(snapOsc.frequency, safeFreq(190, ctx), now);
+    safeExpRamp(snapOsc.frequency, safeFreq(52, ctx), now + 0.065);
+    snapGain.gain.value = 0.0;
+    safeSetValue(snapGain.gain, 0.0, now);
+    safeLinearRamp(snapGain.gain, 0.36, now + 0.004);
+    safeExpRamp(snapGain.gain, safeExpGain(0.001), now + 0.075);
+    snapOsc.connect(snapGain);
+    snapGain.connect(master);
+    snapOsc.onended = () => {
+      try {
+        snapOsc.disconnect();
+        snapGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    snapOsc.start(now);
+    snapOsc.stop(now + 0.09);
+
+    if (this.noiseBuffer) {
+      const impSrc = ctx.createBufferSource();
+      impSrc.buffer = this.noiseBuffer;
+      const impBp = ctx.createBiquadFilter();
+      impBp.type = 'bandpass';
+      impBp.Q.value = safeQ(0.9);
+      safeSetValue(impBp.frequency, safeFreq(1400, ctx), now);
+      safeExpRamp(impBp.frequency, safeFreq(220, ctx), now + 0.065);
+      const impGain = ctx.createGain();
+      impGain.gain.value = 0.0;
+      safeSetValue(impGain.gain, 0.0, now);
+      safeLinearRamp(impGain.gain, 0.28, now + 0.003);
+      safeExpRamp(impGain.gain, safeExpGain(0.0008), now + 0.08);
+      impSrc.connect(impBp);
+      impBp.connect(impGain);
+      impGain.connect(master);
+      impSrc.onended = () => {
+        try {
+          impSrc.disconnect();
+          impBp.disconnect();
+          impGain.disconnect();
+        } catch {
+          // Ignore
+        }
+      };
+      impSrc.start(now);
+      impSrc.stop(now + 0.095);
+
+      // 3. Brief fading radio-static squelch tail (*kssshh...*, +0.35s -> +1.95s)
+      const radSrc = ctx.createBufferSource();
+      radSrc.buffer = this.noiseBuffer;
+      radSrc.loop = true;
+      const radBp = ctx.createBiquadFilter();
+      radBp.type = 'bandpass';
+      radBp.Q.value = safeQ(1.6);
+      radBp.frequency.value = safeFreq(1850, ctx);
+      const radGain = ctx.createGain();
+      radGain.gain.value = 0.0;
+      safeSetValue(radGain.gain, 0.0, now + 0.35);
+      safeLinearRamp(radGain.gain, 0.075, now + 0.44);
+      safeExpRamp(radGain.gain, safeExpGain(0.0005), now + 1.95);
+      radSrc.connect(radBp);
+      radBp.connect(radGain);
+      radGain.connect(master);
+      radSrc.onended = () => {
+        try {
+          radSrc.disconnect();
+          radBp.disconnect();
+          radGain.disconnect();
+        } catch {
+          // Ignore
+        }
+      };
+      radSrc.start(now + 0.35);
+      radSrc.stop(now + 2.0);
+    }
+
+    // 1. Deep sub-bass drop (72 -> 30 Hz over 2.1s)
     const sub = ctx.createOscillator();
     const subLp = ctx.createBiquadFilter();
     const subGain = ctx.createGain();
     sub.type = 'triangle';
     subLp.type = 'lowpass';
-    subLp.frequency.value = safeFreq(180, ctx);
+    subLp.frequency.value = safeFreq(170, ctx);
     safeSetValue(sub.frequency, safeFreq(72, ctx), now);
-    safeExpRamp(sub.frequency, safeFreq(32, ctx), now + 1.9);
+    safeExpRamp(sub.frequency, safeFreq(30, ctx), now + 2.1);
     subGain.gain.value = 0.0;
     safeSetValue(subGain.gain, 0.0, now);
     safeLinearRamp(subGain.gain, 0.45, now + 0.025);
@@ -1592,6 +1674,103 @@ export class JetAudio {
       osc.start(now);
       osc.stop(now + 2.65);
     }
+  }
+
+  /**
+   * Subtle ~18ms military UI hover tick routed to master bus (plays cleanly on Main Menu).
+   */
+  public playUiHover(): void {
+    const ctx = this.audioCore.getContext();
+    const master = this.audioCore.getMasterBus();
+    if (this.disposed || !ctx || !master || ctx.state !== 'running' || this.audioCore.isMuted()) {
+      return;
+    }
+    const nowMs = performance.now();
+    if (nowMs - this.lastUiHoverMs < 40) return;
+    this.lastUiHoverMs = nowMs;
+
+    const now = safeTime(ctx);
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = safeFreq(1650, ctx);
+    gain.gain.value = 0.0;
+    safeSetValue(gain.gain, 0.0, now);
+    safeLinearRamp(gain.gain, 0.058, now + 0.002);
+    safeExpRamp(gain.gain, safeExpGain(0.0004), now + 0.018);
+    osc.connect(gain);
+    gain.connect(master);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    osc.start(now);
+    osc.stop(now + 0.024);
+  }
+
+  /**
+   * Subtle ~45ms military UI confirm thud + crisp relay click routed to master bus.
+   */
+  public playUiConfirm(): void {
+    const ctx = this.audioCore.getContext();
+    const master = this.audioCore.getMasterBus();
+    if (this.disposed || !ctx || !master || ctx.state !== 'running' || this.audioCore.isMuted()) {
+      return;
+    }
+    const nowMs = performance.now();
+    if (nowMs - this.lastUiConfirmMs < 60) return;
+    this.lastUiConfirmMs = nowMs;
+
+    const now = safeTime(ctx);
+
+    // Mechanical low-mid thud (210 -> 95 Hz)
+    const thud = ctx.createOscillator();
+    const thudGain = ctx.createGain();
+    thud.type = 'triangle';
+    safeSetValue(thud.frequency, safeFreq(210, ctx), now);
+    safeExpRamp(thud.frequency, safeFreq(95, ctx), now + 0.045);
+    thudGain.gain.value = 0.0;
+    safeSetValue(thudGain.gain, 0.0, now);
+    safeLinearRamp(thudGain.gain, 0.085, now + 0.003);
+    safeExpRamp(thudGain.gain, safeExpGain(0.0004), now + 0.048);
+    thud.connect(thudGain);
+    thudGain.connect(master);
+    thud.onended = () => {
+      try {
+        thud.disconnect();
+        thudGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    thud.start(now);
+    thud.stop(now + 0.055);
+
+    // Crisp 14ms relay click
+    const clk = ctx.createOscillator();
+    const clkGain = ctx.createGain();
+    clk.type = 'sine';
+    clk.frequency.value = safeFreq(1180, ctx);
+    clkGain.gain.value = 0.0;
+    safeSetValue(clkGain.gain, 0.0, now);
+    safeLinearRamp(clkGain.gain, 0.045, now + 0.002);
+    safeExpRamp(clkGain.gain, safeExpGain(0.0004), now + 0.015);
+    clk.connect(clkGain);
+    clkGain.connect(master);
+    clk.onended = () => {
+      try {
+        clk.disconnect();
+        clkGain.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    clk.start(now);
+    clk.stop(now + 0.02);
   }
 
   /**

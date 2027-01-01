@@ -405,6 +405,8 @@ export interface TelemetrySnapshot {
   menuOpen?: boolean;
   sessionStarted?: boolean;
   trainingConfig?: TrainingConfig;
+  sortieElapsedSec?: number;
+  fatalThreatKind?: EnemyMissileKind | null;
 }
 
 export const STORAGE_KEYS = {
