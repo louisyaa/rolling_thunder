@@ -163,6 +163,9 @@ export class EnemyManager {
 
   // Wave & combat state (default FREE FLIGHT — toggled via [K] or UI button)
   private combatEnabled = false;
+  private autoRespawnWaves = true;
+  private missionMaxWaves = 0;
+  private missionWave2Count = 3;
   private waveNumber = 1;
   private splashCount = 0;
   private aliveCount = 0;
@@ -495,10 +498,13 @@ export class EnemyManager {
     b.evadeTimer = 2.2;
   }
 
-  public spawnWave(waveNum: number, carrierPos: THREE.Vector3): void {
+  public spawnWave(waveNum: number, carrierPos: THREE.Vector3, customCount?: number): void {
     this.waveNumber = Math.max(1, waveNum);
     this.waveRespawnTimer = 0;
-    const count = this.waveNumber === 1 ? 3 : MAX_BANDITS;
+    const count = Math.min(
+      MAX_BANDITS,
+      Math.max(1, customCount ?? (this.waveNumber === 1 ? 3 : MAX_BANDITS))
+    );
 
     let active = 0;
     for (let i = 0; i < MAX_BANDITS; i++) {
@@ -554,28 +560,33 @@ export class EnemyManager {
     this.navPoints.visible = active > 0;
   }
 
-  /**
-   * Clean binary toggle for Combat Mode ([K] or top-left UI button):
-   * - Turning ON: enables Combat Mode (infinite ammo), spawns Wave 1 immediately.
-   * - Turning OFF: despawns all bandits, clears RWR/locks, resets wave counter to 1.
-   * Returns true if Combat Mode is now ON.
-   */
-  public toggleCombat(carrierPos: THREE.Vector3): boolean {
-    if (!this.combatEnabled) {
-      this.combatEnabled = true;
-      this.waveNumber = 1;
-      this.waveRespawnTimer = 0;
-      this.clearThreatLocks();
-      this.spawnWave(1, carrierPos);
-      this.navPoints.visible = this.aliveCount > 0;
-      this.waveBannerText = 'COMBAT MODE — BANDITS INBOUND (∞ AMMO)';
-      this.waveBannerTimer = 3.8;
-      return true;
-    }
-
-    this.combatEnabled = false;
+  public startMissionWaves(
+    totalWaves: number,
+    wave1Count: number,
+    wave2Count: number,
+    carrierPos: THREE.Vector3
+  ): void {
+    this.combatEnabled = true;
+    this.autoRespawnWaves = false;
+    this.missionMaxWaves = Math.max(1, totalWaves);
+    this.missionWave2Count = Math.max(1, wave2Count);
     this.waveNumber = 1;
     this.waveRespawnTimer = 0;
+    this.clearThreatLocks();
+    this.spawnWave(1, carrierPos, wave1Count);
+    this.navPoints.visible = this.aliveCount > 0;
+    this.waveBannerText = `WAVE 1 / ${this.missionMaxWaves} — INTERCEPT BANDITS`;
+    this.waveBannerTimer = 3.8;
+  }
+
+  public stopAllSilent(): void {
+    this.combatEnabled = false;
+    this.autoRespawnWaves = true;
+    this.missionMaxWaves = 0;
+    this.waveNumber = 1;
+    this.waveRespawnTimer = 0;
+    this.waveBannerText = null;
+    this.waveBannerTimer = 0;
     this.clearThreatLocks();
     for (let i = 0; i < MAX_BANDITS; i++) {
       const b = this.bandits[i];
@@ -592,6 +603,30 @@ export class EnemyManager {
     this.aliveCount = 0;
     this.navPoints.visible = false;
     (this.navGeo.attributes['aAlpha'] as THREE.BufferAttribute).needsUpdate = true;
+  }
+
+  /**
+   * Clean binary toggle for Combat Mode ([K] or top-left UI button):
+   * - Turning ON: enables Combat Mode (infinite ammo), spawns Wave 1 immediately.
+   * - Turning OFF: despawns all bandits, clears RWR/locks, resets wave counter to 1.
+   * Returns true if Combat Mode is now ON.
+   */
+  public toggleCombat(carrierPos: THREE.Vector3): boolean {
+    if (!this.combatEnabled) {
+      this.combatEnabled = true;
+      this.autoRespawnWaves = true;
+      this.missionMaxWaves = 0;
+      this.waveNumber = 1;
+      this.waveRespawnTimer = 0;
+      this.clearThreatLocks();
+      this.spawnWave(1, carrierPos);
+      this.navPoints.visible = this.aliveCount > 0;
+      this.waveBannerText = 'COMBAT MODE — BANDITS INBOUND (∞ AMMO)';
+      this.waveBannerTimer = 3.8;
+      return true;
+    }
+
+    this.stopAllSilent();
     this.waveBannerText = 'FREE FLIGHT — AIRSPACE CLEAR';
     this.waveBannerTimer = 3.2;
     return false;
@@ -620,9 +655,19 @@ export class EnemyManager {
       this.callbacks.onBanditDestroyed(b.pos, b.vel);
 
       if (this.aliveCount === 0 && this.combatEnabled) {
-        this.waveRespawnTimer = 5.0;
-        this.waveBannerText = 'WAVE CLEARED — NEW BOGEYS INBOUND';
-        this.waveBannerTimer = 5.0;
+        if (this.autoRespawnWaves) {
+          this.waveRespawnTimer = 5.0;
+          this.waveBannerText = 'WAVE CLEARED — NEW BOGEYS INBOUND';
+          this.waveBannerTimer = 5.0;
+        } else if (this.waveNumber < this.missionMaxWaves) {
+          this.waveRespawnTimer = 4.5;
+          this.waveBannerText = `WAVE ${this.waveNumber} CLEARED — WAVE ${this.waveNumber + 1} INBOUND`;
+          this.waveBannerTimer = 4.5;
+        } else {
+          this.waveRespawnTimer = 0;
+          this.waveBannerText = 'AIRSPACE CLEARED';
+          this.waveBannerTimer = 3.2;
+        }
       }
       return true;
     }
@@ -662,12 +707,19 @@ export class EnemyManager {
       return;
     }
 
-    // Endless wave auto-respawn 5s after clearing a wave
+    // Endless wave auto-respawn (or mission wave 2) after clearing a wave
     if (this.aliveCount === 0 && this.waveRespawnTimer > 0) {
       this.waveRespawnTimer -= dt;
       if (this.waveRespawnTimer <= 0) {
-        this.spawnWave(this.waveNumber + 1, carrierPos);
-        this.waveBannerText = `WAVE ${this.waveNumber} — BOGEYS INBOUND`;
+        const nextWave = this.waveNumber + 1;
+        this.spawnWave(
+          nextWave,
+          carrierPos,
+          !this.autoRespawnWaves ? this.missionWave2Count : undefined
+        );
+        this.waveBannerText = !this.autoRespawnWaves
+          ? `WAVE ${this.waveNumber} / ${this.missionMaxWaves} — BOGEYS INBOUND`
+          : `WAVE ${this.waveNumber} — BOGEYS INBOUND`;
         this.waveBannerTimer = 3.0;
       }
     }

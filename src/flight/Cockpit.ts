@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { CombatHudSnapshot, FlightStateSnapshot } from '../types';
+import type { AlliedHudSnapshot, CombatHudSnapshot, FlightStateSnapshot } from '../types';
 
 export interface HudGlassScreenRect {
   left: number;
@@ -236,7 +236,8 @@ export class Cockpit {
     aircraftPos: THREE.Vector3,
     flight: FlightStateSnapshot,
     darkFactor: number,
-    combat?: CombatHudSnapshot
+    combat?: CombatHudSnapshot,
+    allies?: AlliedHudSnapshot
   ): void {
     if (!this.group.visible) return;
 
@@ -288,7 +289,7 @@ export class Cockpit {
           this.drawLeftEngineMfd(flight, combat);
           this.leftMfdTex.needsUpdate = true;
         } else {
-          this.drawRightTacanMfd(flight, aircraftPos, combat);
+          this.drawRightTacanMfd(flight, aircraftPos, combat, allies);
           this.rightMfdTex.needsUpdate = true;
         }
         this.mfdNextLeft = !this.mfdNextLeft;
@@ -1430,7 +1431,7 @@ export class Cockpit {
     const a120Count = inf ? '∞' : String(combat?.aim120Ammo ?? 4);
     const harpCount = combat?.harpoonAmmo ?? 4;
     const mk83Count = combat?.mk83Ammo ?? 8;
-    const flrCount = inf ? '∞' : String(combat?.flares ?? 36);
+    const flrCount = inf ? '∞' : String(combat?.flares ?? 96);
     this.drawCompactStoreCell(ctx, 0, 0, `GUN ${gunCount}`, '#2bff6e', wMode === 'GUN', !inf && (combat?.gunAmmo ?? 1) === 0);
     this.drawCompactStoreCell(ctx, 1, 0, `9X ${a9Count}`, '#d9ff4d', wMode === 'AIM-9X', !inf && (combat?.aim9xAmmo ?? 1) === 0);
     this.drawCompactStoreCell(ctx, 2, 0, `120 ${a120Count}`, '#38e8ff', wMode === 'AIM-120', !inf && (combat?.aim120Ammo ?? 1) === 0);
@@ -1491,7 +1492,8 @@ export class Cockpit {
   private drawRightTacanMfd(
     flight: FlightStateSnapshot,
     aircraftPos: THREE.Vector3,
-    combat?: CombatHudSnapshot
+    combat?: CombatHudSnapshot,
+    allies?: AlliedHudSnapshot
   ): void {
     const ctx = this.rightMfdCtx;
     if (!ctx) return;
@@ -1851,6 +1853,60 @@ export class Cockpit {
           ctx.closePath();
           ctx.fill();
         }
+        ctx.restore();
+      }
+    }
+
+    // Plot friendly Allied Strike Group contacts (cyan-blue square ALLY DDG & diamond VIPER 2)
+    if (allies) {
+      for (let i = 0; i < allies.contacts.length; i++) {
+        const ac = allies.contacts[i];
+        if (!ac.active) continue;
+        const axNm = (ac.x - aircraftPos.x) / 1852;
+        const ayNm = (ac.z - aircraftPos.z) / 1852;
+        const rx = axNm * pxPerNm;
+        const ry = ayNm * pxPerNm;
+        const rLen = Math.hypot(rx, ry);
+        const clampA = rLen > outerR - 14;
+        const px = clampA ? (rx / rLen) * (outerR - 14) : rx;
+        const py = clampA ? (ry / rLen) * (outerR - 14) : ry;
+
+        ctx.save();
+        ctx.translate(px, py);
+
+        // Heading vector stub
+        ctx.save();
+        ctx.rotate(THREE.MathUtils.degToRad(ac.headingDeg));
+        ctx.strokeStyle = '#38e8ff';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(0, -5);
+        ctx.lineTo(0, -13);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.rotate(hdgRad);
+        ctx.strokeStyle = '#38e8ff';
+        ctx.fillStyle = 'rgba(56, 232, 255, 0.28)';
+        ctx.lineWidth = 2.0;
+        if (ac.kind === 'SHIP') {
+          ctx.fillRect(-5, -5, 10, 10);
+          ctx.strokeRect(-5, -5, 10, 10);
+        } else {
+          ctx.beginPath();
+          ctx.moveTo(0, -7);
+          ctx.lineTo(7, 0);
+          ctx.lineTo(0, 7);
+          ctx.lineTo(-7, 0);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.fillStyle = '#47f0ff';
+        ctx.font = MFD_FONTS.b14;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(ac.label, 10, 0);
         ctx.restore();
       }
     }

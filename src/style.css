@@ -66,7 +66,7 @@ body,
   position: fixed;
   top: var(--hud-pad);
   left: var(--hud-pad);
-  max-width: min(705px, calc(100vw - 24px));
+  max-width: min(780px, calc(100vw - 24px));
   padding: 9px 11px;
   display: flex;
   flex-direction: column;
@@ -351,13 +351,22 @@ body,
   color: #ffffff;
 }
 
-/* Top-right [F3] Telemetry & Drop-In Assets panel */
-.rt-telemetry {
+/* Top-right stacked Mission Tracker + [F3] Telemetry panel */
+.rt-top-right-stack {
   position: fixed;
   top: var(--hud-pad);
   right: var(--hud-pad);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.rt-telemetry {
   width: min(264px, calc(100vw - 24px));
-  max-height: calc(100vh - 80px);
+  max-height: calc(100vh - 140px);
   overflow-y: auto;
   padding: 10px 11px;
   display: flex;
@@ -615,4 +624,367 @@ body,
     font-size: 10px;
     padding: 4px 6px;
   }
+}
+
+/* Phase 5: Missions Button, Objective Tracker, Briefing & Debrief Modals */
+.rt-btn-missions {
+  border-color: rgba(56, 232, 255, 0.48);
+  background: rgba(12, 32, 48, 0.78);
+  color: #a5f3fc;
+}
+
+.rt-btn-missions:hover,
+.rt-btn-missions.is-active {
+  border-color: #38e8ff;
+  background: rgba(56, 232, 255, 0.22);
+  color: #e0faff;
+}
+
+.rt-btn-missions.is-mission-live {
+  border-color: #34d399;
+  background: linear-gradient(180deg, rgba(16, 185, 129, 0.28), rgba(6, 95, 70, 0.34));
+  color: #d1fae5;
+  box-shadow: 0 0 12px rgba(52, 211, 153, 0.32);
+}
+
+.rt-btn-danger {
+  border-color: rgba(248, 113, 113, 0.6);
+  background: rgba(127, 29, 29, 0.42);
+  color: #fecaca;
+}
+
+.rt-btn-danger:hover {
+  border-color: #f87171;
+  background: rgba(185, 28, 28, 0.55);
+  color: #fff;
+}
+
+.rt-btn-launch {
+  border-color: #34d399;
+  background: linear-gradient(180deg, rgba(16, 185, 129, 0.35), rgba(5, 150, 105, 0.42));
+  color: #ecfdf5;
+  padding: 6px 14px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.rt-btn-launch:hover {
+  border-color: #6ee7b7;
+  box-shadow: 0 0 14px rgba(52, 211, 153, 0.42);
+}
+
+.rt-mission-tracker {
+  width: min(278px, calc(100vw - 24px));
+  padding: 8px 10px;
+  border-left: 3px solid #38e8ff;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.rt-mission-tracker.is-rtb {
+  border-left-color: #34d399;
+}
+
+.rt-mission-tracker.is-hidden {
+  display: none;
+}
+
+.rt-tracker-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.rt-tracker-op {
+  color: #38e8ff;
+}
+
+.rt-mission-tracker.is-rtb .rt-tracker-op {
+  color: #34d399;
+}
+
+.rt-tracker-time {
+  color: #cbd5e1;
+}
+
+.rt-tracker-primary {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #f8fafc;
+  line-height: 1.3;
+}
+
+.rt-tracker-detail {
+  font-size: 9.5px;
+  color: var(--text-muted);
+}
+
+.rt-tracker-wing {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #67e8f9;
+  padding-top: 3px;
+  border-top: 1px solid rgba(142, 174, 206, 0.14);
+}
+
+.rt-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  background: rgba(3, 8, 14, 0.68);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  pointer-events: auto;
+}
+
+.rt-modal-backdrop.is-hidden {
+  display: none;
+}
+
+.rt-mission-modal {
+  width: min(820px, calc(100vw - 32px));
+  max-height: calc(100vh - 36px);
+  overflow-y: auto;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border-color: rgba(56, 232, 255, 0.35);
+}
+
+.rt-modal-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(142, 174, 206, 0.18);
+}
+
+.rt-modal-header-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.rt-modal-kicker {
+  font-size: 9.5px;
+  letter-spacing: 0.12em;
+  color: #38e8ff;
+  font-weight: 700;
+}
+
+.rt-modal-title {
+  margin: 2px 0 0;
+  font-size: 16px;
+  letter-spacing: 0.1em;
+  color: #f8fafc;
+}
+
+.rt-mission-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 680px) {
+  .rt-mission-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.rt-mission-card {
+  appearance: none;
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+  padding: 11px 12px;
+  border-radius: 7px;
+  border: 1px solid rgba(142, 174, 206, 0.24);
+  background: rgba(15, 24, 36, 0.8);
+  color: var(--text-main);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.rt-mission-card:hover {
+  border-color: rgba(56, 232, 255, 0.65);
+  background: rgba(20, 34, 50, 0.9);
+}
+
+.rt-mission-card.is-selected {
+  border-color: #34d399;
+  background: rgba(10, 36, 32, 0.82);
+  box-shadow: 0 0 14px rgba(52, 211, 153, 0.24), inset 0 0 10px rgba(52, 211, 153, 0.12);
+}
+
+.rt-mc-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.rt-mc-arch {
+  color: #38e8ff;
+}
+
+.rt-mc-env {
+  color: #fbbf24;
+  white-space: nowrap;
+}
+
+.rt-mc-code {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #ffffff;
+}
+
+.rt-mc-desc {
+  font-size: 10px;
+  line-height: 1.45;
+  color: #b4c6d9;
+}
+
+.rt-mc-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #e2e8f0;
+  padding-top: 4px;
+  border-top: 1px solid rgba(142, 174, 206, 0.12);
+}
+
+.rt-mc-wpn {
+  font-size: 9.5px;
+  color: #6ee7b7;
+  font-weight: 600;
+}
+
+.rt-modal-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(142, 174, 206, 0.18);
+}
+
+.rt-modal-note {
+  font-size: 9.5px;
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
+}
+
+.rt-debrief-modal {
+  width: min(460px, calc(100vw - 32px));
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  border-color: rgba(52, 211, 153, 0.45);
+}
+
+.rt-debrief-top {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.rt-debrief-grade {
+  width: 68px;
+  height: 68px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 38px;
+  font-weight: 800;
+  border: 2px solid #34d399;
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.14);
+  flex-shrink: 0;
+}
+
+.rt-debrief-grade.is-grade-s {
+  border-color: #fde047;
+  color: #fde047;
+  background: rgba(250, 204, 21, 0.16);
+  box-shadow: 0 0 18px rgba(250, 204, 21, 0.35);
+}
+
+.rt-debrief-grade.is-grade-a {
+  border-color: #34d399;
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.16);
+}
+
+.rt-debrief-grade.is-grade-b {
+  border-color: #38e8ff;
+  color: #38e8ff;
+  background: rgba(56, 232, 255, 0.16);
+}
+
+.rt-debrief-grade.is-grade-c {
+  border-color: #fb923c;
+  color: #fb923c;
+  background: rgba(251, 146, 60, 0.16);
+}
+
+.rt-debrief-arch {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.rt-debrief-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.rt-debrief-stat {
+  background: rgba(15, 24, 36, 0.78);
+  border: 1px solid rgba(142, 174, 206, 0.16);
+  border-radius: 6px;
+  padding: 6px 9px;
+  display: flex;
+  justify-content: space-between;
+  font-size: 10.5px;
+}
+
+.rt-debrief-stat span {
+  color: var(--text-muted);
+}
+
+.rt-debrief-stat strong {
+  color: #f8fafc;
+}
+
+.rt-debrief-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.is-hidden {
+  display: none !important;
 }

@@ -5,7 +5,7 @@ export interface HarpoonTrackRef {
   readonly slotIndex: number;
   readonly active: boolean;
   readonly friendly: boolean;
-  readonly kind: 'AIM-9X' | 'AIM-120' | 'HARPOON' | 'ENEMY' | 'SAM';
+  readonly kind: 'AIM-9X' | 'AIM-120' | 'HARPOON' | 'ENEMY' | 'SAM' | 'ALLIED_SAM';
   readonly pos: THREE.Vector3;
   readonly vel: THREE.Vector3;
   readonly dir: THREE.Vector3;
@@ -26,7 +26,7 @@ export interface EnemyFleetCallbacks {
   ) => void;
   onHarpoonIntercepted: (slotIndex: number, pos: THREE.Vector3) => void;
   onShipDamaged: (hitPos: THREE.Vector3, isMajor: boolean) => void;
-  onShipSunk: (pos: THREE.Vector3, shipName: string) => void;
+  onShipSunk: (pos: THREE.Vector3, shipName: string, shipClass: ShipClass) => void;
   onShipSecondaryBlast: (pos: THREE.Vector3) => void;
   onEmitSmoke: (
     pos: THREE.Vector3,
@@ -218,6 +218,8 @@ export class EnemyFleetManager {
 
   // Fleet state (default OFF in Free Flight; toggled via [N] or UI button)
   private fleetEnabled = false;
+  private autoRespawnConvoy = true;
+  private convoyOrbitRadius = CONVOY_ORBIT_RADIUS;
   private convoyAngleRad = -Math.PI * 0.5 + CONVOY_START_BEARING_RAD;
   private aliveCount = 0;
   private shipsSunkCount = 0;
@@ -474,16 +476,24 @@ export class EnemyFleetManager {
     }
   }
 
-  public toggleFleet(carrierPos: THREE.Vector3, playerPos?: THREE.Vector3): boolean {
-    if (!this.fleetEnabled) {
-      this.fleetEnabled = true;
-      this.convoyRespawnTimer = 0;
-      this.clearThreatLocks();
-      this.spawnConvoy(carrierPos, playerPos);
-      return true;
-    }
+  public startMissionConvoy(
+    carrierPos: THREE.Vector3,
+    bearingDeg: number,
+    distanceM: number
+  ): void {
+    this.fleetEnabled = true;
+    this.autoRespawnConvoy = false;
+    this.convoyRespawnTimer = 0;
+    this.convoyOrbitRadius = distanceM;
+    this.clearThreatLocks();
+    const fixedAngleRad = (bearingDeg - 90) * DEG_TO_RAD;
+    this.spawnConvoy(carrierPos, undefined, fixedAngleRad);
+  }
 
+  public stopFleetSilent(): void {
     this.fleetEnabled = false;
+    this.autoRespawnConvoy = true;
+    this.convoyOrbitRadius = CONVOY_ORBIT_RADIUS;
     this.convoyRespawnTimer = 0;
     this.clearThreatLocks();
     for (let i = 0; i < this.ships.length; i++) {
@@ -503,6 +513,20 @@ export class EnemyFleetManager {
     this.aliveCount = 0;
     this.navPoints.visible = false;
     (this.navGeo.attributes['aAlpha'] as THREE.BufferAttribute).needsUpdate = true;
+  }
+
+  public toggleFleet(carrierPos: THREE.Vector3, playerPos?: THREE.Vector3): boolean {
+    if (!this.fleetEnabled) {
+      this.fleetEnabled = true;
+      this.autoRespawnConvoy = true;
+      this.convoyOrbitRadius = CONVOY_ORBIT_RADIUS;
+      this.convoyRespawnTimer = 0;
+      this.clearThreatLocks();
+      this.spawnConvoy(carrierPos, playerPos);
+      return true;
+    }
+
+    this.stopFleetSilent();
     return false;
   }
 
@@ -517,8 +541,8 @@ export class EnemyFleetManager {
 
     for (let i = 0; i < 36; i++) {
       const ang = defaultAngle + (i * Math.PI * 2) / 36;
-      const cx = carrierPos.x + Math.cos(ang) * CONVOY_ORBIT_RADIUS;
-      const cz = carrierPos.z + Math.sin(ang) * CONVOY_ORBIT_RADIUS;
+      const cx = carrierPos.x + Math.cos(ang) * this.convoyOrbitRadius;
+      const cz = carrierPos.z + Math.sin(ang) * this.convoyOrbitRadius;
       const dPlayer = Math.hypot(cx - playerPos.x, cz - playerPos.z);
 
       if (dPlayer >= 16000 && dPlayer <= 21000) {
@@ -540,10 +564,17 @@ export class EnemyFleetManager {
     return bestIdealScore < Infinity ? bestIdealAngle : bestFallbackAngle;
   }
 
-  public spawnConvoy(carrierPos: THREE.Vector3, playerPos?: THREE.Vector3): void {
-    this.convoyAngleRad = this.pickSafeConvoyAngle(carrierPos, playerPos);
-    const cx = carrierPos.x + Math.cos(this.convoyAngleRad) * CONVOY_ORBIT_RADIUS;
-    const cz = carrierPos.z + Math.sin(this.convoyAngleRad) * CONVOY_ORBIT_RADIUS;
+  public spawnConvoy(
+    carrierPos: THREE.Vector3,
+    playerPos?: THREE.Vector3,
+    fixedAngleRad?: number
+  ): void {
+    this.convoyAngleRad =
+      fixedAngleRad !== undefined
+        ? fixedAngleRad
+        : this.pickSafeConvoyAngle(carrierPos, playerPos);
+    const cx = carrierPos.x + Math.cos(this.convoyAngleRad) * this.convoyOrbitRadius;
+    const cz = carrierPos.z + Math.sin(this.convoyAngleRad) * this.convoyOrbitRadius;
 
     // Tangent direction around CVN-76 (counter-clockwise / heading roughly WNW-W-SW)
     const tangX = -Math.sin(this.convoyAngleRad);
@@ -750,9 +781,9 @@ export class EnemyFleetManager {
       s.sinkPitchTargetRad = (Math.random() < 0.5 ? 1 : -1) * (6 + Math.random() * 6) * DEG_TO_RAD;
       this.shipsSunkCount += 1;
       this.recountAlive();
-      this.callbacks.onShipSunk(s.pos, s.name);
+      this.callbacks.onShipSunk(s.pos, s.name, s.shipClass);
 
-      if (this.aliveCount === 0 && this.fleetEnabled) {
+      if (this.aliveCount === 0 && this.fleetEnabled && this.autoRespawnConvoy) {
         this.convoyRespawnTimer = CONVOY_RESPAWN_DELAY_S;
       }
       return true;
@@ -800,10 +831,10 @@ export class EnemyFleetManager {
     }
 
     // Advance formation orbit smoothly at ~16 kts around CVN-76
-    const angSpeed = CONVOY_SPEED_MPS / CONVOY_ORBIT_RADIUS;
+    const angSpeed = CONVOY_SPEED_MPS / this.convoyOrbitRadius;
     this.convoyAngleRad += angSpeed * dt;
-    const cx = carrierPos.x + Math.cos(this.convoyAngleRad) * CONVOY_ORBIT_RADIUS;
-    const cz = carrierPos.z + Math.sin(this.convoyAngleRad) * CONVOY_ORBIT_RADIUS;
+    const cx = carrierPos.x + Math.cos(this.convoyAngleRad) * this.convoyOrbitRadius;
+    const cz = carrierPos.z + Math.sin(this.convoyAngleRad) * this.convoyOrbitRadius;
     const tangX = -Math.sin(this.convoyAngleRad);
     const tangZ = Math.cos(this.convoyAngleRad);
     const rightX = -tangZ;

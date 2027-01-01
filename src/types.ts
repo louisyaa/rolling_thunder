@@ -6,7 +6,7 @@ export type CameraMode = 'COCKPIT' | 'CHASE' | 'ORBIT' | 'TOWER' | 'TGP';
 
 export type TgpZoomIndex = 0 | 1 | 2 | 3;
 export type TgpFlirMode = 'WHOT' | 'BHOT';
-export type TgpTrackMode = 'POINT' | 'AREA' | 'SNOWPLOW';
+export type TgpTrackMode = 'POINT' | 'FREE_SLEW' | 'AREA' | 'SNOWPLOW';
 
 export interface TgpHudState {
   zoomIndex: TgpZoomIndex;
@@ -220,9 +220,104 @@ export interface CombatHudSnapshot {
   nearestThreatKind: EnemyMissileKind | null;
   playerBreakingHard: boolean;
   rwrLockedByEnemy: boolean;
+  lockFeedbackText: string | null;
+  lockFeedbackTimer: number;
+  lockFeedbackKind: 'LOCK' | 'DROP' | 'NONE';
   bandits: readonly RadarBanditBlip[];
   ships: readonly RadarShipBlip[];
   missiles: readonly RadarMissileBlip[];
+}
+
+export type WingmanOrder = 'FORM_UP' | 'ENGAGE';
+
+export interface AlliedContactBlip {
+  id: 'DDG' | 'VIPER2';
+  label: string;
+  kind: 'SHIP' | 'AIRCRAFT';
+  active: boolean;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  headingDeg: number;
+  altitudeFt: number;
+}
+
+export interface AlliedHudSnapshot {
+  ddgActive: boolean;
+  ddgEngaging: boolean;
+  wingmanActive: boolean;
+  wingmanOrder: WingmanOrder;
+  wingmanTargetBanditId: number | null;
+  radioText: string | null;
+  radioTimer: number;
+  contacts: readonly AlliedContactBlip[];
+}
+
+export type MissionArchetype =
+  | 'FLEET_STRIKE'
+  | 'CAP_SUPERIORITY'
+  | 'COMBINED_ARMS'
+  | 'NIGHT_STORM_STRIKE';
+
+export type MissionStatus = 'INACTIVE' | 'ACTIVE' | 'RTB' | 'DEBRIEF';
+
+export type MissionGrade = 'S' | 'A' | 'B' | 'C';
+
+export interface GeneratedMission {
+  id: number;
+  codeName: string;
+  archetype: MissionArchetype;
+  archetypeLabel: string;
+  briefingText: string;
+  weather: WeatherPreset;
+  seaState: SeaState;
+  convoyBearingDeg: number;
+  convoyDistanceKm: number;
+  hasFleet: boolean;
+  hvtOnly: boolean;
+  totalTargetShips: number;
+  banditWaves: number;
+  wave1Count: number;
+  wave2Count: number;
+  totalTargetBandits: number;
+  recommendedWeapons: string;
+}
+
+export interface MissionDebrief {
+  codeName: string;
+  archetypeLabel: string;
+  elapsedSeconds: number;
+  shipsDestroyed: number;
+  banditsDestroyed: number;
+  totalTargetsDestroyed: number;
+  damageTakenPct: number;
+  trappedWire: number;
+  rearmsCount: number;
+  grade: MissionGrade;
+}
+
+export interface MissionSnapshot {
+  status: MissionStatus;
+  activeMission: GeneratedMission | null;
+  previewMissions: readonly GeneratedMission[];
+  selectedArchetype: MissionArchetype;
+  elapsedSeconds: number;
+  shipsRemaining: number;
+  shipsDestroyed: number;
+  ddgSunk: boolean;
+  cargoSunkCount: number;
+  banditsRemaining: number;
+  banditsDestroyed: number;
+  currentWave: number;
+  totalWaves: number;
+  objectivesComplete: boolean;
+  objectivePrimaryLine: string;
+  objectiveDetailLine: string;
+  damageTakenPct: number;
+  debrief: MissionDebrief | null;
 }
 
 export type DropInAssetKey =
@@ -275,6 +370,8 @@ export interface TelemetrySnapshot {
     zoomLabel: string;
     flirMode: TgpFlirMode;
   };
+  mission?: MissionSnapshot;
+  wingmanOrder?: WingmanOrder;
 }
 
 export const STORAGE_KEYS = {

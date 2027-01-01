@@ -3,6 +3,8 @@ import type {
   AssetStatus,
   CameraMode,
   DropInAssetKey,
+  GeneratedMission,
+  MissionArchetype,
   SeaState,
   TelemetrySnapshot,
   WeatherPreset,
@@ -33,9 +35,17 @@ const DROP_IN_ASSETS: { key: DropInAssetKey; folder: string }[] = [
   { key: 'thunder.mp3', folder: 'audio/' },
 ];
 
+function formatMissionTime(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
 /**
  * Responsive naval tactical HUD with 12px safe viewport margins,
- * weather/sea/camera/audio controls, and the [F3] Telemetry & Drop-In Assets panel.
+ * weather/sea/camera/audio controls, Mission Briefing & Debrief modals,
+ * live Objective Tracker, and the [F3] Telemetry & Drop-In Assets panel.
  */
 export class Overlay {
   private readonly root: HTMLElement;
@@ -54,10 +64,36 @@ export class Overlay {
   private audioButton!: HTMLButtonElement;
   private banditsButton!: HTMLButtonElement;
   private fleetButton!: HTMLButtonElement;
+  private missionsButton!: HTMLButtonElement;
   private f3ToggleButton!: HTMLButtonElement;
   private telemetryPanel!: HTMLElement;
   private tgpZoomBtn!: HTMLButtonElement;
   private tgpFlirBtn!: HTMLButtonElement;
+
+  // Phase 5 Mission Tracker, Briefing Modal & Debrief Card
+  private missionTracker!: HTMLElement;
+  private trackerOpEl!: HTMLElement;
+  private trackerTimeEl!: HTMLElement;
+  private trackerPrimaryEl!: HTMLElement;
+  private trackerDetailEl!: HTMLElement;
+  private trackerWingmanEl!: HTMLElement;
+
+  private missionModal!: HTMLElement;
+  private missionGrid!: HTMLElement;
+  private missionAbortBtn!: HTMLButtonElement;
+  private missionBriefingOpen = false;
+  private lastPreviewSignature = '';
+
+  private debriefModal!: HTMLElement;
+  private debriefGradeEl!: HTMLElement;
+  private debriefOpEl!: HTMLElement;
+  private debriefArchEl!: HTMLElement;
+  private debriefTimeEl!: HTMLElement;
+  private debriefWireEl!: HTMLElement;
+  private debriefKillsEl!: HTMLElement;
+  private debriefDmgEl!: HTMLElement;
+  private debriefRearmsEl!: HTMLElement;
+  private debriefDismissed = false;
 
   private fpsEl!: HTMLElement;
   private frameEl!: HTMLElement;
@@ -216,6 +252,17 @@ export class Overlay {
     });
     seaGroup.appendChild(this.fleetButton);
 
+    this.missionsButton = document.createElement('button');
+    this.missionsButton.type = 'button';
+    this.missionsButton.className = 'rt-btn rt-btn-missions';
+    this.missionsButton.textContent = '[J] MISSIONS';
+    this.missionsButton.title = 'Open Procedural Mission Generator & Briefing ([J])';
+    this.missionsButton.addEventListener('click', () => {
+      this.missionsButton.blur();
+      this.toggleMissionBriefing();
+    });
+    seaGroup.appendChild(this.missionsButton);
+
     this.f3ToggleButton = document.createElement('button');
     this.f3ToggleButton.type = 'button';
     this.f3ToggleButton.className = 'rt-btn rt-btn-f3';
@@ -371,11 +418,177 @@ export class Overlay {
 
     bottomLeft.appendChild(camGroup);
 
+    // Top-right stacked Mission Objective Tracker + [F3] Telemetry panel
+    const topRightStack = document.createElement('div');
+    topRightStack.className = 'rt-top-right-stack';
+
+    const tracker = document.createElement('aside');
+    tracker.className = 'rt-panel rt-mission-tracker is-hidden';
+    tracker.innerHTML = `
+      <div class="rt-tracker-head">
+        <span class="rt-tracker-op" data-tr="op">OP IRON TIDE</span>
+        <span class="rt-tracker-time" data-tr="time">00:00</span>
+      </div>
+      <div class="rt-tracker-primary" data-tr="primary">SINK HOSTILE CONVOY</div>
+      <div class="rt-tracker-detail" data-tr="detail">BRG 000° · 18.0 KM</div>
+      <div class="rt-tracker-wing" data-tr="wing">[Y] VIPER 2: FORM UP</div>
+    `;
+    this.missionTracker = tracker;
+    this.trackerOpEl = tracker.querySelector('[data-tr="op"]') as HTMLElement;
+    this.trackerTimeEl = tracker.querySelector('[data-tr="time"]') as HTMLElement;
+    this.trackerPrimaryEl = tracker.querySelector('[data-tr="primary"]') as HTMLElement;
+    this.trackerDetailEl = tracker.querySelector('[data-tr="detail"]') as HTMLElement;
+    this.trackerWingmanEl = tracker.querySelector('[data-tr="wing"]') as HTMLElement;
+
+    topRightStack.appendChild(tracker);
+    topRightStack.appendChild(telemetry);
+
+    // Procedural Mission Briefing Modal ([J])
+    const mModal = document.createElement('div');
+    mModal.className = 'rt-modal-backdrop is-hidden';
+    mModal.innerHTML = `
+      <section class="rt-panel rt-mission-modal" role="dialog" aria-label="Mission Briefing">
+        <header class="rt-modal-header">
+          <div>
+            <div class="rt-modal-kicker">CARRIER AIR WING 5 // USS RONALD REAGAN (CVN-76)</div>
+            <h2 class="rt-modal-title">PROCEDURAL MISSION GENERATOR</h2>
+          </div>
+          <div class="rt-modal-header-actions">
+            <button type="button" class="rt-btn" data-mb="regen">GENERATE NEW</button>
+            <button type="button" class="rt-btn rt-btn-danger is-hidden" data-mb="abort">FREE FLIGHT</button>
+            <button type="button" class="rt-btn" data-mb="close">&times; [ESC]</button>
+          </div>
+        </header>
+        <div class="rt-mission-grid" data-mb="grid"></div>
+        <footer class="rt-modal-footer">
+          <div class="rt-modal-note">FINITE LOADOUT: 578 VULCAN &middot; 4&times; AIM-9X &middot; 4&times; AIM-120 &middot; 4&times; HARPOON &middot; 8&times; MK-83 &middot; 96 FLARES (16 BURSTS)</div>
+          <button type="button" class="rt-btn rt-btn-launch" data-mb="launch">LAUNCH MISSION</button>
+        </footer>
+      </section>
+    `;
+    this.missionModal = mModal;
+    this.missionGrid = mModal.querySelector('[data-mb="grid"]') as HTMLElement;
+    this.missionAbortBtn = mModal.querySelector('[data-mb="abort"]') as HTMLButtonElement;
+    (mModal.querySelector('[data-mb="regen"]') as HTMLButtonElement).addEventListener('click', () => {
+      this.engine.generateNewMissions();
+    });
+    this.missionAbortBtn.addEventListener('click', () => {
+      this.closeMissionBriefing();
+      this.debriefDismissed = true;
+      this.engine.returnToFreeFlight();
+    });
+    (mModal.querySelector('[data-mb="close"]') as HTMLButtonElement).addEventListener('click', () => {
+      this.closeMissionBriefing();
+    });
+    (mModal.querySelector('[data-mb="launch"]') as HTMLButtonElement).addEventListener('click', () => {
+      this.closeMissionBriefing();
+      this.debriefDismissed = false;
+      this.engine.launchMission();
+    });
+    mModal.addEventListener('click', (e) => {
+      if (e.target === mModal) this.closeMissionBriefing();
+    });
+
+    // Mission Debrief Card (shown on RTB wire trap after objectives complete)
+    const dModal = document.createElement('div');
+    dModal.className = 'rt-modal-backdrop is-hidden';
+    dModal.innerHTML = `
+      <section class="rt-panel rt-debrief-modal" role="dialog" aria-label="Mission Debrief">
+        <div class="rt-debrief-top">
+          <div class="rt-debrief-grade" data-db="grade">S</div>
+          <div class="rt-debrief-meta">
+            <div class="rt-modal-kicker">MISSION DEBRIEF // SORTIE COMPLETE</div>
+            <h2 class="rt-modal-title" data-db="op">OP IRON TIDE</h2>
+            <div class="rt-debrief-arch" data-db="arch">FLEET STRIKE</div>
+          </div>
+        </div>
+        <div class="rt-debrief-stats">
+          <div class="rt-debrief-stat"><span>ELAPSED</span><strong data-db="time">00:00</strong></div>
+          <div class="rt-debrief-stat"><span>WIRE TRAP</span><strong data-db="wire">3-WIRE</strong></div>
+          <div class="rt-debrief-stat"><span>TARGETS</span><strong data-db="kills">0</strong></div>
+          <div class="rt-debrief-stat"><span>DAMAGE</span><strong data-db="dmg">0%</strong></div>
+          <div class="rt-debrief-stat"><span>REARMS</span><strong data-db="rearms">0</strong></div>
+        </div>
+        <div class="rt-debrief-actions">
+          <button type="button" class="rt-btn rt-btn-launch" data-db="next">NEXT MISSION</button>
+          <button type="button" class="rt-btn" data-db="free">FREE FLIGHT</button>
+        </div>
+      </section>
+    `;
+    this.debriefModal = dModal;
+    this.debriefGradeEl = dModal.querySelector('[data-db="grade"]') as HTMLElement;
+    this.debriefOpEl = dModal.querySelector('[data-db="op"]') as HTMLElement;
+    this.debriefArchEl = dModal.querySelector('[data-db="arch"]') as HTMLElement;
+    this.debriefTimeEl = dModal.querySelector('[data-db="time"]') as HTMLElement;
+    this.debriefWireEl = dModal.querySelector('[data-db="wire"]') as HTMLElement;
+    this.debriefKillsEl = dModal.querySelector('[data-db="kills"]') as HTMLElement;
+    this.debriefDmgEl = dModal.querySelector('[data-db="dmg"]') as HTMLElement;
+    this.debriefRearmsEl = dModal.querySelector('[data-db="rearms"]') as HTMLElement;
+    (dModal.querySelector('[data-db="next"]') as HTMLButtonElement).addEventListener('click', () => {
+      this.debriefDismissed = false;
+      this.engine.launchNextMission();
+    });
+    (dModal.querySelector('[data-db="free"]') as HTMLButtonElement).addEventListener('click', () => {
+      this.debriefDismissed = true;
+      this.engine.returnToFreeFlight();
+    });
+
     hud.appendChild(topLeft);
     hud.appendChild(this.menuCollapsedPill);
-    hud.appendChild(telemetry);
+    hud.appendChild(topRightStack);
     hud.appendChild(bottomLeft);
+    hud.appendChild(mModal);
+    hud.appendChild(dModal);
     this.root.appendChild(hud);
+  }
+
+  private toggleMissionBriefing(): void {
+    this.missionBriefingOpen = !this.missionBriefingOpen;
+    this.missionModal.classList.toggle('is-hidden', !this.missionBriefingOpen);
+    this.missionsButton.classList.toggle('is-active', this.missionBriefingOpen);
+  }
+
+  private closeMissionBriefing(): void {
+    this.missionBriefingOpen = false;
+    this.missionModal.classList.add('is-hidden');
+    this.missionsButton.classList.remove('is-active');
+  }
+
+  private renderMissionCards(
+    missions: readonly GeneratedMission[],
+    selectedArchetype: MissionArchetype
+  ): void {
+    this.missionGrid.innerHTML = '';
+    for (const m of missions) {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = `rt-mission-card${m.archetype === selectedArchetype ? ' is-selected' : ''}`;
+      const threatLine =
+        m.hasFleet && m.banditWaves > 0
+          ? `4 Ships + ${m.wave1Count} Bandits`
+          : m.hasFleet
+            ? m.hvtOnly
+              ? 'HVT: DDG + 2× Cargo'
+              : 'DDG + FFG + 2× Cargo'
+            : `${m.banditWaves} Waves (${m.totalTargetBandits} Bandits)`;
+      card.innerHTML = `
+        <div class="rt-mc-top">
+          <span class="rt-mc-arch">${m.archetypeLabel}</span>
+          <span class="rt-mc-env">${m.weather} · ${m.seaState}</span>
+        </div>
+        <div class="rt-mc-code">${m.codeName}</div>
+        <div class="rt-mc-desc">${m.briefingText}</div>
+        <div class="rt-mc-meta">
+          <span>${threatLine}</span>
+          <span>${m.hasFleet ? `BRG ${String(m.convoyBearingDeg).padStart(3, '0')}° · ${m.convoyDistanceKm.toFixed(1)} KM` : 'CVN-76 AIRSPACE'}</span>
+        </div>
+        <div class="rt-mc-wpn">${m.recommendedWeapons}</div>
+      `;
+      card.addEventListener('click', () => {
+        this.engine.selectMissionArchetype(m.archetype);
+      });
+      this.missionGrid.appendChild(card);
+    }
   }
 
   private toggleTelemetry(): void {
@@ -423,10 +636,13 @@ export class Overlay {
       this.audioButton.classList.add('rt-btn-audio-on');
     }
 
+    const mission = snap.mission;
+    const missionActive = mission?.status === 'ACTIVE' || mission?.status === 'RTB';
     const banditsOn = Boolean(snap.combat?.combatEnabled);
     const fleetOn = Boolean(snap.combat?.fleetEnabled);
-    this.phaseEl.textContent =
-      banditsOn && fleetOn
+    this.phaseEl.textContent = missionActive && mission?.activeMission
+      ? `CVN-76 // ${mission.activeMission.codeName}`
+      : banditsOn && fleetOn
         ? 'CVN-76 // AIR + SEA OPS'
         : banditsOn
           ? 'CVN-76 // COMBAT OPS'
@@ -443,7 +659,7 @@ export class Overlay {
     if (banditsOn) {
       this.banditsButton.textContent = '[K] BANDITS: ON';
       this.banditsButton.title =
-        'Combat Mode Active (∞ Ammo) — Click or press [K] for Free Flight';
+        'Combat Mode Active (∞ Ammo in Free Flight) — Click or press [K] for Free Flight';
       this.banditsButton.classList.add('rt-btn-bandits-on');
     } else {
       this.banditsButton.textContent = '[K] BANDITS: OFF';
@@ -463,6 +679,47 @@ export class Overlay {
       this.fleetButton.title =
         'Sea Lanes Clear — Click or press [N] to spawn Enemy Naval Flotilla';
       this.fleetButton.classList.add('rt-btn-fleet-off');
+    }
+
+    // Mission button & top-right Objective Tracker
+    this.missionsButton.classList.toggle('is-mission-live', missionActive);
+    this.missionAbortBtn.classList.toggle('is-hidden', !missionActive);
+    if (mission) {
+      const sig = `${mission.selectedArchetype}|${mission.previewMissions.map((m) => m.id).join(',')}`;
+      if (sig !== this.lastPreviewSignature) {
+        this.lastPreviewSignature = sig;
+        this.renderMissionCards(mission.previewMissions, mission.selectedArchetype);
+      }
+
+      if (missionActive && mission.activeMission) {
+        this.missionTracker.classList.remove('is-hidden');
+        this.missionTracker.classList.toggle('is-rtb', mission.status === 'RTB');
+        this.trackerOpEl.textContent = mission.activeMission.codeName;
+        this.trackerTimeEl.textContent = formatMissionTime(mission.elapsedSeconds);
+        this.trackerPrimaryEl.textContent = mission.objectivePrimaryLine;
+        this.trackerDetailEl.textContent = mission.objectiveDetailLine;
+        this.trackerWingmanEl.textContent =
+          snap.wingmanOrder === 'ENGAGE'
+            ? '[Y] VIPER 2: ENGAGING'
+            : '[Y] VIPER 2: FORM UP';
+      } else {
+        this.missionTracker.classList.add('is-hidden');
+      }
+
+      const showDebrief = mission.status === 'DEBRIEF' && Boolean(mission.debrief) && !this.debriefDismissed;
+      this.debriefModal.classList.toggle('is-hidden', !showDebrief);
+      if (showDebrief && mission.debrief) {
+        const db = mission.debrief;
+        this.debriefGradeEl.textContent = db.grade;
+        this.debriefGradeEl.className = `rt-debrief-grade is-grade-${db.grade.toLowerCase()}`;
+        this.debriefOpEl.textContent = db.codeName;
+        this.debriefArchEl.textContent = db.archetypeLabel;
+        this.debriefTimeEl.textContent = formatMissionTime(db.elapsedSeconds);
+        this.debriefWireEl.textContent = `${db.trappedWire}-WIRE`;
+        this.debriefKillsEl.textContent = `${db.totalTargetsDestroyed} (${db.shipsDestroyed}S / ${db.banditsDestroyed}A)`;
+        this.debriefDmgEl.textContent = `${db.damageTakenPct}%`;
+        this.debriefRearmsEl.textContent = String(db.rearmsCount);
+      }
     }
 
     this.f3ToggleButton.classList.toggle('is-active', this.telemetryVisible);
@@ -518,8 +775,8 @@ export class Overlay {
       }
     }
 
-    // Flip Jet indicator
-    this.flipJetBtn.textContent = `[J] Flip Jet ${snap.jetFlipped ? '180°' : '0°'}`;
+    // Flip Jet indicator (debug toggle inside [F3] Telemetry — [J] reassigned to Missions)
+    this.flipJetBtn.textContent = `Flip Jet ${snap.jetFlipped ? '180°' : '0°'}`;
     this.flipJetBtn.classList.toggle('is-active', snap.jetFlipped);
   }
 
@@ -547,6 +804,16 @@ export class Overlay {
     }
 
     switch (event.key.toLowerCase()) {
+      case 'escape':
+        if (this.missionBriefingOpen) {
+          event.preventDefault();
+          this.closeMissionBriefing();
+        } else if (!this.debriefModal.classList.contains('is-hidden')) {
+          event.preventDefault();
+          this.debriefDismissed = true;
+          this.debriefModal.classList.add('is-hidden');
+        }
+        break;
       case '1':
         this.engine.setCameraMode('COCKPIT');
         break;
@@ -562,6 +829,21 @@ export class Overlay {
       case '5':
         this.engine.setCameraMode('TGP');
         break;
+      case 'v':
+        event.preventDefault();
+        this.engine.cycleQuickCamera();
+        break;
+      case 'p':
+        this.engine.togglePointerLock();
+        break;
+      case 'y':
+        event.preventDefault();
+        this.engine.cycleWingmanOrder();
+        break;
+      case 'j':
+        event.preventDefault();
+        this.toggleMissionBriefing();
+        break;
       case 'z':
         if (this.engine.getCameraMode() === 'TGP') {
           event.preventDefault();
@@ -576,12 +858,6 @@ export class Overlay {
         break;
       case '0':
         this.engine.recenterFreeLook();
-        break;
-      case 'v':
-        this.engine.togglePointerLock();
-        break;
-      case 'j':
-        this.engine.toggleFlipJet();
         break;
       case 'm':
         this.engine.toggleAudioMute();

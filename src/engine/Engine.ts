@@ -4,11 +4,13 @@ import { AssetRegistry } from '../assets/AssetProbe';
 import { AudioCore } from '../audio/AudioCore';
 import { JetAudio } from '../audio/JetAudio';
 import { StormAudio } from '../audio/StormAudio';
+import { AlliedForcesManager } from '../combat/AlliedForcesManager';
 import { EnemyFleetManager } from '../combat/EnemyFleetManager';
 import { EnemyManager } from '../combat/EnemyManager';
 import { WeaponsSystem } from '../combat/WeaponsSystem';
 import { Cockpit } from '../flight/Cockpit';
 import { FlightPhysics } from '../flight/FlightPhysics';
+import { MissionManager } from '../missions/MissionManager';
 import { Atmosphere } from '../scene/Atmosphere';
 import { Carrier } from '../scene/Carrier';
 import { DeckCrew } from '../scene/DeckCrew';
@@ -17,12 +19,15 @@ import { Ocean } from '../scene/Ocean';
 import type {
   CameraMode,
   DestructionReason,
+  MissionArchetype,
+  MissionSnapshot,
   SeaState,
   TelemetrySnapshot,
   TgpFlirMode,
   TgpHudState,
   TgpZoomIndex,
   WeatherPreset,
+  WingmanOrder,
 } from '../types';
 import { FlightHud, type FreeLookHudContext } from '../ui/FlightHud';
 
@@ -72,7 +77,10 @@ export class Engine {
   private readonly flightHud: FlightHud;
   private readonly enemyManager: EnemyManager;
   private readonly enemyFleetManager: EnemyFleetManager;
+  private readonly alliedForces: AlliedForcesManager;
+  private readonly missionManager: MissionManager;
   private readonly weaponsSystem: WeaponsSystem;
+  private launchingMission = false;
 
   private readonly unsubRegistry: () => void;
   private readonly unsubStormAudio: () => void;
@@ -258,17 +266,28 @@ export class Engine {
       onMechanicalToggle: (kind) => {
         this.jetAudio.playMechanicalClunk(kind);
       },
-      onWireTrap: () => {
+      onWireTrap: (wireNumber) => {
         this.jetAudio.playWireTrap();
         this.hornetFleet.setEngineFire(false);
         this.weaponsSystem.replenishAll();
         this.weaponsSystem.syncPlayerHealth(100, false);
+        const mResult = this.missionManager.handleWireTrap(wireNumber);
+        if (mResult === 'REARMED') {
+          this.weaponsSystem.setNavalNotice(
+            'REARM & REPAIR COMPLETE — LAUNCH TO CONTINUE',
+            'SUCCESS',
+            3.6
+          );
+        }
         this.emitTelemetryNow();
       },
       onCrash: (reason) => {
         this.triggerPlayerDestruction(reason, this.flightPhysics.position);
       },
       onReset: () => {
+        if (!this.launchingMission && this.missionManager.isMissionActive()) {
+          this.missionManager.recordAirframeLoss();
+        }
         this.playerDestroyed = false;
         this.hornetFleet.playerGroup.visible = true;
         this.hornetFleet.setEngineFire(false);
@@ -276,6 +295,7 @@ export class Engine {
         this.weaponsSystem.resetOnCat1();
         this.enemyManager.clearThreatLocks();
         this.enemyFleetManager.clearThreatLocks();
+        this.alliedForces.resetForSortie(this.tmpCarrierPos);
         this.chaseInitialized = false;
         this.hasPrevPlayerPos = false;
         this.prevChaseAheadOfMachCone = false;
@@ -305,6 +325,7 @@ export class Engine {
       onBanditDestroyed: (pos) => {
         this.weaponsSystem.spawnExplosion(pos, 1.0);
         this.jetAudio.playExplosion(pos, this.camera.position, 1.0);
+        this.missionManager.recordBanditDestroyed();
       },
       onEmitSmoke: (pos, vel, dark) => {
         this.weaponsSystem.emitSmokePuff(pos, vel, dark);
@@ -326,9 +347,10 @@ export class Engine {
       onShipDamaged: (hitPos) => {
         this.weaponsSystem.spawnHitSparks(hitPos, this.tmpCarrierPos);
       },
-      onShipSunk: (pos, shipName) => {
+      onShipSunk: (pos, shipName, shipClass) => {
         this.weaponsSystem.spawnShipSinkingBlast(pos, shipName);
         this.jetAudio.playNavalExplosion(pos, this.camera.position, 1.5, true);
+        this.missionManager.recordShipSunk(shipClass);
       },
       onShipSecondaryBlast: (pos) => {
         this.weaponsSystem.spawnExplosion(pos, 1.15);
@@ -343,6 +365,21 @@ export class Engine {
     });
     this.scene.add(this.enemyFleetManager.group);
     this.scene.add(this.enemyFleetManager.vfxGroup);
+
+    // Phase 5 Allied Carrier Strike Group (USS BARRY DDG-52) & AI Wingman (VIPER 2)
+    this.alliedForces = new AlliedForcesManager({
+      onFireAlliedMissile: (origin, vel, dir, targetBanditId, kind) => {
+        this.weaponsSystem.spawnAlliedMissile(origin, vel, dir, targetBanditId, kind);
+      },
+      onFireAlliedTracer: (origin, dir, shooterVel, speedMps, damage) => {
+        this.weaponsSystem.spawnAlliedTracer(origin, dir, shooterVel, speedMps, damage);
+      },
+    });
+    this.scene.add(this.alliedForces.group);
+    this.scene.add(this.alliedForces.vfxGroup);
+
+    // Phase 5 Procedural Mission Generator & Tracker
+    this.missionManager = new MissionManager();
 
     this.weaponsSystem = new WeaponsSystem({
       onGunShake: (amt) => {
@@ -368,6 +405,7 @@ export class Engine {
       onPlayerMissileHit: (damage, impactPos) => {
         const outcome = this.flightPhysics.applyMissileHit(damage);
         if (outcome === 'DAMAGED') {
+          this.missionManager.recordDamage(damage);
           const hp = this.flightPhysics.getPlayerHealth();
           const onFire = this.flightPhysics.isEngineOnFire();
           this.weaponsSystem.syncPlayerHealth(hp, onFire, 0.85);
@@ -377,14 +415,17 @@ export class Engine {
           this.jetAudio.playMasterCautionChime();
           this.emitTelemetryNow();
         } else if (outcome === 'DESTROYED') {
+          this.missionManager.recordDamage(damage);
           this.triggerPlayerDestruction('MISSILE', impactPos);
         }
       },
       onPlayerGunHit: (damage, impactPos) => {
         const outcome = this.flightPhysics.applyGunHit(damage);
         if (outcome === 'DESTROYED') {
+          this.missionManager.recordDamage(damage);
           this.triggerPlayerDestruction('GUNFIRE', impactPos);
         } else if (outcome === 'IGNITED') {
+          this.missionManager.recordDamage(damage);
           const hp = this.flightPhysics.getPlayerHealth();
           const onFire = this.flightPhysics.isEngineOnFire();
           this.weaponsSystem.syncPlayerHealth(hp, onFire, 0.85);
@@ -394,6 +435,7 @@ export class Engine {
           this.jetAudio.playMasterCautionChime();
           this.emitTelemetryNow();
         } else if (outcome === 'DAMAGED') {
+          this.missionManager.recordDamage(damage);
           const hp = this.flightPhysics.getPlayerHealth();
           const onFire = this.flightPhysics.isEngineOnFire();
           this.weaponsSystem.syncPlayerHealth(hp, onFire, 0.32);
@@ -414,16 +456,28 @@ export class Engine {
       onToggleFleet: () => {
         this.toggleFleet();
       },
+      onTargetLocked: () => {
+        if (this.cameraMode === 'TGP') {
+          this.tgpManualSlew = false;
+        }
+      },
+      onTargetUnlocked: () => {
+        if (this.cameraMode === 'TGP') {
+          // Hold current gimbal yaw/elevation smoothly — never snap or jerk away!
+          this.tgpManualSlew = true;
+        }
+      },
     });
     this.scene.add(this.weaponsSystem.group);
 
     this.cockpit = new Cockpit();
     this.scene.add(this.cockpit.group);
 
-    // Exclude heavy combat VFX, naval wake/fire VFX, rain curtains, 3D cockpit & deck steam from the 256px Water reflection pass
+    // Exclude heavy combat VFX, naval wake/fire VFX, allied wake/AB VFX, rain curtains, 3D cockpit & deck steam from the 256px Water reflection pass
     this.ocean.setReflectionExcludedObjects([
       this.weaponsSystem.group,
       this.enemyFleetManager.vfxGroup,
+      this.alliedForces.vfxGroup,
       this.atmosphere.getRainGroup(),
       this.cockpit.group,
       this.flightPhysics.effectsGroup,
@@ -501,11 +555,117 @@ export class Engine {
         zoomLabel: TGP_ZOOM_LEVELS[this.tgpZoomIndex].label,
         flirMode: this.tgpFlirMode,
       },
+      mission: this.missionManager.getSnapshot(),
+      wingmanOrder: this.alliedForces.getWingmanOrder(),
     };
   }
 
   public getCameraMode(): CameraMode {
     return this.cameraMode;
+  }
+
+  public cycleQuickCamera(): CameraMode {
+    const next: CameraMode =
+      this.cameraMode === 'COCKPIT'
+        ? 'CHASE'
+        : this.cameraMode === 'CHASE'
+          ? 'TGP'
+          : 'COCKPIT';
+    this.setCameraMode(next);
+    return next;
+  }
+
+  public cycleWingmanOrder(): WingmanOrder {
+    const order = this.alliedForces.cycleWingmanOrder(this.enemyManager.getAliveCount() > 0);
+    this.emitTelemetryNow();
+    return order;
+  }
+
+  public getMissionSnapshot(): MissionSnapshot {
+    return this.missionManager.getSnapshot();
+  }
+
+  public generateNewMissions(): MissionSnapshot {
+    const snap = this.missionManager.generateNewSet();
+    this.emitTelemetryNow();
+    return snap;
+  }
+
+  public selectMissionArchetype(archetype: MissionArchetype): void {
+    this.missionManager.selectArchetype(archetype);
+    this.emitTelemetryNow();
+  }
+
+  public launchMission(archetype?: MissionArchetype): void {
+    const m = this.missionManager.launchMission(archetype);
+    this.setWeather(m.weather);
+    this.setSeaState(m.seaState);
+
+    this.launchingMission = true;
+    this.flightPhysics.resetToCat1();
+    this.launchingMission = false;
+
+    this.weaponsSystem.setMissionFiniteLoadout(true);
+    this.weaponsSystem.resetOnCat1();
+    this.tmpCarrierPos
+      .set(0, this.carrier.getDeckHeight() + 2, 0)
+      .applyMatrix4(this.carrierMotionGroup.matrixWorld);
+
+    this.enemyFleetManager.stopFleetSilent();
+    this.enemyManager.stopAllSilent();
+
+    if (m.hasFleet) {
+      this.enemyFleetManager.startMissionConvoy(
+        this.tmpCarrierPos,
+        m.convoyBearingDeg,
+        m.convoyDistanceKm * 1000
+      );
+      this.weaponsSystem.setFleetMode(true);
+    } else {
+      this.weaponsSystem.setFleetMode(false);
+    }
+
+    if (m.banditWaves > 0) {
+      this.enemyManager.startMissionWaves(
+        m.banditWaves,
+        m.wave1Count,
+        m.wave2Count,
+        this.tmpCarrierPos
+      );
+      this.weaponsSystem.setCombatMode(true);
+    } else {
+      this.weaponsSystem.setCombatMode(false);
+    }
+
+    this.alliedForces.resetForSortie(this.tmpCarrierPos);
+    this.weaponsSystem.setNavalNotice(
+      `${m.codeName} — ${m.archetypeLabel}`,
+      'INFO',
+      4.2
+    );
+    this.emitTelemetryNow();
+  }
+
+  public launchNextMission(): void {
+    const nextArch = this.missionManager.getNextArchetype();
+    this.missionManager.generateNewSet();
+    this.launchMission(nextArch);
+  }
+
+  public returnToFreeFlight(): void {
+    this.missionManager.abortToFreeFlight();
+    this.weaponsSystem.setMissionFiniteLoadout(false);
+    this.enemyFleetManager.stopFleetSilent();
+    this.enemyManager.stopAllSilent();
+    this.weaponsSystem.setFleetMode(false);
+    this.weaponsSystem.setCombatMode(false);
+
+    this.launchingMission = true;
+    this.flightPhysics.resetToCat1();
+    this.launchingMission = false;
+
+    this.weaponsSystem.setNavalNotice('FREE FLIGHT — SANDBOX ACTIVE', 'INFO', 3.0);
+    this.emitTelemetryNow();
   }
 
   public cycleTgpZoom(): TgpZoomIndex {
@@ -528,6 +688,7 @@ export class Engine {
     this.atmosphere.setFlirMode(active);
     this.enemyFleetManager.setFlirThermalBoost(active);
     this.enemyManager.setFlirThermalBoost(active);
+    this.alliedForces.setFlirThermalBoost(active);
     if (!active) {
       this.canvasElement.style.filter = '';
     } else if (this.tgpFlirMode === 'WHOT') {
@@ -631,11 +792,13 @@ export class Engine {
       this.camera.near = 1.5;
       this.camera.fov = TGP_ZOOM_LEVELS[this.tgpZoomIndex].fov;
       this.camera.updateProjectionMatrix();
-      this.tgpManualSlew = false;
+      const cs = this.weaponsSystem.getSnapshot();
+      const hasLock = cs.lockedShipId !== null || cs.lockedBanditId !== null;
+      this.tgpManualSlew = !hasLock;
       this.prevTgpTargetKey = -999;
       this.flightPhysics.getForwardVector(this.tmpFwd);
       this.tgpYawWorld = Math.atan2(this.tmpFwd.x, -this.tmpFwd.z);
-      this.tgpPitchWorld = -0.14;
+      this.tgpPitchWorld = this.flightPhysics.getSnapshot().onDeck ? -0.04 : -0.14;
     }
 
     this.emitTelemetryNow();
@@ -714,6 +877,14 @@ export class Engine {
   }
 
   public toggleBandits(): boolean {
+    if (this.missionManager.isMissionActive()) {
+      this.weaponsSystem.setNavalNotice(
+        'MISSION ACTIVE — USE [J] TO ABORT TO FREE FLIGHT',
+        'INFO',
+        2.8
+      );
+      return this.enemyManager.isCombatEnabled();
+    }
     this.tmpCarrierPos
       .set(0, this.carrier.getDeckHeight() + 2, 0)
       .applyMatrix4(this.carrierMotionGroup.matrixWorld);
@@ -724,6 +895,14 @@ export class Engine {
   }
 
   public toggleFleet(): boolean {
+    if (this.missionManager.isMissionActive()) {
+      this.weaponsSystem.setNavalNotice(
+        'MISSION ACTIVE — USE [J] TO ABORT TO FREE FLIGHT',
+        'INFO',
+        2.8
+      );
+      return this.enemyFleetManager.isFleetEnabled();
+    }
     this.tmpCarrierPos
       .set(0, this.carrier.getDeckHeight() + 2, 0)
       .applyMatrix4(this.carrierMotionGroup.matrixWorld);
@@ -802,6 +981,7 @@ export class Engine {
     this.controls.dispose();
     this.flightPhysics.dispose();
     this.weaponsSystem.dispose();
+    this.alliedForces.dispose();
     this.enemyFleetManager.dispose();
     this.enemyManager.dispose();
     this.cockpit.dispose();
@@ -875,6 +1055,10 @@ export class Engine {
         66.5 * DEG_TO_RAD
       );
     } else if (this.cameraMode === 'TGP') {
+      const cs = this.weaponsSystem.getSnapshot();
+      if (cs.lockedShipId !== null || cs.lockedBanditId !== null) {
+        return; // Keep POINT TRACK rock-steady until unlocked via [T]
+      }
       const scale = TGP_ZOOM_LEVELS[this.tgpZoomIndex].slewScale;
       const tgpSens = 0.0036 * scale;
       this.tgpManualSlew = true;
@@ -998,10 +1182,12 @@ export class Engine {
     this.atmosphere.setPrewarmState(true);
     this.enemyManager.setPrewarmState(true);
     this.enemyFleetManager.setPrewarmState(true);
+    this.alliedForces.setPrewarmState(true);
     this.weaponsSystem.setPrewarmState(true);
     this.scene.updateMatrixWorld(true);
     this.renderer.compile(this.scene, this.camera);
     this.weaponsSystem.setPrewarmState(false);
+    this.alliedForces.setPrewarmState(false);
     this.enemyFleetManager.setPrewarmState(false);
     this.enemyManager.setPrewarmState(false);
     this.atmosphere.setPrewarmState(false);
@@ -1275,6 +1461,9 @@ export class Engine {
         this.prevTgpTargetKey = targetKey;
         if (targetKey >= 0) {
           this.tgpManualSlew = false;
+        } else {
+          // Hold current gimbal yaw/elevation cleanly when target unlocks/destroys
+          this.tgpManualSlew = true;
         }
         if (instantSnap && trackKind !== 'NONE') {
           this.tmpDelta.set(tx - this.tgpPodPos.x, ty - this.tgpPodPos.y, tz - this.tgpPodPos.z);
@@ -1379,8 +1568,9 @@ export class Engine {
       this.deckCrew.update(delta, this.elapsed, darkFactor);
       this.cockpit.syncTransform(this.flightPhysics.position, this.flightPhysics.quaternion);
 
-      // 4. Update active camera mode (Cockpit / Chase / Orbit / Pri-Fly Tower)
+      // 4. Update active camera mode (Cockpit / Chase / Orbit / Pri-Fly Tower / TGP)
       this.updateActiveCamera(delta, flight);
+      this.camera.matrixWorldInverse.copy(this.camera.matrixWorld).invert();
 
       // 5. Update atmosphere rain/lightning centered on camera (tilted by airspeed) & sample live flash
       this.atmosphere.update(delta, this.elapsed, this.camera.position, this.flightPhysics.velocity);
@@ -1410,7 +1600,7 @@ export class Engine {
         RAD_TO_DEG;
       this.isOffBoresight = this.cameraMode === 'COCKPIT' && this.offBoresightDeg > 14.0;
 
-      // 7b. Carrier world center + Phase 3 Supersonic AI Bandits & Weapons/VFX update
+      // 7b. Carrier world center + Phase 3 Supersonic AI Bandits, Phase 4 Fleet, Phase 5 Allies & Weapons/VFX
       this.tmpCarrierPos
         .set(0, this.carrier.getDeckHeight() + 2, 0)
         .applyMatrix4(this.carrierMotionGroup.matrixWorld);
@@ -1442,6 +1632,18 @@ export class Engine {
         this.weaponsSystem.getSnapshot().lockedShipId,
         this.weaponsSystem.getMissileSlots()
       );
+      this.alliedForces.update(
+        delta,
+        this.elapsed,
+        this.tmpCarrierPos,
+        this.flightPhysics.position,
+        this.flightPhysics.velocity,
+        this.tmpFwd,
+        flight.phase,
+        this.enemyManager,
+        this.weaponsSystem.getLockedBanditId(),
+        darkFactor
+      );
       this.weaponsSystem.update(
         delta,
         this.elapsed,
@@ -1458,18 +1660,37 @@ export class Engine {
         this.carrier.getDeckHeight(),
         flight.gLoad,
         flight.rollDeg,
-        this.cameraMode === 'TGP'
+        this.camera,
+        this.cameraMode,
+        this.viewportW,
+        this.viewportH
       );
+      const justCompleted = this.missionManager.update(
+        delta,
+        this.enemyFleetManager.getAliveCount(),
+        this.enemyManager.getAliveCount(),
+        this.enemyManager.getWaveNumber()
+      );
+      if (justCompleted) {
+        this.weaponsSystem.setNavalNotice(
+          'OBJECTIVES COMPLETE — RTB & TRAP CVN-76!',
+          'SUCCESS',
+          5.0
+        );
+        this.emitTelemetryNow();
+      }
       const combat = this.weaponsSystem.getSnapshot();
+      const allies = this.alliedForces.getSnapshot();
 
-      // 7c. Update 3D Cockpit avionics/HOTAS/MFDs with latest combat snapshot (transform already locked!)
+      // 7c. Update 3D Cockpit avionics/HOTAS/MFDs with latest combat & allied snapshots
       this.cockpit.updateAvionics(
         delta,
         this.elapsed,
         this.flightPhysics.position,
         flight,
         darkFactor,
-        combat
+        combat,
+        allies
       );
 
       // 8. Physical Supersonic Mach-Cone Acoustics (Cockpit silence, Chase 360° cone crossing, Pri-Fly flyby boom)
@@ -1592,7 +1813,7 @@ export class Engine {
           }
           th.targetHpPct = bHpPct;
           th.targetCrippled = bHpPct <= 50;
-          th.trackMode = this.tgpManualSlew ? 'AREA' : 'POINT';
+          th.trackMode = 'POINT';
         } else if (combat.lockedShipId !== null) {
           th.targetKind = 'SHIP';
           th.targetClassLabel =
@@ -1611,7 +1832,7 @@ export class Engine {
           th.targetRangeNm = combat.lockedShipDistanceNm;
           th.targetHpPct = combat.lockedShipHpPct;
           th.targetCrippled = combat.lockedShipCrippled;
-          th.trackMode = this.tgpManualSlew ? 'AREA' : 'POINT';
+          th.trackMode = 'POINT';
         } else {
           th.targetKind = 'NONE';
           th.targetClassLabel = '';
@@ -1620,7 +1841,7 @@ export class Engine {
           th.targetRangeNm = 0;
           th.targetHpPct = 0;
           th.targetCrippled = false;
-          th.trackMode = this.tgpManualSlew ? 'AREA' : 'SNOWPLOW';
+          th.trackMode = 'FREE_SLEW';
         }
         activeTgpHud = th;
       }
@@ -1638,7 +1859,8 @@ export class Engine {
         this.flightPhysics.getLaunchBlockedTimer(),
         this.hudLookCtx,
         combat,
-        activeTgpHud
+        activeTgpHud,
+        allies
       );
 
       // 11. Track smoothed FPS & emit telemetry ~4 times per second
