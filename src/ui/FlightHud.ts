@@ -3,6 +3,7 @@ import type { HudGlassScreenRect } from '../flight/Cockpit';
 import type {
   CameraMode,
   CombatHudSnapshot,
+  EnemyMissileKind,
   FlightStateSnapshot,
   ShipClass,
   TgpHudState,
@@ -199,7 +200,7 @@ export class FlightHud {
         <span>LITENING FLIR Pod</span><strong>5 &middot; Auto-Level</strong>
         <span>TGP Zoom (1X&ndash;22X)</span><strong>Z (in TGP)</strong>
         <span>FLIR WHOT / BHOT</span><strong>I (in TGP)</strong>
-        <span>SAM Defense</span><strong>&lt;1.5 NM + Break + [C]</strong>
+        <span>SAM / AAM Defense</span><strong>&lt;2.0 NM + Break + [C]</strong>
         <span>Free-Look / Ptr-Lock</span><strong>Mouse Drag / V</strong>
         <span>Center View</span><strong>Dbl-Click / MMB / 0</strong>
         <span>Pitch (Nose Up/Dn)</span><strong>S / W &nbsp;(&darr;/&uarr;)</strong>
@@ -2086,16 +2087,19 @@ export class FlightHud {
     if (combat?.missileWarning) {
       const warnY = Math.max(66, bannerY);
       const nm = combat.nearestThreatDistM / 1852;
-      const prefix = combat.nearestThreatIsSam ? 'SAM INBOUND' : 'MISSILE INBOUND';
-      const inCmWindow = combat.nearestThreatDistM <= 2778;
+      const tag = this.getEnemyMissileTag(combat.nearestThreatKind, combat.nearestThreatIsSam);
+      const prefix = `${tag} INBOUND`;
+      const inCmWindow = combat.nearestThreatDistM <= 3704;
       const title = inCmWindow
-        ? `${prefix} — ${nm.toFixed(1)} NM — POP FLARES [C] + BREAK HARD!`
-        : `${prefix} — ${nm.toFixed(1)} NM (HOLD FLARES UNTIL < 1.5 NM)`;
+        ? `${prefix} — ${nm.toFixed(1)} NM — POP FLARES [C] + BREAK!`
+        : `${prefix} — ${nm.toFixed(1)} NM (HOLD FLARES UNTIL < 2.0 NM)`;
       const sub = inCmWindow
         ? combat.playerBreakingHard
           ? 'EVASIVE BREAK DETECTED — POP [C] NOW!'
-          : 'DO NOT FLY STRAIGHT — PULL > 2.6G + POP [C]!'
-        : 'WAIT FOR <= 1.5 NM WINDOW  ·  OR DROP < 40M SEA-SKIM';
+          : 'TURN / BANK TO SPOOF — PULL > 2.1G OR BANK + POP [C]!'
+        : combat.nearestThreatIsSam
+          ? 'WAIT FOR <= 2.0 NM WINDOW  ·  OR DROP < 40M SEA-SKIM'
+          : 'WAIT FOR <= 2.0 NM WINDOW  ·  PREPARE BREAK TURN + [C]';
       this.drawBanner(ctx, title, sub, HUD_RED, warnY, fastPulse);
       if (flight.engineFire) {
         this.drawBanner(
@@ -2969,14 +2973,32 @@ export class FlightHud {
         ctx.closePath();
         ctx.stroke();
 
+        const mTag =
+          m.enemyKind === 'LR_SAM'
+            ? 'LR-SAM'
+            : m.enemyKind === 'MR_SAM'
+              ? 'MR-SAM'
+              : m.enemyKind === 'BVR_AAM'
+                ? 'BVR'
+                : m.enemyKind === 'IR_AAM'
+                  ? 'IR'
+                  : 'MSL';
         ctx.font = this.getFont(700, Math.max(8, Math.round(9 * s)));
         ctx.textAlign = 'center';
         ctx.textBaseline = 'bottom';
-        ctx.fillText('MSL', p.drawX, p.drawY - r - 2 * s);
+        ctx.fillText(mTag, p.drawX, p.drawY - r - 2 * s);
       }
     }
 
     ctx.restore();
+  }
+
+  private getEnemyMissileTag(kind: EnemyMissileKind | null, isSam: boolean): string {
+    if (kind === 'LR_SAM') return 'LR-SAM';
+    if (kind === 'MR_SAM') return 'MR-SAM';
+    if (kind === 'BVR_AAM') return 'BVR-AAM';
+    if (kind === 'IR_AAM') return 'IR-AAM';
+    return isSam ? 'SAM' : 'MISSILE';
   }
 
   private projectTargetPoint(

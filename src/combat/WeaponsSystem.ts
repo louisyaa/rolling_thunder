@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type {
   CombatHudSnapshot,
+  EnemyMissileKind,
   FlightPhase,
   RadarMissileBlip,
   WeaponMode,
@@ -49,6 +50,7 @@ interface MissileSlot extends HarpoonTrackRef {
   active: boolean;
   friendly: boolean;
   kind: 'AIM-9X' | 'AIM-120' | 'HARPOON' | 'ENEMY' | 'SAM';
+  enemyKind: EnemyMissileKind | null;
   age: number;
   maxLife: number;
   pos: THREE.Vector3;
@@ -170,7 +172,7 @@ const HARPOON_COOLDOWN_S = 0.6;
 const BOMB_COOLDOWN_S = 0.35;
 const FLARE_COOLDOWN_COMBAT_S = 0.6;
 const FLARE_COOLDOWN_FREE_S = 1.2;
-const CM_EFFECTIVE_RANGE_M = 2778; // Exact 1.5 NM countermeasure window
+const CM_EFFECTIVE_RANGE_M = 3704; // Exact 2.0 NM countermeasure window
 
 const VULCAN_MUZZLE_VEL = 1050;
 const ENEMY_CANNON_MUZZLE_VEL = 980;
@@ -222,6 +224,7 @@ export class WeaponsSystem {
   private playerModEvading = false;
   private evadeGraceTimer = 0;
   private nearestThreatIsSam = false;
+  private nearestThreatKind: EnemyMissileKind | null = null;
 
   // Naval tactical notice banner
   private navalNoticeText: string | null = null;
@@ -255,6 +258,8 @@ export class WeaponsSystem {
   private irSeekerLocked = false;
   private irGimbalLimited = false;
   private activeEnemyMissileCount = 0;
+  private activeNavalSamCount = 0;
+  private activeBanditMissileCount = 0;
 
   // Pre-allocated pools
   private readonly tracers: TracerSlot[] = [];
@@ -336,6 +341,10 @@ export class WeaponsSystem {
   private readonly colorHarpoonGlow = new THREE.Color(0xff9e2c);
   private readonly colorEnemyGlow = new THREE.Color(0xff3824);
   private readonly colorSamGlow = new THREE.Color(0xff5a24);
+  private readonly colorLrSamGlow = new THREE.Color(0xffc878);
+  private readonly colorMrSamGlow = new THREE.Color(0xffe4a8);
+  private readonly colorBvrAamGlow = new THREE.Color(0xfff2a6);
+  private readonly colorIrAamGlow = new THREE.Color(0xff5c38);
   private readonly colorEnemyTracer = new THREE.Color(0xff2e1f);
   private readonly colorCiwsTracer = new THREE.Color(0xffd26a);
   private readonly colorDebrisChar = new THREE.Color(0x232830);
@@ -415,6 +424,7 @@ export class WeaponsSystem {
     nearestThreatDistM: 99999,
     nearestThreatPos: { x: 0, y: 0, z: 0 },
     nearestThreatIsSam: false,
+    nearestThreatKind: null,
     playerBreakingHard: false,
     rwrLockedByEnemy: false,
     bandits: [],
@@ -539,6 +549,7 @@ export class WeaponsSystem {
         active: false,
         friendly: true,
         kind: 'AIM-9X',
+        enemyKind: null,
         age: 0,
         maxLife: 16,
         pos: new THREE.Vector3(),
@@ -559,6 +570,7 @@ export class WeaponsSystem {
         active: false,
         friendly: true,
         isHarpoon: false,
+        enemyKind: null,
         x: 0,
         y: 0,
         z: 0,
@@ -989,6 +1001,14 @@ export class WeaponsSystem {
     return this.activeEnemyMissileCount;
   }
 
+  public getActiveNavalSamCount(): number {
+    return this.activeNavalSamCount;
+  }
+
+  public getActiveBanditMissileCount(): number {
+    return this.activeBanditMissileCount;
+  }
+
   public getLockedBanditId(): number | null {
     return this.lockedBanditId;
   }
@@ -1249,9 +1269,12 @@ export class WeaponsSystem {
     this.playerModEvading = false;
     this.evadeGraceTimer = 0;
     this.nearestThreatIsSam = false;
+    this.nearestThreatKind = null;
     this.irSeekerLocked = false;
     this.irGimbalLimited = false;
     this.activeEnemyMissileCount = 0;
+    this.activeNavalSamCount = 0;
+    this.activeBanditMissileCount = 0;
     this.triggerHeld = false;
     this.triggerBlockedFromLaunch = false;
     this.pendingSingleShot = false;
@@ -1262,7 +1285,9 @@ export class WeaponsSystem {
     for (let i = 0; i < MAX_TRACERS; i++) this.tracers[i].active = false;
     for (let i = 0; i < MAX_MISSILES; i++) {
       this.missiles[i].active = false;
+      this.missiles[i].enemyKind = null;
       this.missileBlips[i].active = false;
+      this.missileBlips[i].enemyKind = null;
     }
     for (let i = 0; i < MAX_BOMBS; i++) this.bombs[i].active = false;
     for (let i = 0; i < MAX_GEYSERS; i++) {
@@ -1321,18 +1346,25 @@ export class WeaponsSystem {
   }
 
   public clearEnemyMissiles(filter?: 'ENEMY' | 'SAM'): void {
-    let enemyActive = 0;
+    let samActive = 0;
+    let banditActive = 0;
     for (let i = 0; i < MAX_MISSILES; i++) {
       const m = this.missiles[i];
       if (!m.active || m.friendly) continue;
       if (!filter || m.kind === filter) {
         m.active = false;
+        m.enemyKind = null;
         this.missileBlips[i].active = false;
+        this.missileBlips[i].enemyKind = null;
+      } else if (m.kind === 'SAM') {
+        samActive++;
       } else {
-        enemyActive++;
+        banditActive++;
       }
     }
-    this.activeEnemyMissileCount = enemyActive;
+    this.activeNavalSamCount = samActive;
+    this.activeBanditMissileCount = banditActive;
+    this.activeEnemyMissileCount = samActive + banditActive;
   }
 
   public setCombatMode(enabled: boolean): void {
@@ -1463,56 +1495,63 @@ export class WeaponsSystem {
   public spawnEnemyMissile(
     origin: THREE.Vector3,
     vel: THREE.Vector3,
-    dir: THREE.Vector3
+    dir: THREE.Vector3,
+    kind: EnemyMissileKind = 'BVR_AAM'
   ): void {
     const slot = this.allocateMissileSlot();
     if (!slot) return;
     slot.active = true;
     slot.friendly = false;
-    slot.kind = 'ENEMY';
+    slot.enemyKind = kind;
     slot.age = 0;
-    slot.maxLife = 18;
     slot.pos.copy(origin);
     slot.prevPos.copy(origin);
     slot.vel.copy(vel);
     slot.dir.copy(dir).normalize();
-    slot.speed = Math.max(vel.length(), 300);
-    slot.maxSpeed = 815; // Mach 2.4
-    slot.maxG = 18;
     slot.targetBanditId = null;
     slot.targetShipId = null;
     slot.spoofed = false;
     slot.spoofFlareIdx = -1;
     slot.checkedFlareMask = 0;
     slot.smokeAccum = 0;
+
+    if (kind === 'LR_SAM') {
+      slot.kind = 'SAM';
+      slot.maxLife = 32;
+      slot.speed = Math.max(vel.length(), 220);
+      slot.maxSpeed = 700;
+      slot.maxG = 16;
+      this.setNavalNotice('LR-SAM LAUNCH — HOLD FLARES UNTIL < 2.0 NM', 'ALERT', 3.2);
+    } else if (kind === 'MR_SAM') {
+      slot.kind = 'SAM';
+      slot.maxLife = 24;
+      slot.speed = Math.max(vel.length(), 200);
+      slot.maxSpeed = 520;
+      slot.maxG = 21;
+      this.setNavalNotice('MR-SAM LAUNCH — HOLD FLARES UNTIL < 2.0 NM', 'ALERT', 3.2);
+    } else if (kind === 'IR_AAM') {
+      slot.kind = 'ENEMY';
+      slot.maxLife = 13;
+      slot.speed = Math.max(vel.length(), 260);
+      slot.maxSpeed = 440;
+      slot.maxG = 26;
+    } else {
+      // BVR_AAM
+      slot.kind = 'ENEMY';
+      slot.maxLife = 24;
+      slot.speed = Math.max(vel.length(), 300);
+      slot.maxSpeed = 620;
+      slot.maxG = 19;
+    }
   }
 
   public spawnEnemySam(
     origin: THREE.Vector3,
     vel: THREE.Vector3,
-    dir: THREE.Vector3
+    dir: THREE.Vector3,
+    kind: 'LR_SAM' | 'MR_SAM' = 'LR_SAM'
   ): void {
-    const slot = this.allocateMissileSlot();
-    if (!slot) return;
-    slot.active = true;
-    slot.friendly = false;
-    slot.kind = 'SAM';
-    slot.age = 0;
-    slot.maxLife = 34;
-    slot.pos.copy(origin);
-    slot.prevPos.copy(origin);
-    slot.vel.copy(vel);
-    slot.dir.copy(dir).normalize();
-    slot.speed = Math.max(vel.length(), 220);
-    slot.maxSpeed = 920;
-    slot.maxG = 16;
-    slot.targetBanditId = null;
-    slot.targetShipId = null;
-    slot.spoofed = false;
-    slot.spoofFlareIdx = -1;
-    slot.checkedFlareMask = 0;
-    slot.smokeAccum = 0;
-    this.setNavalNotice('SAM LAUNCH — HOLD FLARES UNTIL < 1.5 NM', 'ALERT', 3.4);
+    this.spawnEnemyMissile(origin, vel, dir, kind);
   }
 
   public spawnHitSparks(pos: THREE.Vector3, vel: THREE.Vector3): void {
@@ -1671,13 +1710,13 @@ export class WeaponsSystem {
 
     const absG = Math.abs(playerGLoad);
     const hardNow =
-      absG >= 2.6 ||
-      this.playerRollRateDegS >= 58 ||
-      (Math.abs(playerRollDeg) >= 52 && absG >= 2.2);
+      absG >= 2.1 ||
+      this.playerRollRateDegS >= 42 ||
+      (Math.abs(playerRollDeg) >= 40 && absG >= 1.75);
     const modNow =
-      absG >= 2.2 || this.playerRollRateDegS >= 36 || Math.abs(playerRollDeg) >= 38;
+      absG >= 1.65 || this.playerRollRateDegS >= 24 || Math.abs(playerRollDeg) >= 26;
     if (hardNow) {
-      this.evadeGraceTimer = 0.65;
+      this.evadeGraceTimer = 1.15;
     } else {
       this.evadeGraceTimer = Math.max(0, this.evadeGraceTimer - dt);
     }
@@ -1772,7 +1811,7 @@ export class WeaponsSystem {
       if (isAirborne && (inf || this.flares > 0) && this.flareCooldown <= 0 && this.flareBurstRemaining === 0) {
         if (this.snapshot.missileWarning) {
           if (this.snapshot.nearestThreatDistM > CM_EFFECTIVE_RANGE_M) {
-            this.setNavalNotice('CM TOO EARLY (> 1.5 NM)', 'ALERT', 2.4);
+            this.setNavalNotice('CM TOO EARLY (> 2.0 NM)', 'ALERT', 2.4);
           } else if (!this.playerBreakingHard && !this.playerModEvading) {
             this.setNavalNotice('BREAK TURN! FLYING STRAIGHT', 'ALERT', 2.4);
           }
@@ -1938,6 +1977,7 @@ export class WeaponsSystem {
     s.eegsValid = eegsValid;
     s.ccipValid = ccipValid;
     s.nearestThreatIsSam = this.nearestThreatIsSam;
+    s.nearestThreatKind = this.nearestThreatKind;
     s.playerBreakingHard = this.playerBreakingHard;
     s.rwrLockedByEnemy = enemyManager.isRwrLockedByEnemy() || fleetManager.isRwrLockedByShip();
     s.bandits = enemyManager.getRadarBlips();
@@ -2338,6 +2378,7 @@ export class WeaponsSystem {
     slot.active = true;
     slot.friendly = true;
     slot.kind = kind;
+    slot.enemyKind = null;
     slot.age = 0;
     slot.pos.copy(this.tmpVecA);
     slot.prevPos.copy(this.tmpVecA);
@@ -2370,6 +2411,7 @@ export class WeaponsSystem {
     slot.active = true;
     slot.friendly = true;
     slot.kind = 'HARPOON';
+    slot.enemyKind = null;
     slot.age = 0;
     slot.maxLife = 95;
     slot.pos.copy(this.tmpVecA);
@@ -2713,9 +2755,11 @@ export class WeaponsSystem {
     const bandits = enemyManager.getBandits();
     const ships = fleetManager.getShips();
     let count = 0;
-    let enemyActiveCount = 0;
+    let navalSamCount = 0;
+    let banditMissileCount = 0;
     let nearestThreatDist = 99999;
     let nearestIsSam = false;
+    let nearestKind: EnemyMissileKind | null = null;
     let hasThreat = false;
 
     for (let i = 0; i < MAX_MISSILES; i++) {
@@ -2819,7 +2863,18 @@ export class WeaponsSystem {
           continue;
         }
       } else {
-        const accel = m.kind === 'AIM-120' ? 420 : m.kind === 'AIM-9X' ? 380 : m.kind === 'SAM' ? 310 : 280;
+        const accel =
+          m.kind === 'AIM-120'
+            ? 420
+            : m.kind === 'AIM-9X'
+              ? 380
+              : m.enemyKind === 'LR_SAM'
+                ? 290
+                : m.enemyKind === 'MR_SAM'
+                  ? 250
+                  : m.enemyKind === 'IR_AAM'
+                    ? 260
+                    : 310;
         m.speed = Math.min(m.maxSpeed, m.speed + accel * dt);
 
         if (m.friendly) {
@@ -2856,11 +2911,16 @@ export class WeaponsSystem {
           }
           if (detonated) continue;
         } else {
-          // Enemy incoming missile (A/A or DDG SAM)
+          // Enemy incoming missile (LR_SAM / MR_SAM / BVR_AAM / IR_AAM)
           const distToPlayer = m.pos.distanceTo(playerPos);
 
-          // Low-altitude evasion spoofs naval SAM radar lock (< 40m altitude)
-          if (m.kind === 'SAM' && !m.spoofed && playerPos.y <= 40.0 && distToPlayer > 320) {
+          // Low-altitude evasion spoofs naval SAM radar locks ONLY (LR_SAM / MR_SAM < 40m altitude)
+          if (
+            (m.enemyKind === 'LR_SAM' || m.enemyKind === 'MR_SAM') &&
+            !m.spoofed &&
+            playerPos.y <= 40.0 &&
+            distToPlayer > 320
+          ) {
             m.spoofed = true;
             m.spoofFlareIdx = -1;
             this.setNavalNotice('SEA-SKIM LOCK BROKEN', 'SUCCESS', 2.8);
@@ -2873,20 +2933,21 @@ export class WeaponsSystem {
             this.tmpLatAcc.copy(this.playerWorldAccel).addScaledVector(this.tmpLos, -accDotLos);
             const latAccelPerp = this.tmpLatAcc.length();
 
+            const isIr = m.enemyKind === 'IR_AAM';
             // Per-flare spoof chance (across a 6-flare burst: P_burst = 1 - (1 - pFlare)^6)
             let pFlare: number;
             if (distToPlayer > CM_EFFECTIVE_RANGE_M) {
-              // Too early (> 1.5 NM): <= 4% burst spoof chance
-              pFlare = 0.0068;
-            } else if (this.playerBreakingHard || latAccelPerp >= 14.0) {
-              // Inside <= 1.5 NM + hard break turn: ~86% burst spoof chance
-              pFlare = 0.279;
-            } else if (this.playerModEvading || latAccelPerp >= 9.5) {
-              // Inside <= 1.5 NM + moderate turn: ~52% burst spoof chance
-              pFlare = 0.115;
+              // Too early (> 2.0 NM): ~6% burst spoof chance
+              pFlare = 0.0103;
+            } else if (this.playerBreakingHard || latAccelPerp >= 10.5) {
+              // Inside <= 2.0 NM + hard break turn: ~96.5% IR / ~93.4% radar
+              pFlare = isIr ? 0.43 : 0.365;
+            } else if (this.playerModEvading || latAccelPerp >= 6.5) {
+              // Inside <= 2.0 NM + moderate turn: ~81% IR / ~73% radar
+              pFlare = isIr ? 0.24 : 0.195;
             } else {
-              // Inside <= 1.5 NM while flying straight & level: ~15% burst spoof chance
-              pFlare = 0.0267;
+              // Inside <= 2.0 NM while flying straight & level: ~32% IR / ~23% radar
+              pFlare = isIr ? 0.062 : 0.0425;
             }
 
             // Check active burning flares/chaff for decoy spoofing
@@ -2897,10 +2958,10 @@ export class WeaponsSystem {
               const fl = this.flareSlots[fIdx];
               if (!fl.active || fl.age > 2.8) continue;
               const dPlayerFlare = fl.pos.distanceTo(playerPos);
-              if (dPlayerFlare > 260) continue;
+              if (dPlayerFlare > 360) continue;
               this.tmpDir.subVectors(fl.pos, m.pos).normalize();
               const offNose = Math.acos(THREE.MathUtils.clamp(m.dir.dot(this.tmpDir), -1, 1)) * RAD_TO_DEG;
-              if (offNose < 50) {
+              if (offNose < 65) {
                 m.checkedFlareMask |= bit;
                 if (Math.random() < pFlare) {
                   m.spoofed = true;
@@ -2934,16 +2995,21 @@ export class WeaponsSystem {
             if (dNow < nearestThreatDist) {
               nearestThreatDist = dNow;
               nearestIsSam = m.kind === 'SAM';
+              nearestKind = m.enemyKind;
               this.snapshot.nearestThreatPos.x = m.pos.x;
               this.snapshot.nearestThreatPos.y = m.pos.y;
               this.snapshot.nearestThreatPos.z = m.pos.z;
               hasThreat = true;
             }
-            enemyActiveCount++;
+            if (m.kind === 'SAM') {
+              navalSamCount++;
+            } else {
+              banditMissileCount++;
+            }
 
             if (playerPhase === 'AIRBORNE' && !this.playerDestroyed) {
               const dSq = this.pointToSegmentDistSq(playerPos, m.prevPos, m.pos, this.tmpHitPt);
-              if (dSq <= 24.0 * 24.0) {
+              if (dSq <= 20.0 * 20.0) {
                 this.callbacks.onPlayerMissileHit(50, this.tmpHitPt);
                 m.active = false;
                 blip.active = false;
@@ -2954,22 +3020,51 @@ export class WeaponsSystem {
         }
       }
 
-      // Smoke trail puffs (~22-25 Hz)
-      m.smokeAccum += dt * (m.kind === 'HARPOON' ? 22 : 25);
+      // Smoke trail puffs differentiated by missile class
+      let smokeRate = 25;
+      let smokeStart = 0.85;
+      let smokeEnd = 5.2;
+      let smokeLife = 1.15;
+      if (m.kind === 'HARPOON') {
+        smokeRate = 22;
+        smokeStart = 1.1;
+        smokeEnd = 6.2;
+        smokeLife = 1.55;
+      } else if (m.enemyKind === 'LR_SAM') {
+        smokeRate = 28;
+        smokeStart = 1.25;
+        smokeEnd = 7.4;
+        smokeLife = 1.45;
+      } else if (m.enemyKind === 'MR_SAM') {
+        smokeRate = 24;
+        smokeStart = 0.95;
+        smokeEnd = 5.6;
+        smokeLife = 1.2;
+      } else if (m.enemyKind === 'BVR_AAM') {
+        smokeRate = 24;
+        smokeStart = 0.85;
+        smokeEnd = 5.0;
+        smokeLife = 1.15;
+      } else if (m.enemyKind === 'IR_AAM') {
+        smokeRate = 20;
+        smokeStart = 0.62;
+        smokeEnd = 3.6;
+        smokeLife = 0.9;
+      }
+      m.smokeAccum += dt * smokeRate;
       if (m.smokeAccum >= 1) {
         m.smokeAccum = Math.min(m.smokeAccum - 1, 0.99);
-        this.emitSmokePuff(
-          m.pos,
-          m.vel,
-          false,
-          m.kind === 'HARPOON' ? 1.1 : 0.85,
-          m.kind === 'HARPOON' ? 6.2 : 5.2,
-          m.kind === 'HARPOON' ? 1.55 : 1.15
-        );
+        this.emitSmokePuff(m.pos, m.vel, false, smokeStart, smokeEnd, smokeLife);
       }
 
       if (m.kind === 'HARPOON') {
         this.tmpScale.set(1.35, 1.35, 1.35);
+      } else if (m.enemyKind === 'LR_SAM') {
+        this.tmpScale.set(1.22, 1.22, 1.22);
+      } else if (m.enemyKind === 'MR_SAM') {
+        this.tmpScale.set(1.05, 1.05, 1.05);
+      } else if (m.enemyKind === 'IR_AAM') {
+        this.tmpScale.set(0.86, 0.86, 0.86);
       } else {
         this.tmpScale.set(1, 1, 1);
       }
@@ -2981,17 +3076,26 @@ export class WeaponsSystem {
         count,
         m.kind === 'HARPOON'
           ? this.colorHarpoonGlow
-          : m.kind === 'SAM'
-            ? this.colorSamGlow
-            : m.friendly
-              ? this.colorFriendlyGlow
-              : this.colorEnemyGlow
+          : m.friendly
+            ? this.colorFriendlyGlow
+            : m.enemyKind === 'LR_SAM'
+              ? this.colorLrSamGlow
+              : m.enemyKind === 'MR_SAM'
+                ? this.colorMrSamGlow
+                : m.enemyKind === 'BVR_AAM'
+                  ? this.colorBvrAamGlow
+                  : m.enemyKind === 'IR_AAM'
+                    ? this.colorIrAamGlow
+                    : m.kind === 'SAM'
+                      ? this.colorSamGlow
+                      : this.colorEnemyGlow
       );
       count++;
 
       blip.active = true;
       blip.friendly = m.friendly;
       blip.isHarpoon = m.kind === 'HARPOON';
+      blip.enemyKind = m.friendly ? null : m.enemyKind;
       blip.x = m.pos.x;
       blip.y = m.pos.y;
       blip.z = m.pos.z;
@@ -3000,11 +3104,15 @@ export class WeaponsSystem {
       blip.vz = m.vel.z;
     }
 
-    this.activeEnemyMissileCount = enemyActiveCount;
+    this.activeNavalSamCount = navalSamCount;
+    this.activeBanditMissileCount = banditMissileCount;
+    this.activeEnemyMissileCount = navalSamCount + banditMissileCount;
     this.nearestThreatIsSam = hasThreat && nearestIsSam;
+    this.nearestThreatKind = hasThreat ? nearestKind : null;
     this.snapshot.missileWarning = hasThreat && playerPhase === 'AIRBORNE';
     this.snapshot.nearestThreatDistM = hasThreat ? nearestThreatDist : 99999;
     this.snapshot.nearestThreatIsSam = this.nearestThreatIsSam;
+    this.snapshot.nearestThreatKind = this.nearestThreatKind;
 
     this.missileInst.count = count;
     this.missileGlowInst.count = count;

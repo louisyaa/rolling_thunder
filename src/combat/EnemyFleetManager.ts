@@ -16,7 +16,8 @@ export interface EnemyFleetCallbacks {
   onLaunchSam: (
     origin: THREE.Vector3,
     vel: THREE.Vector3,
-    dir: THREE.Vector3
+    dir: THREE.Vector3,
+    kind: 'LR_SAM' | 'MR_SAM'
   ) => void;
   onFireCiwsTracer: (
     origin: THREE.Vector3,
@@ -113,7 +114,9 @@ const CIWS_PLAYER_RANGE_M = 2400;
 const CIWS_REACQUIRE_DELAY_S = 0.85;
 const CIWS_MUZZLE_VEL = 1150;
 const DDG_SAM_MAX_RANGE_M = 19000;
-const FFG_SAM_MAX_RANGE_M = 10000;
+const FFG_SAM_MAX_RANGE_M = 11000;
+const FLEET_SAM_STAGGER_S = 8.0;
+const MAX_ACTIVE_NAVAL_SAMS = 2;
 const SAM_MIN_ALT_M = 40;
 const GRAVITY = 9.81;
 const DEG_TO_RAD = Math.PI / 180;
@@ -220,6 +223,7 @@ export class EnemyFleetManager {
   private shipsSunkCount = 0;
   private convoyRespawnTimer = 0;
   private playerLaunchGraceTimer = 0;
+  private fleetSamStaggerTimer = 0;
   private rwrLockedByShip = false;
   private ciwsActive = false;
   private ciwsNearestDistM = 99999;
@@ -430,11 +434,12 @@ export class EnemyFleetManager {
     this.ciwsActive = false;
     this.ciwsNearestDistM = 99999;
     this.playerLaunchGraceTimer = 0;
+    this.fleetSamStaggerTimer = 0;
     for (let i = 0; i < this.ships.length; i++) {
       const s = this.ships[i];
       s.samLocking = false;
       s.samLockTimer = 0;
-      s.samCooldown = 5.0 + i * 1.5;
+      s.samCooldown = s.shipClass === 'DDG' ? 6.0 : 9.0;
       s.ciwsTargetType = 'NONE';
       s.ciwsTargetMissileIdx = -1;
       s.ciwsTrackTime = 0;
@@ -559,7 +564,7 @@ export class EnemyFleetManager {
       s.smokeAccum = 0;
       s.samLocking = false;
       s.samLockTimer = 0;
-      s.samCooldown = 4.5 + i * 2.0;
+      s.samCooldown = s.shipClass === 'DDG' ? 6.0 : 9.0;
       s.ciwsTargetType = 'NONE';
       s.ciwsTargetMissileIdx = -1;
       s.ciwsTrackTime = 0;
@@ -765,13 +770,16 @@ export class EnemyFleetManager {
     playerOnDeck: boolean,
     carrierPos: THREE.Vector3,
     cameraPos: THREE.Vector3,
-    activeEnemyMissileCount: number,
+    activeNavalSamCount: number,
     darkFactor: number,
     lockedShipId: number | null,
     missiles: readonly HarpoonTrackRef[]
   ): void {
     if (this.playerLaunchGraceTimer > 0) {
       this.playerLaunchGraceTimer = Math.max(0, this.playerLaunchGraceTimer - dt);
+    }
+    if (this.fleetSamStaggerTimer > 0) {
+      this.fleetSamStaggerTimer = Math.max(0, this.fleetSamStaggerTimer - dt);
     }
 
     if (!this.fleetEnabled) {
@@ -960,7 +968,7 @@ export class EnemyFleetManager {
 
       const distToPlayer = s.pos.distanceTo(playerPos);
 
-      // DDG (19km, 8-12s) & FFG (10km, 14-18s) SAM launchers — disabled when crippled below 50% HP
+      // DDG (19km, 16-22s) & FFG (11km, 20-26s) SAM launchers — disabled when crippled below 50% HP
       if (s.hasSam && !s.crippled) {
         if (s.samCooldown > 0) {
           s.samCooldown = Math.max(0, s.samCooldown - dt);
@@ -968,8 +976,9 @@ export class EnemyFleetManager {
         if (
           engagePlayer &&
           this.playerLaunchGraceTimer <= 0 &&
+          this.fleetSamStaggerTimer <= 0 &&
           s.samCooldown <= 0 &&
-          activeEnemyMissileCount < 3 &&
+          activeNavalSamCount < MAX_ACTIVE_NAVAL_SAMS &&
           distToPlayer <= s.samMaxRangeM &&
           playerPos.y > SAM_MIN_ALT_M
         ) {
@@ -981,12 +990,15 @@ export class EnemyFleetManager {
             s.samLocking = false;
             s.samCooldown =
               s.samCooldownMin + Math.random() * (s.samCooldownMax - s.samCooldownMin);
+            this.fleetSamStaggerTimer = FLEET_SAM_STAGGER_S;
+            activeNavalSamCount += 1;
+            const samKind = s.shipClass === 'DDG' ? 'LR_SAM' : 'MR_SAM';
             this.tmpVecA.copy(s.vlsLocalOffset).applyEuler(s.root.rotation).add(s.pos);
             this.tmpDir.subVectors(playerPos, this.tmpVecA);
             this.tmpDir.y = Math.max(this.tmpDir.y, Math.hypot(this.tmpDir.x, this.tmpDir.z) * 0.58);
             this.tmpDir.normalize();
             this.tmpVecB.copy(this.tmpDir).multiplyScalar(205);
-            this.callbacks.onLaunchSam(this.tmpVecA, this.tmpVecB, this.tmpDir);
+            this.callbacks.onLaunchSam(this.tmpVecA, this.tmpVecB, this.tmpDir, samKind);
           }
         } else {
           s.samLocking = false;
@@ -1259,8 +1271,8 @@ export class EnemyFleetManager {
       shipClass === 'DDG' ? 'SAM+CIWS' : shipClass === 'FFG' ? 'SAM/CIWS' : 'UNARMED';
     const hasSam = shipClass === 'DDG' || shipClass === 'FFG';
     const samMaxRangeM = shipClass === 'DDG' ? DDG_SAM_MAX_RANGE_M : FFG_SAM_MAX_RANGE_M;
-    const samCooldownMin = shipClass === 'DDG' ? 8.0 : 14.0;
-    const samCooldownMax = shipClass === 'DDG' ? 12.0 : 18.0;
+    const samCooldownMin = shipClass === 'DDG' ? 16.0 : 20.0;
+    const samCooldownMax = shipClass === 'DDG' ? 22.0 : 26.0;
     const samLockDuration = shipClass === 'DDG' ? 2.2 : 2.6;
 
     let radarMesh: THREE.Mesh | null = null;

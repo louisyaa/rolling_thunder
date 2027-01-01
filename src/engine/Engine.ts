@@ -293,8 +293,8 @@ export class Engine {
       onSonicBoom: (banditPos, listenerPos, intensity) => {
         this.jetAudio.triggerSonicBoom(banditPos, listenerPos, intensity);
       },
-      onLaunchEnemyMissile: (origin, vel, dir) => {
-        this.weaponsSystem.spawnEnemyMissile(origin, vel, dir);
+      onLaunchEnemyMissile: (origin, vel, dir, kind) => {
+        this.weaponsSystem.spawnEnemyMissile(origin, vel, dir, kind);
       },
       onFireEnemyCannon: (origin, dir, banditVel) => {
         this.weaponsSystem.spawnEnemyTracer(origin, dir, banditVel);
@@ -314,8 +314,8 @@ export class Engine {
 
     // Phase 4 Naval Strike: Hostile 4-ship Flotilla (DDG / FFG / 2× Cargo) with Phalanx CIWS
     this.enemyFleetManager = new EnemyFleetManager({
-      onLaunchSam: (origin, vel, dir) => {
-        this.weaponsSystem.spawnEnemySam(origin, vel, dir);
+      onLaunchSam: (origin, vel, dir, kind) => {
+        this.weaponsSystem.spawnEnemyMissile(origin, vel, dir, kind);
       },
       onFireCiwsTracer: (origin, dir, atPlayer) => {
         this.weaponsSystem.spawnCiwsTracer(origin, dir, atPlayer);
@@ -1424,7 +1424,7 @@ export class Engine {
         flight.onDeck,
         this.tmpCarrierPos,
         this.camera.position,
-        this.weaponsSystem.getActiveEnemyMissileCount(),
+        this.weaponsSystem.getActiveBanditMissileCount(),
         darkFactor,
         this.weaponsSystem.getLockedBanditId()
       );
@@ -1437,7 +1437,7 @@ export class Engine {
         flight.onDeck,
         this.tmpCarrierPos,
         this.camera.position,
-        this.weaponsSystem.getActiveEnemyMissileCount(),
+        this.weaponsSystem.getActiveNavalSamCount(),
         darkFactor,
         this.weaponsSystem.getSnapshot().lockedShipId,
         this.weaponsSystem.getMissileSlots()

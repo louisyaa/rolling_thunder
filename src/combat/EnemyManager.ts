@@ -18,7 +18,8 @@ export interface EnemyManagerCallbacks {
   onLaunchEnemyMissile: (
     origin: THREE.Vector3,
     vel: THREE.Vector3,
-    dir: THREE.Vector3
+    dir: THREE.Vector3,
+    kind: 'BVR_AAM' | 'IR_AAM'
   ) => void;
   onFireEnemyCannon: (
     origin: THREE.Vector3,
@@ -54,6 +55,7 @@ export interface BanditEntity {
   sonicBoomCooldown: number;
   isLockingPlayer: boolean;
   lockTimer: number;
+  missileCooldown: number;
   gunBurstTimer: number;
   gunCooldownTimer: number;
   gunFireAccum: number;
@@ -69,6 +71,13 @@ export interface BanditEntity {
 
 const MAX_BANDITS = 4;
 const BANDIT_MAX_HP = 100;
+const BANDIT_GLOBAL_STAGGER_S = 6.0;
+const BANDIT_MISSILE_CD_MIN = 15.0;
+const BANDIT_MISSILE_CD_MAX = 21.0;
+const MAX_ACTIVE_BANDIT_MISSILES = 2;
+const BVR_AAM_MIN_RANGE_M = 4800;
+const BVR_AAM_MAX_RANGE_M = 13000;
+const IR_AAM_MIN_RANGE_M = 800;
 const ENEMY_CANNON_MUZZLE_VEL = 980;
 const GRAVITY = 9.81;
 const M_TO_FT = 3.28084;
@@ -269,6 +278,7 @@ export class EnemyManager {
         sonicBoomCooldown: 0,
         isLockingPlayer: false,
         lockTimer: 0,
+        missileCooldown: 6.5 + i * 2.5,
         gunBurstTimer: 0,
         gunCooldownTimer: 1.5 + i * 0.5,
         gunFireAccum: 0,
@@ -459,6 +469,7 @@ export class EnemyManager {
     for (let i = 0; i < this.bandits.length; i++) {
       this.bandits[i].isLockingPlayer = false;
       this.bandits[i].lockTimer = 0;
+      this.bandits[i].missileCooldown = 6.5 + i * 2.5;
       this.bandits[i].gunBurstTimer = 0;
       this.bandits[i].gunFireAccum = 0;
       this.bandits[i].gunCooldownTimer = 1.8;
@@ -528,6 +539,7 @@ export class EnemyManager {
       b.sonicBoomCooldown = 0;
       b.isLockingPlayer = false;
       b.lockTimer = 0;
+      b.missileCooldown = 6.5 + i * 2.5;
       b.gunBurstTimer = 0;
       b.gunFireAccum = 0;
       b.gunCooldownTimer = 1.4 + i * 0.5;
@@ -663,7 +675,6 @@ export class EnemyManager {
     this.navPoints.visible = this.aliveCount > 0;
 
     const engagePlayer = playerPhase === 'AIRBORNE' && !playerOnDeck;
-    const maxEnemyMissiles = this.waveNumber >= 2 ? 2 : 1;
     let anyLocking = false;
 
     for (let i = 0; i < MAX_BANDITS; i++) {
@@ -877,14 +888,19 @@ export class EnemyManager {
         b.prevAheadOfMachCone = false;
       }
 
-      // 7. Occasional enemy missile launch with RWR radar-lock telegraph
+      if (b.missileCooldown > 0) {
+        b.missileCooldown = Math.max(0, b.missileCooldown - dt);
+      }
+
+      // 7. Occasional enemy missile launch with RWR radar-lock telegraph (BVR-AAM or IR-AAM)
       if (
         engagePlayer &&
         this.playerLaunchGraceTimer <= 0 &&
         this.globalMissileCooldown <= 0 &&
-        activeEnemyMissileCount < maxEnemyMissiles &&
-        distToPlayer > 1450 &&
-        distToPlayer < 8500
+        b.missileCooldown <= 0 &&
+        activeEnemyMissileCount < MAX_ACTIVE_BANDIT_MISSILES &&
+        distToPlayer >= IR_AAM_MIN_RANGE_M &&
+        distToPlayer <= BVR_AAM_MAX_RANGE_M
       ) {
         this.tmpToTarget.subVectors(playerPos, b.pos).divideScalar(Math.max(distToPlayer, 1));
         const offNoseDeg = Math.acos(THREE.MathUtils.clamp(b.dir.dot(this.tmpToTarget), -1, 1)) * RAD_TO_DEG;
@@ -895,11 +911,17 @@ export class EnemyManager {
           if (b.lockTimer >= 2.2) {
             b.lockTimer = 0;
             b.isLockingPlayer = false;
-            this.globalMissileCooldown = 11.5 + Math.random() * 4.0;
+            const isBvr = distToPlayer >= BVR_AAM_MIN_RANGE_M;
+            const kind = isBvr ? 'BVR_AAM' : 'IR_AAM';
+            b.missileCooldown =
+              BANDIT_MISSILE_CD_MIN +
+              Math.random() * (BANDIT_MISSILE_CD_MAX - BANDIT_MISSILE_CD_MIN);
+            this.globalMissileCooldown = BANDIT_GLOBAL_STAGGER_S;
             this.tmpMslOrigin.copy(b.pos).addScaledVector(b.dir, 6.0);
             this.tmpMslOrigin.y -= 1.2;
             this.tmpMslVel.copy(b.vel).addScaledVector(b.dir, 95);
-            this.callbacks.onLaunchEnemyMissile(this.tmpMslOrigin, this.tmpMslVel, b.dir);
+            this.callbacks.onLaunchEnemyMissile(this.tmpMslOrigin, this.tmpMslVel, b.dir, kind);
+            activeEnemyMissileCount += 1;
           }
         } else {
           b.isLockingPlayer = false;

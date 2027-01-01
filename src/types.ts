@@ -83,6 +83,8 @@ export type WeaponMode = 'GUN' | 'AIM-9X' | 'AIM-120' | 'HARPOON' | 'MK-83';
 
 export type ShipClass = 'DDG' | 'FFG' | 'CARGO';
 
+export type EnemyMissileKind = 'LR_SAM' | 'MR_SAM' | 'BVR_AAM' | 'IR_AAM';
+
 export interface Vec3Like {
   x: number;
   y: number;
@@ -134,6 +136,7 @@ export interface RadarMissileBlip {
   active: boolean;
   friendly: boolean;
   isHarpoon: boolean;
+  enemyKind: EnemyMissileKind | null;
   x: number;
   y: number;
   z: number;
@@ -214,6 +217,7 @@ export interface CombatHudSnapshot {
   nearestThreatDistM: number;
   nearestThreatPos: Vec3Like;
   nearestThreatIsSam: boolean;
+  nearestThreatKind: EnemyMissileKind | null;
   playerBreakingHard: boolean;
   rwrLockedByEnemy: boolean;
   bandits: readonly RadarBanditBlip[];
