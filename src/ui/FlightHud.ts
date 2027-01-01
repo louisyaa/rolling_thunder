@@ -10,6 +10,8 @@ const HUD_RED = '#ff4d4d';
 const HUD_CYAN = '#47f0ff';
 const HUD_AIM9X = '#d9ff4d';
 const HUD_AIM120 = '#38e8ff';
+const HUD_HARPOON = '#ff9e2c';
+const HUD_MK83 = '#ffd166';
 const JHMCS_ARC_ANGLES = [0, Math.PI * 0.5, Math.PI, Math.PI * 1.5] as const;
 
 // Static normalized outer-corner canopy crack segments (strictly within outer ~14% corners)
@@ -119,6 +121,8 @@ export class FlightHud {
     sy: 0,
     offFrame: false,
   };
+  private lastVelVecX = 0;
+  private lastVelVecY = 0;
 
   constructor(hostRoot: HTMLElement, actions: FlightHudActions) {
     this.actions = actions;
@@ -176,12 +180,15 @@ export class FlightHud {
         <span>MIL (84%) / IDLE</span><strong>X / Z</strong>
         <span>Cat 1 Launch (&ge;85% AB)</span><strong>Space</strong>
         <span>Fire Weapon (Air)</span><strong>Space</strong>
-        <span>Weapon Cycle (Gun/9X/120)</span><strong>Tab / U</strong>
+        <span>Weapon Cycle</span><strong>Tab / U &middot; 5 Wpns</strong>
         <span>AIM-9X (IR Close / Look)</span><strong>6 km &middot; JHMCS</strong>
         <span>AIM-120 (Radar Long / [T])</span><strong>18 km &middot; BVR</strong>
+        <span>HARPOON (4&times; Anti-Ship)</span><strong>24 km &middot; Sea-Skim</strong>
+        <span>MK-83 (8&times; CCIP Bombs)</span><strong>Dive &middot; CCIP</strong>
         <span>Lock / Cycle Target</span><strong>T</strong>
         <span>Flares / Chaff</span><strong>C</strong>
         <span>Toggle Bandits (&infin; Ammo)</span><strong>K</strong>
+        <span>Toggle Naval Fleet</span><strong>N</strong>
         <span>Free-Look / Ptr-Lock</span><strong>Mouse Drag / V</strong>
         <span>Center View</span><strong>Dbl-Click / MMB / 0</strong>
         <span>Pitch (Nose Up/Dn)</span><strong>S / W &nbsp;(&darr;/&uarr;)</strong>
@@ -645,15 +652,22 @@ export class FlightHud {
           ? `GUN ${inf ? '∞' : combat.gunAmmo}`
           : combat.weaponMode === 'AIM-9X'
             ? `9X IR ${inf ? '∞' : combat.aim9xAmmo}`
-            : `120 BVR ${inf ? '∞' : combat.aim120Ammo}`;
+            : combat.weaponMode === 'AIM-120'
+              ? `120 BVR ${inf ? '∞' : combat.aim120Ammo}`
+              : combat.weaponMode === 'HARPOON'
+                ? `HARP ${combat.harpoonAmmo}`
+                : `MK83 ${combat.mk83Ammo}`;
       const isEmpty =
-        !inf &&
-        ((combat.weaponMode === 'GUN' && combat.gunAmmo === 0) ||
-          (combat.weaponMode === 'AIM-9X' && combat.aim9xAmmo === 0) ||
-          (combat.weaponMode === 'AIM-120' && combat.aim120Ammo === 0));
+        (combat.weaponMode === 'GUN' && !inf && combat.gunAmmo === 0) ||
+        (combat.weaponMode === 'AIM-9X' && !inf && combat.aim9xAmmo === 0) ||
+        (combat.weaponMode === 'AIM-120' && !inf && combat.aim120Ammo === 0) ||
+        (combat.weaponMode === 'HARPOON' && combat.harpoonAmmo === 0) ||
+        (combat.weaponMode === 'MK-83' && combat.mk83Ammo === 0);
       ctx.fillStyle = isEmpty ? HUD_RED : this.getWeaponAccentColor(combat.weaponMode);
+      const shipTag =
+        combat.fleetEnabled || combat.shipsSunkCount > 0 ? `  ·  SHP ${combat.shipsSunkCount}` : '';
       ctx.fillText(
-        `${wTag}  ·  FLR ${inf ? '∞' : combat.flares}  ·  SPL ${combat.splashCount}`,
+        `${wTag}  ·  FLR ${inf ? '∞' : combat.flares}  ·  SPL ${combat.splashCount}${shipTag}`,
         cx,
         cy + r + 36
       );
@@ -727,6 +741,8 @@ export class FlightHud {
   private getWeaponAccentColor(mode: CombatHudSnapshot['weaponMode']): string {
     if (mode === 'AIM-9X') return HUD_AIM9X;
     if (mode === 'AIM-120') return HUD_AIM120;
+    if (mode === 'HARPOON') return HUD_HARPOON;
+    if (mode === 'MK-83') return HUD_MK83;
     return HUD_GREEN;
   }
 
@@ -790,6 +806,19 @@ export class FlightHud {
       title = 'AIM-120 AMRAAM · RADAR BVR (18 KM)';
       countStr = `120 ${inf ? '∞' : combat.aim120Ammo}`;
       subline = `${hpStr} · ${combat.lockedBanditId !== null && combat.lockedInRange ? 'RDR LOCK [SPACE]' : '[T] RDR LOCK'} · FLR ${flrStr} · SPL ${combat.splashCount}`;
+    } else if (mode === 'HARPOON') {
+      title = 'AGM-84D HARPOON · ANTI-SHIP SEA-SKIM (24 KM)';
+      countStr = `HARP ${combat.harpoonAmmo}`;
+      const lockCue = combat.lockedShipId !== null && combat.lockedShipInRange
+        ? `LOCK ${combat.lockedShipCode ?? 'SHIP'} [SPACE]`
+        : combat.fleetEnabled
+          ? '[T] SHIP LOCK'
+          : '[N] FLEET OFF';
+      subline = `${hpStr} · ${lockCue} · SHIPS ${combat.shipsSunkCount} · FLR ${flrStr}`;
+    } else if (mode === 'MK-83') {
+      title = 'MK-83 1000LB · CCIP FREE-FALL BOMB';
+      countStr = `MK83 ${combat.mk83Ammo}`;
+      subline = `${hpStr} · CCIP LIVE · DIVE & [SPACE] · SHIPS ${combat.shipsSunkCount} · FLR ${flrStr}`;
     } else {
       title = 'M61A2 20MM · EEGS';
       countStr = `GUN ${inf ? '∞' : combat.gunAmmo}`;
@@ -1056,6 +1085,9 @@ export class FlightHud {
         vy = THREE.MathUtils.clamp(vy, minY, maxY);
       }
     }
+
+    this.lastVelVecX = vx;
+    this.lastVelVecY = vy;
 
     const s = frame.scale;
     const r = 6.5 * s;
@@ -1358,22 +1390,31 @@ export class FlightHud {
     ctx.textAlign = 'left';
     if (combat) {
       const inf = combat.infiniteAmmo;
+      const isNaval = combat.weaponMode === 'HARPOON' || combat.weaponMode === 'MK-83';
       const wAmmo =
         combat.weaponMode === 'GUN'
           ? combat.gunAmmo
           : combat.weaponMode === 'AIM-9X'
             ? combat.aim9xAmmo
-            : combat.aim120Ammo;
+            : combat.weaponMode === 'AIM-120'
+              ? combat.aim120Ammo
+              : combat.weaponMode === 'HARPOON'
+                ? combat.harpoonAmmo
+                : combat.mk83Ammo;
       const wText =
         combat.weaponMode === 'GUN'
           ? `GUN ${inf ? '∞' : wAmmo}`
           : combat.weaponMode === 'AIM-9X'
             ? `9X IR ${inf ? '∞' : wAmmo}`
-            : `120 BVR ${inf ? '∞' : wAmmo}`;
+            : combat.weaponMode === 'AIM-120'
+              ? `120 BVR ${inf ? '∞' : wAmmo}`
+              : combat.weaponMode === 'HARPOON'
+                ? `HARP ${wAmmo}`
+                : `MK83 ${wAmmo}`;
       ctx.fillStyle =
-        !inf && wAmmo === 0
+        (!inf || isNaval) && wAmmo === 0
           ? HUD_RED
-          : !inf && wAmmo <= 1 && combat.weaponMode !== 'GUN'
+          : (!inf || isNaval) && wAmmo <= 1 && combat.weaponMode !== 'GUN'
             ? HUD_AMBER
             : this.getWeaponAccentColor(combat.weaponMode);
       ctx.fillText(wText, lx, by - 40 * s);
@@ -1446,7 +1487,11 @@ export class FlightHud {
             : HUD_GREEN;
       ctx.fillText(`FLR ${inf ? '∞' : combat.flares}`, rx, by - 40 * s);
       ctx.fillStyle = combat.splashCount > 0 ? HUD_CYAN : HUD_GREEN_SOFT;
-      ctx.fillText(`SPLASH ${combat.splashCount}`, rx, by - 26 * s);
+      const rightScore =
+        combat.fleetEnabled || combat.shipsSunkCount > 0
+          ? `SPL ${combat.splashCount} · SHP ${combat.shipsSunkCount}`
+          : `SPLASH ${combat.splashCount}`;
+      ctx.fillText(rightScore, rx, by - 26 * s);
     } else if (flight.engineFire) {
       ctx.fillStyle = HUD_RED;
       ctx.fillText(`ENG FIRE ${Math.round(flight.playerHealth)}%`, rx, by - 26 * s);
@@ -1746,6 +1791,7 @@ export class FlightHud {
       this.drawBanner(ctx, 'STALL WARNING — LOWER NOSE / ADD POWER', null, HUD_RED, bannerY, pulse);
     }
 
+    let bannerOffset = drewPrimaryBanner ? 54 : 0;
     if (combat && combat.waveBannerTimer > 0 && combat.waveBannerText) {
       const waveCol = combat.waveBannerText.startsWith('COMBAT MODE')
         ? HUD_AIM9X
@@ -1755,8 +1801,26 @@ export class FlightHud {
         combat.waveBannerText,
         null,
         waveCol,
-        drewPrimaryBanner ? bannerY + 54 : bannerY,
+        bannerY + bannerOffset,
         Math.min(1, combat.waveBannerTimer)
+      );
+      bannerOffset += 40;
+    }
+
+    if (combat && combat.navalNoticeTimer > 0 && combat.navalNoticeText) {
+      const nCol =
+        combat.navalNoticeKind === 'INTERCEPT' || combat.navalNoticeKind === 'ALERT'
+          ? HUD_RED
+          : combat.navalNoticeKind === 'SUNK'
+            ? HUD_CYAN
+            : HUD_HARPOON;
+      this.drawBanner(
+        ctx,
+        combat.navalNoticeText,
+        null,
+        nCol,
+        bannerY + bannerOffset,
+        Math.min(1, combat.navalNoticeTimer)
       );
     }
   }
@@ -2047,6 +2111,139 @@ export class FlightHud {
           }
         }
       }
+    } else if (combat.weaponMode === 'HARPOON') {
+      if (isJhmcs) {
+        ctx.fillStyle = HUD_HARPOON;
+        ctx.shadowColor = 'rgba(255, 158, 44, 0.55)';
+        ctx.shadowBlur = 5;
+        ctx.font = this.getFont(700, Math.max(8.5, Math.round(10 * s)));
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText('HARPOON · LOOK FWD', this.cssW * 0.5, this.cssH * 0.5 + 108);
+      } else {
+        const br = Math.min(54 * s, (frame.right - frame.left) * 0.16);
+        const corner = 12 * s;
+        ctx.strokeStyle = HUD_HARPOON;
+        ctx.fillStyle = HUD_HARPOON;
+        ctx.shadowColor = 'rgba(255, 158, 44, 0.55)';
+        ctx.shadowBlur = 6;
+        ctx.lineWidth = (combat.lockedShipInRange ? 2.1 : 1.5) * s;
+        ctx.setLineDash([]);
+        // Corner anti-ship search brackets
+        ctx.beginPath();
+        ctx.moveTo(boreX - br, boreY - br + corner);
+        ctx.lineTo(boreX - br, boreY - br);
+        ctx.lineTo(boreX - br + corner, boreY - br);
+        ctx.moveTo(boreX + br - corner, boreY - br);
+        ctx.lineTo(boreX + br, boreY - br);
+        ctx.lineTo(boreX + br, boreY - br + corner);
+        ctx.moveTo(boreX - br, boreY + br - corner);
+        ctx.lineTo(boreX - br, boreY + br);
+        ctx.lineTo(boreX - br + corner, boreY + br);
+        ctx.moveTo(boreX + br - corner, boreY + br);
+        ctx.lineTo(boreX + br, boreY + br);
+        ctx.lineTo(boreX + br, boreY + br - corner);
+        ctx.stroke();
+
+        ctx.font = this.getFont(700, Math.max(8, Math.round(9.5 * s)));
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText('24 KM SEA-SKIM', boreX, boreY + br + 5 * s);
+      }
+    } else if (combat.weaponMode === 'MK-83' && combat.ccipValid && !isJhmcs) {
+      // Authentic CCIP Bomb Fall Line descending from velocity vector to live impact point
+      const fpmX = this.lastVelVecX;
+      const fpmY = this.lastVelVecY;
+      this.tmpWorldPt.set(combat.ccipImpactPos.x, combat.ccipImpactPos.y, combat.ccipImpactPos.z);
+      this.tmpInvCamQuat.copy(camera.quaternion).invert();
+      this.tmpCamLocal.copy(this.tmpWorldPt).sub(camera.position).applyQuaternion(this.tmpInvCamQuat);
+
+      let ix = fpmX;
+      let iy = frame.bottom + 240;
+      const inFront = this.tmpCamLocal.z < -1.0;
+      if (inFront) {
+        this.tmpProj.copy(this.tmpWorldPt).project(camera);
+        ix = (this.tmpProj.x * 0.5 + 0.5) * this.cssW;
+        iy = (-this.tmpProj.y * 0.5 + 0.5) * this.cssH;
+      }
+
+      const pad = 14 * s;
+      const onGlass =
+        inFront &&
+        ix >= frame.left + pad &&
+        ix <= frame.right - pad &&
+        iy >= frame.top + pad &&
+        iy <= frame.bottom - pad;
+
+      ctx.strokeStyle = HUD_MK83;
+      ctx.fillStyle = HUD_MK83;
+      ctx.shadowColor = 'rgba(255, 209, 102, 0.58)';
+      ctx.shadowBlur = 5;
+
+      if (onGlass) {
+        // Solid Bomb Fall Line from velocity vector to live CCIP impact pipper
+        ctx.lineWidth = 1.6 * s;
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(fpmX, fpmY + 7 * s);
+        ctx.lineTo(ix, iy);
+        ctx.stroke();
+
+        // Crisp CCIP Impact Cross & Pipper Circle
+        const pr = 12 * s;
+        ctx.lineWidth = 1.85 * s;
+        ctx.beginPath();
+        ctx.arc(ix, iy, pr, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(ix - pr - 6 * s, iy);
+        ctx.lineTo(ix - pr + 3 * s, iy);
+        ctx.moveTo(ix + pr - 3 * s, iy);
+        ctx.lineTo(ix + pr + 6 * s, iy);
+        ctx.moveTo(ix, iy - pr - 6 * s);
+        ctx.lineTo(ix, iy - pr + 3 * s);
+        ctx.moveTo(ix, iy + pr - 3 * s);
+        ctx.lineTo(ix, iy + pr + 6 * s);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(ix, iy, 2.2 * s, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.font = this.getFont(700, Math.max(8, Math.round(9 * s)));
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText(`CCIP ${combat.ccipTimeOfFlight.toFixed(1)}S`, ix, iy + pr + 7 * s);
+      } else {
+        // Dashed Bomb Fall Line down toward bottom edge of HUD glass (pitch down onto target!)
+        const dx = ix - fpmX;
+        const dy = Math.max(20, iy - fpmY);
+        const targetEdgeY = frame.bottom - 22 * s;
+        const frac = THREE.MathUtils.clamp((targetEdgeY - fpmY) / dy, 0.1, 1.0);
+        const ex = THREE.MathUtils.clamp(fpmX + dx * frac, frame.left + 20 * s, frame.right - 20 * s);
+        const ey = fpmY + dy * frac;
+
+        ctx.lineWidth = 1.5 * s;
+        ctx.setLineDash([6 * s, 5 * s]);
+        ctx.beginPath();
+        ctx.moveTo(fpmX, fpmY + 7 * s);
+        ctx.lineTo(ex, ey);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Horizontal delay/solution cue bar near bottom of line
+        ctx.lineWidth = 2.0 * s;
+        ctx.beginPath();
+        ctx.moveTo(ex - 14 * s, ey);
+        ctx.lineTo(ex + 14 * s, ey);
+        ctx.stroke();
+
+        ctx.font = this.getFont(700, Math.max(8, Math.round(9 * s)));
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText('CCIP ↓', ex, ey + 4 * s);
+      }
     }
     ctx.restore();
     void elapsed;
@@ -2212,6 +2409,107 @@ export class FlightHud {
       }
     }
 
+    // 1b. Hostile Naval Surface Ships (distinct orange/amber squares, not air bandit diamonds)
+    if (combat.fleetEnabled) {
+      for (let i = 0; i < combat.ships.length; i++) {
+        const sh = combat.ships[i];
+        if (!sh.active || sh.sinking) continue;
+        this.projectTargetPoint(sh.x, sh.y, sh.z, camera, frame, minX, maxX, minY, maxY, halfW, halfH, fcx, fcy);
+        const distNm = camera.position.distanceTo(this.tmpWorldPt) / 1852;
+        const isLocked = combat.weaponMode === 'HARPOON' && combat.lockedShipId === sh.id;
+
+        if (isLocked) {
+          const r = 13 * s;
+          const tick = 4.5 * s;
+          ctx.strokeStyle = HUD_HARPOON;
+          ctx.fillStyle = HUD_HARPOON;
+          ctx.shadowColor = 'rgba(255, 158, 44, 0.65)';
+          ctx.shadowBlur = 6;
+          ctx.lineWidth = 2.1 * s;
+          ctx.strokeRect(p.drawX - r, p.drawY - r, r * 2, r * 2);
+
+          // Corner bracket reinforcement ticks
+          ctx.beginPath();
+          ctx.moveTo(p.drawX - r - 2.5 * s, p.drawY - r + tick);
+          ctx.lineTo(p.drawX - r - 2.5 * s, p.drawY - r - 2.5 * s);
+          ctx.lineTo(p.drawX - r + tick, p.drawY - r - 2.5 * s);
+          ctx.moveTo(p.drawX + r + 2.5 * s, p.drawY - r + tick);
+          ctx.lineTo(p.drawX + r + 2.5 * s, p.drawY - r - 2.5 * s);
+          ctx.lineTo(p.drawX + r - tick, p.drawY - r - 2.5 * s);
+          ctx.moveTo(p.drawX - r - 2.5 * s, p.drawY + r - tick);
+          ctx.lineTo(p.drawX - r - 2.5 * s, p.drawY + r + 2.5 * s);
+          ctx.lineTo(p.drawX - r + tick, p.drawY + r + 2.5 * s);
+          ctx.moveTo(p.drawX + r + 2.5 * s, p.drawY + r - tick);
+          ctx.lineTo(p.drawX + r + 2.5 * s, p.drawY + r + 2.5 * s);
+          ctx.lineTo(p.drawX + r - tick, p.drawY + r + 2.5 * s);
+          ctx.stroke();
+
+          if (p.offFrame) {
+            const ang = Math.atan2(p.sy - frame.cy, p.sx - frame.cx);
+            ctx.save();
+            ctx.translate(p.drawX + Math.cos(ang) * (r + 7 * s), p.drawY + Math.sin(ang) * (r + 7 * s));
+            ctx.rotate(ang);
+            ctx.beginPath();
+            ctx.moveTo(6 * s, 0);
+            ctx.lineTo(-3 * s, -4 * s);
+            ctx.lineTo(-3 * s, 4 * s);
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+          }
+
+          ctx.font = this.getFont(700, Math.max(8, Math.round(9.5 * s)));
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'top';
+          ctx.fillText(`${sh.code} · ${combat.lockedShipDistanceNm.toFixed(1)}NM`, p.drawX, p.drawY + r + 4 * s);
+
+          ctx.textBaseline = 'bottom';
+          ctx.fillText('SHIP LOCK', p.drawX, p.drawY - r - 4 * s);
+          if (combat.shipShootCue && Math.sin(elapsed * 16) > -0.3) {
+            ctx.fillText('SHOOT', p.drawX, p.drawY - r - 16 * s);
+          }
+        } else {
+          const r = 7.5 * s;
+          ctx.strokeStyle = HUD_HARPOON;
+          ctx.fillStyle = HUD_HARPOON;
+          ctx.shadowColor = 'rgba(255, 158, 44, 0.45)';
+          ctx.shadowBlur = 4;
+          ctx.lineWidth = 1.5 * s;
+          ctx.strokeRect(p.drawX - r, p.drawY - r, r * 2, r * 2);
+
+          // Subtle center waterline dash
+          ctx.beginPath();
+          ctx.moveTo(p.drawX - r * 0.55, p.drawY);
+          ctx.lineTo(p.drawX + r * 0.55, p.drawY);
+          ctx.stroke();
+
+          if (p.offFrame) {
+            const ang = Math.atan2(p.sy - frame.cy, p.sx - frame.cx);
+            ctx.save();
+            ctx.translate(p.drawX + Math.cos(ang) * (r + 5 * s), p.drawY + Math.sin(ang) * (r + 5 * s));
+            ctx.rotate(ang);
+            ctx.beginPath();
+            ctx.moveTo(5 * s, 0);
+            ctx.lineTo(-3 * s, -3 * s);
+            ctx.lineTo(-3 * s, 3 * s);
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+          } else {
+            ctx.font = this.getFont(600, Math.max(7.5, Math.round(8.5 * s)));
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'top';
+            ctx.fillText(`${sh.code} ${distNm.toFixed(1)}`, p.drawX, p.drawY + r + 2 * s);
+            if (sh.crippled) {
+              ctx.fillStyle = HUD_RED;
+              ctx.textBaseline = 'bottom';
+              ctx.fillText('DMG', p.drawX, p.drawY - r - 2 * s);
+            }
+          }
+        }
+      }
+    }
+
     // 2. Incoming Enemy Missiles (flashing red warning triangles)
     const mBlink = Math.sin(elapsed * 22) > -0.2;
     if (mBlink) {
@@ -2330,8 +2628,14 @@ export class FlightHud {
             ? `GUN ${combat.infiniteAmmo ? '∞' : combat.gunAmmo}`
             : combat.weaponMode === 'AIM-9X'
               ? `9X IR ${combat.infiniteAmmo ? '∞' : combat.aim9xAmmo}`
-              : `120 BVR ${combat.infiniteAmmo ? '∞' : combat.aim120Ammo}`
-        }  ·  FLR ${combat.infiniteAmmo ? '∞' : combat.flares}  ·  SPL ${combat.splashCount}`
+              : combat.weaponMode === 'AIM-120'
+                ? `120 BVR ${combat.infiniteAmmo ? '∞' : combat.aim120Ammo}`
+                : combat.weaponMode === 'HARPOON'
+                  ? `HARP ${combat.harpoonAmmo}`
+                  : `MK83 ${combat.mk83Ammo}`
+        }  ·  FLR ${combat.infiniteAmmo ? '∞' : combat.flares}  ·  SPL ${combat.splashCount}${
+          combat.fleetEnabled || combat.shipsSunkCount > 0 ? `  ·  SHP ${combat.shipsSunkCount}` : ''
+        }`
       : '';
 
     const text = `IAS ${Math.round(flight.airspeedKts)} KTS${machTag}  ·  ALT ${Math.round(

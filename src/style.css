@@ -66,7 +66,7 @@ body,
   position: fixed;
   top: var(--hud-pad);
   left: var(--hud-pad);
-  max-width: min(585px, calc(100vw - 24px));
+  max-width: min(705px, calc(100vw - 24px));
   padding: 9px 11px;
   display: flex;
   flex-direction: column;
@@ -159,6 +159,11 @@ body,
 .rt-menu-pill-dot.is-bandits {
   background: #ff4d4d;
   box-shadow: 0 0 8px rgba(255, 77, 77, 0.95);
+}
+
+.rt-menu-pill-dot.is-fleet {
+  background: #ff9e2c;
+  box-shadow: 0 0 8px rgba(255, 158, 44, 0.95);
 }
 
 .rt-menu-pill-dot.is-audio-locked {
@@ -308,6 +313,30 @@ body,
   border-color: #fb7185;
   color: #fef3c7;
   box-shadow: 0 0 16px rgba(245, 158, 11, 0.5), inset 0 0 10px rgba(239, 68, 68, 0.32);
+}
+
+.rt-btn-fleet-off {
+  border-color: rgba(148, 179, 209, 0.28);
+  background: rgba(20, 31, 46, 0.76);
+  color: #9fb4ca;
+}
+
+.rt-btn-fleet-off:hover {
+  border-color: rgba(255, 158, 44, 0.72);
+  color: #fed7aa;
+}
+
+.rt-btn-fleet-on {
+  border-color: rgba(255, 158, 44, 0.9);
+  background: linear-gradient(180deg, rgba(255, 158, 44, 0.28), rgba(234, 88, 12, 0.28));
+  color: #ffedd5;
+  box-shadow: 0 0 12px rgba(255, 158, 44, 0.36), inset 0 0 8px rgba(234, 88, 12, 0.25);
+}
+
+.rt-btn-fleet-on:hover {
+  border-color: #ff9e2c;
+  color: #fff7ed;
+  box-shadow: 0 0 16px rgba(255, 158, 44, 0.5), inset 0 0 10px rgba(234, 88, 12, 0.34);
 }
 
 /* Top-right [F3] Telemetry & Drop-In Assets panel */

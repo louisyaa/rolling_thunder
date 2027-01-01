@@ -52,6 +52,7 @@ export class Overlay {
   private phaseEl!: HTMLElement;
   private audioButton!: HTMLButtonElement;
   private banditsButton!: HTMLButtonElement;
+  private fleetButton!: HTMLButtonElement;
   private f3ToggleButton!: HTMLButtonElement;
   private telemetryPanel!: HTMLElement;
 
@@ -199,6 +200,18 @@ export class Overlay {
       this.engine.toggleBandits();
     });
     seaGroup.appendChild(this.banditsButton);
+
+    this.fleetButton = document.createElement('button');
+    this.fleetButton.type = 'button';
+    this.fleetButton.className = 'rt-btn rt-btn-fleet rt-btn-fleet-off';
+    this.fleetButton.textContent = '[N] FLEET: OFF';
+    this.fleetButton.title =
+      'Free Flight — Click or press [N] to spawn Enemy Naval Flotilla (DDG / FFG / 2× Cargo)';
+    this.fleetButton.addEventListener('click', () => {
+      this.fleetButton.blur();
+      this.engine.toggleFleet();
+    });
+    seaGroup.appendChild(this.fleetButton);
 
     this.f3ToggleButton = document.createElement('button');
     this.f3ToggleButton.type = 'button';
@@ -384,11 +397,20 @@ export class Overlay {
     }
 
     const banditsOn = Boolean(snap.combat?.combatEnabled);
-    this.phaseEl.textContent = banditsOn ? 'CVN-76 // COMBAT OPS' : 'CVN-76 // FREE FLIGHT';
+    const fleetOn = Boolean(snap.combat?.fleetEnabled);
+    this.phaseEl.textContent =
+      banditsOn && fleetOn
+        ? 'CVN-76 // AIR + SEA OPS'
+        : banditsOn
+          ? 'CVN-76 // COMBAT OPS'
+          : fleetOn
+            ? 'CVN-76 // NAVAL STRIKE'
+            : 'CVN-76 // FREE FLIGHT';
     this.menuPillDot.classList.toggle('is-bandits', banditsOn);
+    this.menuPillDot.classList.toggle('is-fleet', !banditsOn && fleetOn);
     this.menuPillDot.classList.toggle(
       'is-audio-locked',
-      !banditsOn && !snap.audio.muted && !snap.audio.unlocked
+      !banditsOn && !fleetOn && !snap.audio.muted && !snap.audio.unlocked
     );
     this.banditsButton.classList.remove('rt-btn-bandits-off', 'rt-btn-bandits-on');
     if (banditsOn) {
@@ -401,6 +423,19 @@ export class Overlay {
       this.banditsButton.title =
         'Free Flight — Click or press [K] to spawn Bandits (∞ Ammo)';
       this.banditsButton.classList.add('rt-btn-bandits-off');
+    }
+
+    this.fleetButton.classList.remove('rt-btn-fleet-off', 'rt-btn-fleet-on');
+    if (fleetOn) {
+      this.fleetButton.textContent = '[N] FLEET: ON';
+      this.fleetButton.title =
+        'Enemy Naval Flotilla Active (DDG / FFG / 2× Cargo) — Click or press [N] to remove';
+      this.fleetButton.classList.add('rt-btn-fleet-on');
+    } else {
+      this.fleetButton.textContent = '[N] FLEET: OFF';
+      this.fleetButton.title =
+        'Sea Lanes Clear — Click or press [N] to spawn Enemy Naval Flotilla';
+      this.fleetButton.classList.add('rt-btn-fleet-off');
     }
 
     this.f3ToggleButton.classList.toggle('is-active', this.telemetryVisible);

@@ -4,6 +4,7 @@ import { AssetRegistry } from '../assets/AssetProbe';
 import { AudioCore } from '../audio/AudioCore';
 import { JetAudio } from '../audio/JetAudio';
 import { StormAudio } from '../audio/StormAudio';
+import { EnemyFleetManager } from '../combat/EnemyFleetManager';
 import { EnemyManager } from '../combat/EnemyManager';
 import { WeaponsSystem } from '../combat/WeaponsSystem';
 import { Cockpit } from '../flight/Cockpit';
@@ -60,6 +61,7 @@ export class Engine {
   private readonly cockpit: Cockpit;
   private readonly flightHud: FlightHud;
   private readonly enemyManager: EnemyManager;
+  private readonly enemyFleetManager: EnemyFleetManager;
   private readonly weaponsSystem: WeaponsSystem;
 
   private readonly unsubRegistry: () => void;
@@ -214,6 +216,7 @@ export class Engine {
         this.jetAudio.playCatapultLaunch();
         this.weaponsSystem.disarmTriggerUntilRelease();
         this.enemyManager.notifyPlayerLaunched();
+        this.enemyFleetManager.notifyPlayerLaunched();
       },
       onMechanicalToggle: (kind) => {
         this.jetAudio.playMechanicalClunk(kind);
@@ -235,6 +238,7 @@ export class Engine {
         this.jetAudio?.reset();
         this.weaponsSystem.resetOnCat1();
         this.enemyManager.clearThreatLocks();
+        this.enemyFleetManager.clearThreatLocks();
         this.chaseInitialized = false;
         this.hasPrevPlayerPos = false;
         this.prevChaseAheadOfMachCone = false;
@@ -271,13 +275,46 @@ export class Engine {
     });
     this.scene.add(this.enemyManager.group);
 
+    // Phase 4 Naval Strike: Hostile 4-ship Flotilla (DDG / FFG / 2× Cargo) with Phalanx CIWS
+    this.enemyFleetManager = new EnemyFleetManager({
+      onLaunchSam: (origin, vel, dir) => {
+        this.weaponsSystem.spawnEnemySam(origin, vel, dir);
+      },
+      onFireCiwsTracer: (origin, dir, atPlayer) => {
+        this.weaponsSystem.spawnCiwsTracer(origin, dir, atPlayer);
+      },
+      onHarpoonIntercepted: (slotIndex) => {
+        this.weaponsSystem.interceptHarpoon(slotIndex);
+      },
+      onShipDamaged: (hitPos) => {
+        this.weaponsSystem.spawnHitSparks(hitPos, this.tmpCarrierPos);
+      },
+      onShipSunk: (pos, shipName) => {
+        this.weaponsSystem.spawnShipSinkingBlast(pos, shipName);
+        this.jetAudio.playNavalExplosion(pos, this.camera.position, 1.5, true);
+      },
+      onShipSecondaryBlast: (pos) => {
+        this.weaponsSystem.spawnExplosion(pos, 1.15);
+        this.jetAudio.playNavalExplosion(pos, this.camera.position, 1.15, false);
+      },
+      onEmitSmoke: (pos, vel, dark, sizeStart, sizeEnd, life) => {
+        this.weaponsSystem.emitSmokePuff(pos, vel, dark, sizeStart, sizeEnd, life);
+      },
+    });
+    this.scene.add(this.enemyFleetManager.group);
+    this.scene.add(this.enemyFleetManager.vfxGroup);
+
     this.weaponsSystem = new WeaponsSystem({
       onGunShake: (amt) => {
         this.flightPhysics.applyExternalShake(amt);
       },
       onMissileLaunch: (kind) => {
         this.jetAudio.playMissileLaunch(kind);
-        this.flightPhysics.applyExternalShake(0.32);
+        this.flightPhysics.applyExternalShake(kind === 'HARPOON' ? 0.36 : 0.32);
+      },
+      onBombDrop: () => {
+        this.jetAudio.playBombRelease();
+        this.flightPhysics.applyExternalShake(0.24);
       },
       onFlarePop: () => {
         this.jetAudio.playFlarePop();
@@ -328,8 +365,14 @@ export class Engine {
       onPlayerMidairCollision: (impactPos) => {
         this.triggerPlayerDestruction('COLLISION', impactPos);
       },
+      onNavalExplosion: (pos, intensity, isWaterGeyser) => {
+        this.jetAudio.playNavalExplosion(pos, this.camera.position, intensity, isWaterGeyser);
+      },
       onToggleOrSpawnWave: () => {
         this.toggleBandits();
+      },
+      onToggleFleet: () => {
+        this.toggleFleet();
       },
     });
     this.scene.add(this.weaponsSystem.group);
@@ -337,9 +380,10 @@ export class Engine {
     this.cockpit = new Cockpit();
     this.scene.add(this.cockpit.group);
 
-    // Exclude heavy combat VFX, rain curtains, 3D cockpit & deck steam from the 256px Water reflection pass
+    // Exclude heavy combat VFX, naval wake/fire VFX, rain curtains, 3D cockpit & deck steam from the 256px Water reflection pass
     this.ocean.setReflectionExcludedObjects([
       this.weaponsSystem.group,
+      this.enemyFleetManager.vfxGroup,
       this.atmosphere.getRainGroup(),
       this.cockpit.group,
       this.flightPhysics.effectsGroup,
@@ -408,6 +452,9 @@ export class Engine {
         waveNumber: c.waveNumber,
         aliveBandits: c.aliveBandits,
         combatEnabled: c.combatEnabled,
+        fleetEnabled: c.fleetEnabled,
+        aliveShips: c.aliveShips,
+        shipsSunkCount: c.shipsSunkCount,
       },
     };
   }
@@ -578,6 +625,16 @@ export class Engine {
     return enabled;
   }
 
+  public toggleFleet(): boolean {
+    this.tmpCarrierPos
+      .set(0, this.carrier.getDeckHeight() + 2, 0)
+      .applyMatrix4(this.carrierMotionGroup.matrixWorld);
+    const enabled = this.enemyFleetManager.toggleFleet(this.tmpCarrierPos);
+    this.weaponsSystem.setFleetMode(enabled);
+    this.emitTelemetryNow();
+    return enabled;
+  }
+
   /**
    * Unified destruction trigger for ALL fatal events:
    * - 'MISSILE' (2nd enemy missile hit, 0% HP)
@@ -606,6 +663,7 @@ export class Engine {
 
     // Clear threat locks & spawn massive fireball + shockwave + 28 tumbling wreckage chunks
     this.enemyManager.clearThreatLocks();
+    this.enemyFleetManager.clearThreatLocks();
     this.weaponsSystem.setPlayerDestroyed(true);
     this.weaponsSystem.spawnPlayerWreckageExplosion(
       this.destructionOrigin,
@@ -641,6 +699,7 @@ export class Engine {
     this.controls.dispose();
     this.flightPhysics.dispose();
     this.weaponsSystem.dispose();
+    this.enemyFleetManager.dispose();
     this.enemyManager.dispose();
     this.cockpit.dispose();
     this.flightHud.dispose();
@@ -799,10 +858,12 @@ export class Engine {
     this.hornetFleet.setPrewarmState(true);
     this.atmosphere.setPrewarmState(true);
     this.enemyManager.setPrewarmState(true);
+    this.enemyFleetManager.setPrewarmState(true);
     this.weaponsSystem.setPrewarmState(true);
     this.scene.updateMatrixWorld(true);
     this.renderer.compile(this.scene, this.camera);
     this.weaponsSystem.setPrewarmState(false);
+    this.enemyFleetManager.setPrewarmState(false);
     this.enemyManager.setPrewarmState(false);
     this.atmosphere.setPrewarmState(false);
     this.hornetFleet.setPrewarmState(false);
@@ -1123,6 +1184,20 @@ export class Engine {
         darkFactor,
         this.weaponsSystem.getLockedBanditId()
       );
+      this.enemyFleetManager.update(
+        delta,
+        this.elapsed,
+        this.flightPhysics.position,
+        this.flightPhysics.velocity,
+        flight.phase,
+        flight.onDeck,
+        this.tmpCarrierPos,
+        this.camera.position,
+        this.weaponsSystem.getActiveEnemyMissileCount(),
+        darkFactor,
+        this.weaponsSystem.getSnapshot().lockedShipId,
+        this.weaponsSystem.getMissileSlots()
+      );
       this.weaponsSystem.update(
         delta,
         this.elapsed,
@@ -1134,6 +1209,7 @@ export class Engine {
         this.aimDirectionWorld,
         this.camera.position,
         this.enemyManager,
+        this.enemyFleetManager,
         this.hornetFleet.getRightEngineWorldPos(this.tmpRightEnginePos),
         this.carrier.getDeckHeight()
       );

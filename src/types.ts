@@ -56,7 +56,9 @@ export interface FlightStateSnapshot {
   yawInput: number;
 }
 
-export type WeaponMode = 'GUN' | 'AIM-9X' | 'AIM-120';
+export type WeaponMode = 'GUN' | 'AIM-9X' | 'AIM-120' | 'HARPOON' | 'MK-83';
+
+export type ShipClass = 'DDG' | 'FFG' | 'CARGO';
 
 export interface Vec3Like {
   x: number;
@@ -82,9 +84,31 @@ export interface RadarBanditBlip {
   isFiring: boolean;
 }
 
+export interface RadarShipBlip {
+  id: number;
+  active: boolean;
+  sinking: boolean;
+  shipClass: ShipClass;
+  code: 'DDG' | 'FFG' | 'CRG';
+  name: string;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vz: number;
+  headingDeg: number;
+  hp: number;
+  maxHp: number;
+  crippled: boolean;
+  locked: boolean;
+  ciwsFiring: boolean;
+  samLocking: boolean;
+}
+
 export interface RadarMissileBlip {
   active: boolean;
   friendly: boolean;
+  isHarpoon: boolean;
   x: number;
   y: number;
   z: number;
@@ -101,6 +125,10 @@ export interface CombatHudSnapshot {
   maxAim9xAmmo: number;
   aim120Ammo: number;
   maxAim120Ammo: number;
+  harpoonAmmo: number;
+  maxHarpoonAmmo: number;
+  mk83Ammo: number;
+  maxMk83Ammo: number;
   flares: number;
   maxFlares: number;
   flareCooldown: number;
@@ -108,9 +136,17 @@ export interface CombatHudSnapshot {
   waveNumber: number;
   aliveBandits: number;
   combatEnabled: boolean;
+  fleetEnabled: boolean;
+  aliveShips: number;
+  shipsSunkCount: number;
   infiniteAmmo: boolean;
   waveBannerText: string | null;
   waveBannerTimer: number;
+  navalNoticeText: string | null;
+  navalNoticeTimer: number;
+  navalNoticeKind: 'INFO' | 'INTERCEPT' | 'SUNK' | 'ALERT';
+  ciwsActive: boolean;
+  ciwsNearestDistM: number;
   playerHp: number;
   maxHp: number;
   engineFire: boolean;
@@ -125,6 +161,19 @@ export interface CombatHudSnapshot {
   lockedOffBoresightDeg: number;
   lockedInRange: boolean;
   shootCue: boolean;
+  lockedShipId: number | null;
+  lockedShipClass: ShipClass | null;
+  lockedShipCode: 'DDG' | 'FFG' | 'CRG' | null;
+  lockedShipName: string | null;
+  lockedShipPos: Vec3Like;
+  lockedShipDistanceM: number;
+  lockedShipDistanceNm: number;
+  lockedShipInRange: boolean;
+  shipShootCue: boolean;
+  ccipValid: boolean;
+  ccipImpactPos: Vec3Like;
+  ccipTimeOfFlight: number;
+  ccipRangeM: number;
   irSeekerActive: boolean;
   irSeekerLocked: boolean;
   irGimbalLimited: boolean;
@@ -136,6 +185,7 @@ export interface CombatHudSnapshot {
   nearestThreatPos: Vec3Like;
   rwrLockedByEnemy: boolean;
   bandits: readonly RadarBanditBlip[];
+  ships: readonly RadarShipBlip[];
   missiles: readonly RadarMissileBlip[];
 }
 
@@ -180,6 +230,9 @@ export interface TelemetrySnapshot {
     waveNumber: number;
     aliveBandits: number;
     combatEnabled: boolean;
+    fleetEnabled: boolean;
+    aliveShips: number;
+    shipsSunkCount: number;
   };
 }
 

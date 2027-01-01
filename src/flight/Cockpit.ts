@@ -1266,52 +1266,59 @@ export class Cockpit {
     warn: boolean
   ): void {
     const bx = 28 + idx * 116;
-    const by = 388;
+    const by = 403;
     const col = warn ? '#ffb830' : active ? '#2bff6e' : '#1f5430';
     ctx.fillStyle = active ? 'rgba(43, 255, 110, 0.14)' : 'rgba(10, 26, 15, 0.5)';
-    ctx.fillRect(bx, by, 108, 62);
+    ctx.fillRect(bx, by, 108, 50);
     ctx.strokeStyle = col;
     ctx.lineWidth = 2;
-    ctx.strokeRect(bx, by, 108, 62);
+    ctx.strokeRect(bx, by, 108, 50);
 
     ctx.fillStyle = '#7dffab';
-    ctx.font = MFD_FONTS.b15;
+    ctx.font = MFD_FONTS.b14;
     ctx.textAlign = 'center';
-    ctx.fillText(label, bx + 54, by + 9);
+    ctx.fillText(label, bx + 54, by + 7);
 
     ctx.fillStyle = col;
-    ctx.font = MFD_FONTS.b21;
-    ctx.fillText(state, bx + 54, by + 33);
+    ctx.font = MFD_FONTS.b20;
+    ctx.fillText(state, bx + 54, by + 26);
   }
 
-  private drawStoreCell(
+  private drawCompactStoreCell(
     ctx: CanvasRenderingContext2D,
-    idx: number,
+    colIdx: number,
+    rowIdx: number,
     label: string,
     color: string,
     selected: boolean,
     empty: boolean
   ): void {
-    const bx = 28 + idx * 116;
-    const by = 350;
+    const cw = 148;
+    const ch = 23;
+    const bx = 28 + colIdx * (cw + 6);
+    const by = 345 + rowIdx * (ch + 4);
     const strokeCol = empty ? '#ff4d4d' : selected ? color : '#214d31';
     ctx.fillStyle = selected
       ? color === '#d9ff4d'
         ? 'rgba(217, 255, 77, 0.16)'
         : color === '#38e8ff'
           ? 'rgba(56, 232, 255, 0.16)'
-          : 'rgba(43, 255, 110, 0.16)'
+          : color === '#ff9e2c'
+            ? 'rgba(255, 158, 44, 0.18)'
+            : color === '#ffd166'
+              ? 'rgba(255, 209, 102, 0.18)'
+              : 'rgba(43, 255, 110, 0.16)'
       : 'rgba(10, 26, 15, 0.55)';
-    ctx.fillRect(bx, by, 108, 30);
+    ctx.fillRect(bx, by, cw, ch);
     ctx.strokeStyle = strokeCol;
-    ctx.lineWidth = selected ? 2.5 : 1.5;
-    ctx.strokeRect(bx, by, 108, 30);
+    ctx.lineWidth = selected ? 2.2 : 1.4;
+    ctx.strokeRect(bx, by, cw, ch);
 
     ctx.fillStyle = empty ? '#ff4d4d' : selected ? color : '#9ddbb2';
-    ctx.font = MFD_FONTS.b15;
+    ctx.font = MFD_FONTS.b14;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(label, bx + 54, by + 16);
+    ctx.fillText(label, bx + cw * 0.5, by + ch * 0.5 + 1);
     ctx.textBaseline = 'top';
   }
 
@@ -1415,17 +1422,21 @@ export class Cockpit {
     ctx.fillStyle = flight.fuelPct < 20 ? '#ff4d4d' : '#2bff6e';
     ctx.fillRect(31, 327, Math.round(450 * (flight.fuelPct / 100)), 12);
 
-    // Live Ordnance / Stores Strip (shows ∞ when Combat Mode active)
+    // Live Ordnance / Stores Strip (2×3 grid; HARP & MK83 are strictly finite even in Bandits ∞ mode)
     const inf = Boolean(combat?.infiniteAmmo);
     const wMode = combat?.weaponMode ?? 'GUN';
     const gunCount = inf ? '∞' : String(combat?.gunAmmo ?? 578);
     const a9Count = inf ? '∞' : String(combat?.aim9xAmmo ?? 4);
     const a120Count = inf ? '∞' : String(combat?.aim120Ammo ?? 4);
+    const harpCount = combat?.harpoonAmmo ?? 4;
+    const mk83Count = combat?.mk83Ammo ?? 8;
     const flrCount = inf ? '∞' : String(combat?.flares ?? 36);
-    this.drawStoreCell(ctx, 0, `GUN ${gunCount}`, '#2bff6e', wMode === 'GUN', !inf && (combat?.gunAmmo ?? 1) === 0);
-    this.drawStoreCell(ctx, 1, `9X ${a9Count}`, '#d9ff4d', wMode === 'AIM-9X', !inf && (combat?.aim9xAmmo ?? 1) === 0);
-    this.drawStoreCell(ctx, 2, `120 ${a120Count}`, '#38e8ff', wMode === 'AIM-120', !inf && (combat?.aim120Ammo ?? 1) === 0);
-    this.drawStoreCell(ctx, 3, `FLR ${flrCount}`, '#ffbe3b', inf, !inf && (combat?.flares ?? 1) === 0);
+    this.drawCompactStoreCell(ctx, 0, 0, `GUN ${gunCount}`, '#2bff6e', wMode === 'GUN', !inf && (combat?.gunAmmo ?? 1) === 0);
+    this.drawCompactStoreCell(ctx, 1, 0, `9X ${a9Count}`, '#d9ff4d', wMode === 'AIM-9X', !inf && (combat?.aim9xAmmo ?? 1) === 0);
+    this.drawCompactStoreCell(ctx, 2, 0, `120 ${a120Count}`, '#38e8ff', wMode === 'AIM-120', !inf && (combat?.aim120Ammo ?? 1) === 0);
+    this.drawCompactStoreCell(ctx, 0, 1, `HARP ${harpCount}`, '#ff9e2c', wMode === 'HARPOON', harpCount === 0);
+    this.drawCompactStoreCell(ctx, 1, 1, `MK83 ${mk83Count}`, '#ffd166', wMode === 'MK-83', mk83Count === 0);
+    this.drawCompactStoreCell(ctx, 2, 1, `FLR ${flrCount}`, '#ffbe3b', false, !inf && (combat?.flares ?? 1) === 0);
 
     // Configuration Status Blocks (GEAR TRANS/DN/UP, FLAPS, HOOK, SPDBRK)
     const gearState = flight.gearTransit
@@ -1439,8 +1450,20 @@ export class Cockpit {
     this.drawConfigBlock(ctx, 3, 'SPDBRK', flight.airbrake ? 'OUT' : 'IN', flight.airbrake, flight.airbrake);
 
     // Footer status line
-    const combatFooter = Boolean(!flight.stallWarning && !flight.engineFire && !flight.trappedWire && !(flight.phase === 'DECK_READY' && flight.throttle >= 0.85) && combat?.combatEnabled);
-    ctx.fillStyle = flight.stallWarning || flight.engineFire ? '#ff4d4d' : combatFooter ? '#d9ff4d' : '#2bff6e';
+    const combatFooter = Boolean(
+      !flight.stallWarning &&
+      !flight.engineFire &&
+      !flight.trappedWire &&
+      !(flight.phase === 'DECK_READY' && flight.throttle >= 0.85) &&
+      (combat?.combatEnabled || combat?.fleetEnabled)
+    );
+    ctx.fillStyle = flight.stallWarning || flight.engineFire
+      ? '#ff4d4d'
+      : combat?.fleetEnabled && !combat?.combatEnabled
+        ? '#ff9e2c'
+        : combatFooter
+          ? '#d9ff4d'
+          : '#2bff6e';
     ctx.font = MFD_FONTS.b17;
     ctx.textAlign = 'center';
     const footerMsg = flight.engineFire
@@ -1451,10 +1474,14 @@ export class Cockpit {
           ? `ARRESTED — WIRE ${flight.trappedWire} // PRESS [R] CAT 1`
           : flight.phase === 'DECK_READY' && flight.throttle >= 0.85
             ? 'CAT 1 ARMED — PRESS [SPACE] TO LAUNCH'
-            : combat?.combatEnabled
-              ? `COMBAT MODE (∞ AMMO)   |   SPLASH ${combat.splashCount}`
-              : `PITCH: ${flight.invertPitch ? 'INVERTED [I]' : 'NORMAL [I]'}   |   [R] RESET CAT 1`;
-    ctx.fillText(footerMsg, W * 0.5, 466);
+            : combat?.combatEnabled && combat?.fleetEnabled
+              ? `AIR+SEA OPS  |  SPL ${combat.splashCount}  |  SHIPS ${combat.shipsSunkCount}`
+              : combat?.fleetEnabled
+                ? `NAVAL STRIKE  |  SHIPS SUNK ${combat.shipsSunkCount}`
+                : combat?.combatEnabled
+                  ? `COMBAT MODE (∞ AMMO)   |   SPLASH ${combat.splashCount}`
+                  : `PITCH: ${flight.invertPitch ? 'INVERTED [I]' : 'NORMAL [I]'}   |   [R] RESET CAT 1`;
+    ctx.fillText(footerMsg, W * 0.5, 468);
   }
 
   /**
@@ -1481,19 +1508,27 @@ export class Cockpit {
     ctx.lineWidth = combat?.missileWarning ? 4 : 3;
     ctx.strokeRect(10, 10, W - 20, H - 20);
 
-    // Dynamic radar range: keep both CVN-76 and nearby bandits comfortably on scope
+    // Dynamic radar range: keep CVN-76, nearby bandits, and naval flotilla comfortably on scope
     const distNm = flight.carrierDistanceNm;
     let rangeNm = distNm < 0.65 ? 1.0 : distNm < 2.2 ? 3.0 : distNm < 6.0 ? 8.0 : 20.0;
-    if (combat && combat.aliveBandits > 0) {
-      let maxBanditNm = 0;
+    if (combat && (combat.aliveBandits > 0 || combat.aliveShips > 0)) {
+      let maxContactNm = 0;
       for (let i = 0; i < combat.bandits.length; i++) {
         const b = combat.bandits[i];
         if (!b.active) continue;
         const dNm = Math.hypot(b.x - aircraftPos.x, b.z - aircraftPos.z) / 1852;
-        if (dNm > maxBanditNm) maxBanditNm = dNm;
+        if (dNm > maxContactNm) maxContactNm = dNm;
+      }
+      if (combat.fleetEnabled) {
+        for (let i = 0; i < combat.ships.length; i++) {
+          const sh = combat.ships[i];
+          if (!sh.active || sh.sinking) continue;
+          const dNm = Math.hypot(sh.x - aircraftPos.x, sh.z - aircraftPos.z) / 1852;
+          if (dNm > maxContactNm) maxContactNm = dNm;
+        }
       }
       rangeNm =
-        maxBanditNm < 2.6 ? 3.0 : maxBanditNm < 7.2 ? 8.0 : maxBanditNm < 13.5 ? 15.0 : 20.0;
+        maxContactNm < 2.6 ? 3.0 : maxContactNm < 7.2 ? 8.0 : maxContactNm < 13.5 ? 15.0 : 20.0;
     }
 
     // Header telemetry
@@ -1501,7 +1536,15 @@ export class Cockpit {
     ctx.font = MFD_FONTS.b19;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    ctx.fillText(combat?.combatEnabled ? 'A/A RDR · COMBAT' : 'TCN 76X  CVN-76', 24, 20);
+    const rdrTitle =
+      combat?.combatEnabled && combat?.fleetEnabled
+        ? 'A/A + SEA RDR'
+        : combat?.fleetEnabled
+          ? 'SEA RDR · FLOTILLA'
+          : combat?.combatEnabled
+            ? 'A/A RDR · COMBAT'
+            : 'TCN 76X  CVN-76';
+    ctx.fillText(rdrTitle, 24, 20);
     ctx.textAlign = 'right';
     ctx.fillText(`RNG ${rangeNm.toFixed(0)} NM`, W - 24, 20);
 
@@ -1692,7 +1735,66 @@ export class Cockpit {
         ctx.restore();
       }
 
-      // Plot active missiles in flight (cyan friendly darts, red enemy diamonds)
+      // Plot hostile naval surface ships as distinct orange square contacts (DDG / FFG / CRG)
+      if (combat.fleetEnabled) {
+        for (let i = 0; i < combat.ships.length; i++) {
+          const sh = combat.ships[i];
+          if (!sh.active || sh.sinking) continue;
+
+          const sxNm = (sh.x - aircraftPos.x) / 1852;
+          const syNm = (sh.z - aircraftPos.z) / 1852;
+          const rx = sxNm * pxPerNm;
+          const ry = syNm * pxPerNm;
+          const rLen = Math.hypot(rx, ry);
+          const clampS = rLen > outerR - 14;
+          const px = clampS ? (rx / rLen) * (outerR - 14) : rx;
+          const py = clampS ? (ry / rLen) * (outerR - 14) : ry;
+
+          ctx.save();
+          ctx.translate(px, py);
+
+          if (sh.locked) {
+            ctx.save();
+            ctx.rotate(hdgRad);
+            ctx.strokeStyle = '#ff9e2c';
+            ctx.lineWidth = 2.2;
+            ctx.strokeRect(-10, -10, 20, 20);
+            ctx.restore();
+          }
+
+          // Heading vector stub
+          ctx.save();
+          ctx.rotate(THREE.MathUtils.degToRad(sh.headingDeg));
+          ctx.strokeStyle = '#ff9e2c';
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.moveTo(0, -5);
+          ctx.lineTo(0, -14);
+          ctx.stroke();
+          ctx.restore();
+
+          // Distinct orange surface square (11x11 px)
+          ctx.save();
+          ctx.rotate(hdgRad);
+          ctx.fillStyle = sh.crippled ? '#ff5a24' : '#ff9e2c';
+          ctx.fillRect(-5.5, -5.5, 11, 11);
+          ctx.strokeStyle = '#ffd166';
+          ctx.lineWidth = 1.2;
+          ctx.strokeRect(-5.5, -5.5, 11, 11);
+
+          // Upright ship code label (DDG / FFG / CRG)
+          ctx.fillStyle = '#ff9e2c';
+          ctx.font = MFD_FONTS.b14;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(sh.code, 10, 0);
+          ctx.restore();
+
+          ctx.restore();
+        }
+      }
+
+      // Plot active missiles in flight (orange Harpoon darts, cyan A/A darts, red enemy/SAM diamonds)
       for (let i = 0; i < combat.missiles.length; i++) {
         const m = combat.missiles[i];
         if (!m.active) continue;
@@ -1705,8 +1807,8 @@ export class Cockpit {
         if (m.friendly) {
           const mAng = Math.atan2(m.vx, -m.vz);
           ctx.rotate(mAng);
-          ctx.strokeStyle = '#47f0ff';
-          ctx.lineWidth = 2.2;
+          ctx.strokeStyle = m.isHarpoon ? '#ff9e2c' : '#47f0ff';
+          ctx.lineWidth = m.isHarpoon ? 2.6 : 2.2;
           ctx.beginPath();
           ctx.moveTo(0, -6);
           ctx.lineTo(0, 6);
@@ -1764,16 +1866,28 @@ export class Cockpit {
           ? `GUN ${combat.infiniteAmmo ? '∞' : combat.gunAmmo}`
           : combat.weaponMode === 'AIM-9X'
             ? `9X ${combat.infiniteAmmo ? '∞' : combat.aim9xAmmo}`
-            : `120 ${combat.infiniteAmmo ? '∞' : combat.aim120Ammo}`;
+            : combat.weaponMode === 'AIM-120'
+              ? `120 ${combat.infiniteAmmo ? '∞' : combat.aim120Ammo}`
+              : combat.weaponMode === 'HARPOON'
+                ? `HARP ${combat.harpoonAmmo}`
+                : `MK83 ${combat.mk83Ammo}`;
       ctx.fillStyle =
         combat.weaponMode === 'AIM-9X'
           ? '#d9ff4d'
           : combat.weaponMode === 'AIM-120'
             ? '#38e8ff'
-            : '#2bff6e';
+            : combat.weaponMode === 'HARPOON'
+              ? '#ff9e2c'
+              : combat.weaponMode === 'MK-83'
+                ? '#ffd166'
+                : '#2bff6e';
       ctx.fillText(wLabel, W - 24, H - 42);
       ctx.fillStyle = '#47f0ff';
-      ctx.fillText(`SPLASH ${combat.splashCount}`, W - 24, H - 18);
+      const scoreText =
+        combat.fleetEnabled || combat.shipsSunkCount > 0
+          ? `SPL ${combat.splashCount} SHP ${combat.shipsSunkCount}`
+          : `SPLASH ${combat.splashCount}`;
+      ctx.fillText(scoreText, W - 24, H - 18);
     } else {
       ctx.fillStyle = '#ffd040';
       ctx.fillText('DECK 351°', W - 24, H - 42);
