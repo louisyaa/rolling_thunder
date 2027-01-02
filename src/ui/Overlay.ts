@@ -1882,6 +1882,9 @@ export class Overlay {
       slider.addEventListener('input', () => {
         this.engine.settings.update({ [vd.key]: parseInt(slider.value, 10) / 100 });
       });
+      slider.addEventListener('change', () => {
+        this.engine.playUiConfirm();
+      });
       this.setVolRefs.set(vd.key, { slider, val });
       row.append(headLine, slider);
       audioCol.appendChild(row);
@@ -1985,6 +1988,7 @@ export class Overlay {
     foot.append(footLeft, doneBtn);
     modal.appendChild(foot);
 
+    modal.addEventListener('pointerdown', (e) => e.stopPropagation());
     backdrop.addEventListener('click', (e) => {
       if (e.target === backdrop) this.setSettingsModalOpen(false);
     });
@@ -2072,7 +2076,9 @@ export class Overlay {
 
     // Tab 1: STEUERUNG
     for (const [k, btn] of this.setModeBtns) btn.classList.toggle('is-active', s.controlMode === k);
-    this.setSensSlider.value = String(s.mouseSensitivity);
+    if (parseFloat(this.setSensSlider.value) !== s.mouseSensitivity) {
+      this.setSensSlider.value = String(s.mouseSensitivity);
+    }
     this.setSensValEl.textContent = `${s.mouseSensitivity.toFixed(1)}×`;
     for (const [k, btn] of this.setInvertBtns) btn.classList.toggle('is-active', s.invertPitch === k);
     for (const [k, btn] of this.setGEfxBtns) btn.classList.toggle('is-active', s.gEffects === k);
@@ -2087,14 +2093,15 @@ export class Overlay {
     // Tab 3: HUD & VISIERE
     for (const [key, ref] of this.setColorRefs) {
       const val = s[key].toLowerCase();
-      ref.input.value = val;
+      if (ref.input.value.toLowerCase() !== val) ref.input.value = val;
       ref.hex.textContent = val.toUpperCase();
       for (const [hex, swBtn] of ref.swatches) {
         swBtn.classList.toggle('is-active', hex === val);
       }
     }
     const opPct = Math.round(s.hudOpacity * 100);
-    this.setHudOpacitySlider.value = String(opPct);
+    const opStr = String(opPct);
+    if (this.setHudOpacitySlider.value !== opStr) this.setHudOpacitySlider.value = opStr;
     this.setHudOpacityValEl.textContent = `${opPct}%`;
     for (const [k, btn] of this.setHudOutlineBtns) {
       btn.classList.toggle('is-active', s.hudContrastOutline === k);
@@ -2103,10 +2110,12 @@ export class Overlay {
     // Tab 4: AUDIO & GRAFIK
     for (const [key, ref] of this.setVolRefs) {
       const pct = Math.round(s[key] * 100);
-      ref.slider.value = String(pct);
+      const pctStr = String(pct);
+      if (ref.slider.value !== pctStr) ref.slider.value = pctStr;
       ref.val.textContent = `${pct}%`;
     }
-    this.setFovSlider.value = String(s.fovDeg);
+    const fovStr = String(s.fovDeg);
+    if (this.setFovSlider.value !== fovStr) this.setFovSlider.value = fovStr;
     this.setFovValEl.textContent = `${s.fovDeg}°`;
     for (const [k, btn] of this.setSmokeBtns) btn.classList.toggle('is-active', s.smokeQuality === k);
     for (const [k, btn] of this.setPerfBtns) btn.classList.toggle('is-active', s.showPerfHud === k);
@@ -2117,6 +2126,14 @@ export class Overlay {
   }
 
   private renderHudPreview(s: Readonly<SettingsState>): void {
+    try {
+      this.drawHudPreviewInner(s);
+    } catch {
+      // Isolate preview canvas errors so Settings UI stays responsive
+    }
+  }
+
+  private drawHudPreviewInner(s: Readonly<SettingsState>): void {
     const canvas = this.hudPreviewCanvas;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -2799,6 +2816,12 @@ export class Overlay {
       return;
     }
     const target = event.target as HTMLElement | null;
+    if (event.key.toLowerCase() === 'escape' && this.settingsModalOpen) {
+      event.preventDefault();
+      if (target && typeof target.blur === 'function') target.blur();
+      this.setSettingsModalOpen(false);
+      return;
+    }
     if (
       target &&
       (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)

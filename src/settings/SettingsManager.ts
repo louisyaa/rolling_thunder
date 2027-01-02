@@ -184,7 +184,11 @@ export class SettingsManager {
 
   public subscribe(listener: SettingsListener): () => void {
     this.listeners.add(listener);
-    listener(this.state);
+    try {
+      listener(this.state);
+    } catch {
+      // Isolate subscriber errors so initialization and other listeners continue cleanly
+    }
     return () => {
       this.listeners.delete(listener);
     };
@@ -428,7 +432,11 @@ export class SettingsManager {
 
   private emit(): void {
     for (const listener of this.listeners) {
-      listener(this.state);
+      try {
+        listener(this.state);
+      } catch {
+        // Isolate subscriber errors so all other systems keep updating live
+      }
     }
   }
 
@@ -437,8 +445,12 @@ export class SettingsManager {
     try {
       const raw = window.localStorage.getItem(STORAGE_KEYS.SETTINGS);
       if (!raw) return base;
-      const parsed = JSON.parse(raw) as Partial<SettingsState> & { keybinds?: Record<string, unknown> };
-      if (!parsed || typeof parsed !== 'object') return base;
+      const parsed = JSON.parse(raw) as Partial<SettingsState> & {
+        keybinds?: Record<string, unknown>;
+        colors?: Record<string, unknown>;
+        audio?: Record<string, unknown>;
+      };
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return base;
 
       if (parsed.controlMode === 'MOUSE_AIM' || parsed.controlMode === 'CLASSIC_WASD') {
         base.controlMode = parsed.controlMode;
@@ -452,10 +464,14 @@ export class SettingsManager {
       }
       if (parsed.units === 'MILITARY' || parsed.units === 'METRIC') base.units = parsed.units;
 
-      base.hudBaseColor = sanitizeHex(parsed.hudBaseColor, base.hudBaseColor);
-      base.ccipColor = sanitizeHex(parsed.ccipColor, base.ccipColor);
-      base.lockColor = sanitizeHex(parsed.lockColor, base.lockColor);
-      base.enemyColor = sanitizeHex(parsed.enemyColor, base.enemyColor);
+      const legacyColors =
+        parsed.colors && typeof parsed.colors === 'object' && !Array.isArray(parsed.colors)
+          ? parsed.colors
+          : undefined;
+      base.hudBaseColor = sanitizeHex(parsed.hudBaseColor ?? legacyColors?.hudBaseColor, base.hudBaseColor);
+      base.ccipColor = sanitizeHex(parsed.ccipColor ?? legacyColors?.ccipColor, base.ccipColor);
+      base.lockColor = sanitizeHex(parsed.lockColor ?? legacyColors?.lockColor, base.lockColor);
+      base.enemyColor = sanitizeHex(parsed.enemyColor ?? legacyColors?.enemyColor, base.enemyColor);
 
       if (typeof parsed.hudOpacity === 'number') {
         base.hudOpacity = Math.round(clamp(parsed.hudOpacity, 0.5, 1.0, 0.92) * 100) / 100;
@@ -463,18 +479,29 @@ export class SettingsManager {
       if (typeof parsed.hudContrastOutline === 'boolean') {
         base.hudContrastOutline = parsed.hudContrastOutline;
       }
+
+      const legacyAudio =
+        parsed.audio && typeof parsed.audio === 'object' && !Array.isArray(parsed.audio)
+          ? parsed.audio
+          : undefined;
       if (typeof parsed.volMaster === 'number') base.volMaster = clamp(parsed.volMaster, 0, 1, base.volMaster);
+      else if (typeof legacyAudio?.master === 'number') base.volMaster = clamp(legacyAudio.master, 0, 1, base.volMaster);
       if (typeof parsed.volEngine === 'number') base.volEngine = clamp(parsed.volEngine, 0, 1, base.volEngine);
+      else if (typeof legacyAudio?.engine === 'number') base.volEngine = clamp(legacyAudio.engine, 0, 1, base.volEngine);
       if (typeof parsed.volCombat === 'number') base.volCombat = clamp(parsed.volCombat, 0, 1, base.volCombat);
+      else if (typeof legacyAudio?.combat === 'number') base.volCombat = clamp(legacyAudio.combat, 0, 1, base.volCombat);
       if (typeof parsed.volAvionics === 'number') base.volAvionics = clamp(parsed.volAvionics, 0, 1, base.volAvionics);
+      else if (typeof legacyAudio?.avionics === 'number') base.volAvionics = clamp(legacyAudio.avionics, 0, 1, base.volAvionics);
       if (typeof parsed.volUi === 'number') base.volUi = clamp(parsed.volUi, 0, 1, base.volUi);
+      else if (typeof legacyAudio?.ui === 'number') base.volUi = clamp(legacyAudio.ui, 0, 1, base.volUi);
+
       if (typeof parsed.fovDeg === 'number') base.fovDeg = Math.round(clamp(parsed.fovDeg, 60, 90, 72));
       if (parsed.smokeQuality === 'FULL' || parsed.smokeQuality === 'PERFORMANCE') {
         base.smokeQuality = parsed.smokeQuality;
       }
       if (typeof parsed.showPerfHud === 'boolean') base.showPerfHud = parsed.showPerfHud;
 
-      if (parsed.keybinds && typeof parsed.keybinds === 'object') {
+      if (parsed.keybinds && typeof parsed.keybinds === 'object' && !Array.isArray(parsed.keybinds)) {
         const used = new Set<string>();
         const candidate: Record<KeyAction, string> = { ...DEFAULT_KEYBINDS };
         for (let i = 0; i < KEY_ACTIONS.length; i++) {

@@ -968,6 +968,7 @@ export class Engine {
     this.weaponsSystem.setMouseTrigger(false);
     if (open) {
       this.exitPointerLockSafe();
+      this.controls.enabled = false;
       this.flightPhysics.setInputEnabled(false);
       this.weaponsSystem.setInputEnabled(false);
     } else {
@@ -977,6 +978,7 @@ export class Engine {
         !this.playerDestroyed &&
         this.missionManager.getSnapshot().status !== 'FAILED'
       ) {
+        this.controls.enabled = this.cameraMode === 'ORBIT';
         this.flightPhysics.setInputEnabled(true);
         this.weaponsSystem.setInputEnabled(true);
       }
@@ -1353,6 +1355,9 @@ export class Engine {
    * Toggles Pointer-Lock continuous head-look ([P]) in Cockpit [1] and Chase [2] views.
    */
   public togglePointerLock(): void {
+    if (this.menuOpen || this.settingsModalOpen || this.playerDestroyed) {
+      return;
+    }
     if (this.cameraMode !== 'COCKPIT' && this.cameraMode !== 'CHASE') {
       return;
     }
@@ -1584,7 +1589,13 @@ export class Engine {
   private handleFreeLookKeyDown = (event: KeyboardEvent): void => {
     if (this.menuOpen || this.settingsModalOpen || this.playerDestroyed) return;
     const target = event.target as HTMLElement | null;
-    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+    if (
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.isContentEditable ||
+        Boolean(target.closest?.('.rt-settings-backdrop')))
+    ) {
       return;
     }
     if (this.settings.matchesEvent('freeLook', event)) {
@@ -1694,7 +1705,12 @@ export class Engine {
   }
 
   private handleCanvasPointerDown = (event: PointerEvent): void => {
-    if (this.menuOpen || this.settingsModalOpen || this.playerDestroyed) {
+    if (
+      this.menuOpen ||
+      this.settingsModalOpen ||
+      this.playerDestroyed ||
+      Boolean((event.target as HTMLElement | null)?.closest?.('.rt-settings-backdrop'))
+    ) {
       return;
     }
     if (
@@ -1741,7 +1757,12 @@ export class Engine {
   };
 
   private handleWindowPointerMove = (event: PointerEvent): void => {
-    if (this.menuOpen || this.settingsModalOpen || this.playerDestroyed) {
+    if (
+      this.menuOpen ||
+      this.settingsModalOpen ||
+      this.playerDestroyed ||
+      Boolean((event.target as HTMLElement | null)?.closest?.('.rt-settings-backdrop'))
+    ) {
       return;
     }
     if (
@@ -1844,6 +1865,7 @@ export class Engine {
   };
 
   private handleCanvasDblClick = (): void => {
+    if (this.menuOpen || this.settingsModalOpen || this.playerDestroyed) return;
     if (
       this.cameraMode === 'COCKPIT' ||
       this.cameraMode === 'CHASE' ||
@@ -1854,6 +1876,7 @@ export class Engine {
   };
 
   private handleCanvasContextMenu = (event: MouseEvent): void => {
+    if (this.menuOpen || this.settingsModalOpen || this.playerDestroyed) return;
     if (
       this.cameraMode === 'COCKPIT' ||
       this.cameraMode === 'CHASE' ||
@@ -1864,6 +1887,7 @@ export class Engine {
   };
 
   private handleCanvasWheel = (event: WheelEvent): void => {
+    if (this.menuOpen || this.settingsModalOpen || this.playerDestroyed) return;
     if (
       this.cameraMode !== 'COCKPIT' &&
       this.cameraMode !== 'CHASE' &&
