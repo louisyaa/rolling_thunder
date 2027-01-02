@@ -744,6 +744,7 @@ export class Engine {
     this.cockpit.setVisible(false);
     this.deckCrew.group.visible = false;
     this.applyTgpVisualState(false);
+    this.jetAudio.silenceCombatTones();
     this.emitTelemetryNow();
   }
 
@@ -967,8 +968,7 @@ export class Engine {
     this.flightPhysics.resetToCat1();
     this.launchingMission = false;
 
-    const loadout = this.careerManager.applyRoleRackToLoadout(m.baseLoadout);
-    this.weaponsSystem.applyMissionLoadout(loadout);
+    this.weaponsSystem.applyMissionLoadout(m.baseLoadout);
     this.weaponsSystem.resetOnCat1();
     this.setCameraMode('COCKPIT');
 
@@ -1359,6 +1359,7 @@ export class Engine {
       reason === 'OCEAN'
     );
 
+    this.jetAudio.silenceCombatTones();
     this.jetAudio.playExplosion(this.destructionOrigin, this.camera.position, 1.45);
     this.jetAudio.playCrash(reason === 'OCEAN');
     this.jetAudio.playDestructionFailSting();
@@ -2159,6 +2160,7 @@ export class Engine {
         this.flightPhysics.position,
         this.flightPhysics.velocity,
         this.tmpFwd,
+        this.flightPhysics.quaternion,
         flight.phase,
         this.enemyManager,
         this.enemyFleetManager,
@@ -2297,7 +2299,7 @@ export class Engine {
       }
 
       this.jetAudio.update(delta, flight, this.cameraMode, camDistToJet, aheadOfMachCone);
-      this.jetAudio.updateCombatAudio(delta, combat, flight);
+      this.jetAudio.updateCombatAudio(delta, combat, flight, this.cameraMode);
 
       // 9. Direct Three.js render pass — zero post-processing or bloom blowouts
       this.renderer.render(this.scene, this.camera);

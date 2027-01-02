@@ -1,17 +1,13 @@
 import { MEDAL_DEFS, PILOT_RANKS, RACK_DEFS, SKIN_DEFS } from '../career/CareerManager';
 import type { Engine } from '../engine/Engine';
-import { MISSION_ARCHETYPES, MISSION_DIFFICULTIES } from '../missions/MissionManager';
+import { MISSION_DIFFICULTIES } from '../missions/MissionManager';
 import type {
   AssetStatus,
   CameraMode,
   CareerSnapshot,
   DropInAssetKey,
   GeneratedMission,
-  HornetSkinId,
-  LoadoutRackId,
-  MissionArchetype,
   MissionDifficulty,
-  MissionLoadoutCounts,
   SeaState,
   TelemetrySnapshot,
   TrainingConfig,
@@ -44,14 +40,6 @@ const DROP_IN_ASSETS: { key: DropInAssetKey; folder: string }[] = [
   { key: 'thunder.mp3', folder: 'audio/' },
 ];
 
-const ARCHETYPE_SHORT_LABELS: Record<MissionArchetype, string> = {
-  LUFTSCHLACHT: 'LUFTSCHLACHT',
-  FLOTTENSCHLAG: 'FLOTTENSCHLAG',
-  STAFFELANGRIFF: 'STAFFELANGRIFF',
-  TRAEGERJAGD: 'TRÄGERJAGD',
-  NACHT_EINSATZ: 'NACHT-EINSATZ',
-};
-
 type MenuScreen = 'HOME' | 'HANGAR' | 'MISSIONS' | 'CAREER';
 
 function formatMissionTime(seconds: number): string {
@@ -59,32 +47,6 @@ function formatMissionTime(seconds: number): string {
   const m = Math.floor(s / 60);
   const rem = s % 60;
   return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
-}
-
-function applyRackPreview(base: MissionLoadoutCounts, rack: LoadoutRackId): MissionLoadoutCounts {
-  if (rack === 'LUFTUEBERLEGENHEIT') {
-    return {
-      gun: base.gun,
-      aim9x: base.aim9x + 2,
-      aim120: base.aim120 + 2,
-      harpoon: Math.max(0, base.harpoon - 2),
-      mk83: Math.max(0, base.mk83 - 4),
-      zuni: base.zuni,
-      flares: Math.max(base.flares, 120),
-    };
-  }
-  if (rack === 'SCHWERER_SCHLAG') {
-    return {
-      gun: base.gun,
-      aim9x: Math.max(2, base.aim9x - 2),
-      aim120: Math.max(2, base.aim120 - 2),
-      harpoon: base.harpoon + 2,
-      mk83: base.mk83 + 4,
-      zuni: Math.max(base.zuni, 32),
-      flares: base.flares,
-    };
-  }
-  return { ...base };
 }
 
 function formatShipComposition(m: GeneratedMission): string {
@@ -231,9 +193,8 @@ export class Overlay {
   private menuSummaryBurstsEl!: HTMLElement;
   private menuSummaryAmmoEl!: HTMLElement;
 
-  // Screen C: MISSIONEN // EINSATZBRIEFING elements
+  // Screen C: MISSIONEN // EINSATZBEFEHL elements
   private briefDiffBtns = new Map<MissionDifficulty, HTMLButtonElement>();
-  private briefArchBtns = new Map<MissionArchetype, HTMLButtonElement>();
   private briefCodenameEl!: HTMLElement;
   private briefArchEl!: HTMLElement;
   private briefTimeEl!: HTMLElement;
@@ -244,8 +205,6 @@ export class Overlay {
   private briefSectorEl!: HTMLElement;
   private briefTextEl!: HTMLElement;
   private briefLoadoutEl!: HTMLElement;
-  private briefRackBtns = new Map<LoadoutRackId, HTMLButtonElement>();
-  private briefSkinBtns = new Map<HornetSkinId, HTMLButtonElement>();
   private briefAbortBtn!: HTMLButtonElement;
 
   // Screen D: KARRIERE // PILOTENAKTE elements
@@ -787,7 +746,7 @@ export class Overlay {
     const descResume = 'Laufenden Einsatz auf CVN-76 ohne Unterbrechung fortsetzen.';
     const descQuick = 'Sofortstart auf Katapult 1 — ausgeglichene Allround-Bewaffnung.';
     const descHangar = 'Bewaffnung, Munitionsmodus und Startposition im Hangar konfigurieren.';
-    const descMission = 'Prozedurale Einsätze (Leicht / Mittel / Schwer), Staffel-Kommando & Zeitlimit.';
+    const descMission = 'Zufällige Einsatzbefehle (Leicht / Mittel / Schwer) mit fester Bewaffnung & Zeitlimit.';
     const descCareer = 'US-Navy-Ränge, Medaillen, F/A-18E Lackierungen & Rollen-Zuladungen.';
     const descCtrl = 'Kompakte Übersicht aller Flug-, Waffen-, TGP- und ACLS-Tasten.';
 
@@ -1198,7 +1157,7 @@ export class Overlay {
     });
     const title = document.createElement('div');
     title.className = 'rt-hangar-title';
-    title.innerHTML = `<span class="rt-hangar-kicker">MISSIONEN</span> // EINSATZBRIEFING`;
+    title.innerHTML = `<span class="rt-hangar-kicker">MISSIONEN</span> // EINSATZBEFEHL`;
     const regenBtn = document.createElement('button');
     regenBtn.type = 'button';
     regenBtn.className = 'rt-hangar-back rt-btn-regen';
@@ -1229,25 +1188,7 @@ export class Overlay {
     }
     panel.appendChild(diffGrp);
 
-    // 5 Archetype selector pills
-    const archRow = document.createElement('div');
-    archRow.className = 'rt-arch-row';
-    for (const a of MISSION_ARCHETYPES) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'rt-arch-pill';
-      btn.textContent = ARCHETYPE_SHORT_LABELS[a];
-      this.attachUiAudio(btn);
-      btn.addEventListener('click', () => {
-        btn.blur();
-        this.engine.selectMissionArchetype(a);
-      });
-      this.briefArchBtns.set(a, btn);
-      archRow.appendChild(btn);
-    }
-    panel.appendChild(archRow);
-
-    // Active Mission Intel Card
+    // Assigned Military Operation Order Card (non-configurable)
     const intel = document.createElement('div');
     intel.className = 'rt-mission-intel';
     intel.innerHTML = `
@@ -1269,7 +1210,7 @@ export class Overlay {
       </div>
       <div class="rt-intel-brief" data-br="brief">Einsatzdaten werden geladen...</div>
       <div class="rt-intel-loadout">
-        <span>BEWAFFNUNG</span>
+        <span>ZUGEWIESENE BEWAFFNUNG (FEST)</span>
         <strong data-br="loadout">4× AIM-120 · 4× AIM-9X · 4× HARP · 8× MK-83 · 16× ZUNI · 96 FLR</strong>
       </div>
     `;
@@ -1284,55 +1225,6 @@ export class Overlay {
     this.briefTextEl = intel.querySelector('[data-br="brief"]') as HTMLElement;
     this.briefLoadoutEl = intel.querySelector('[data-br="loadout"]') as HTMLElement;
     panel.appendChild(intel);
-
-    // Inline Role Loadout Rack & Skin selector
-    const selPair = document.createElement('div');
-    selPair.className = 'rt-hangar-seg-pair';
-
-    const rackBlock = document.createElement('div');
-    rackBlock.className = 'rt-seg-block';
-    rackBlock.innerHTML = `<div class="rt-seg-lbl">ROLLEN-ZULADUNG</div>`;
-    const rackGrp = document.createElement('div');
-    rackGrp.className = 'rt-inline-rack-row';
-    for (const r of RACK_DEFS) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'rt-seg-btn rt-mini-btn';
-      btn.textContent = r.shortLabel;
-      btn.title = `${r.label}: ${r.desc} (${r.hint})`;
-      this.attachUiAudio(btn);
-      btn.addEventListener('click', () => {
-        btn.blur();
-        this.engine.setActiveRack(r.id);
-      });
-      this.briefRackBtns.set(r.id, btn);
-      rackGrp.appendChild(btn);
-    }
-    rackBlock.appendChild(rackGrp);
-
-    const skinBlock = document.createElement('div');
-    skinBlock.className = 'rt-seg-block';
-    skinBlock.innerHTML = `<div class="rt-seg-lbl">LACKIERUNG</div>`;
-    const skinGrp = document.createElement('div');
-    skinGrp.className = 'rt-skin-mini-row';
-    for (const sk of SKIN_DEFS) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'rt-skin-mini-btn';
-      btn.title = `${sk.label} (${sk.hint})`;
-      btn.innerHTML = `<span class="rt-skin-swatch" style="background:linear-gradient(135deg, ${sk.swatchPrimary} 55%, ${sk.swatchAccent} 55%)"></span><span class="rt-skin-mini-lbl">${sk.shortLabel.slice(0, 6)}</span>`;
-      this.attachUiAudio(btn);
-      btn.addEventListener('click', () => {
-        btn.blur();
-        this.engine.setActiveSkin(sk.id);
-      });
-      this.briefSkinBtns.set(sk.id, btn);
-      skinGrp.appendChild(btn);
-    }
-    skinBlock.appendChild(skinGrp);
-
-    selPair.append(rackBlock, skinBlock);
-    panel.appendChild(selPair);
 
     // Pinned Footer
     const foot = document.createElement('div');
@@ -1896,13 +1788,10 @@ export class Overlay {
     this.fleetButton.textContent = fleetOn ? '[N] FLEET ●' : '[N] FLEET';
     this.missionsButton.classList.toggle('is-active-amber', missionActive);
 
-    // Sync Screen C: MISSIONEN // EINSATZBRIEFING
+    // Sync Screen C: MISSIONEN // EINSATZBEFEHL (fixed non-configurable orders)
     if (mission) {
       for (const [d, btn] of this.briefDiffBtns) {
         btn.classList.toggle('is-active', d === mission.selectedDifficulty);
-      }
-      for (const [a, btn] of this.briefArchBtns) {
-        btn.classList.toggle('is-active', a === mission.selectedArchetype);
       }
       const selected =
         mission.previewMissions.find((m) => m.archetype === mission.selectedArchetype) ??
@@ -1924,30 +1813,9 @@ export class Overlay {
           ? `BRG ${String(selected.convoyBearingDeg).padStart(3, '0')}° · ${selected.convoyDistanceKm.toFixed(1)} KM`
           : 'CVN-76 LUFTRAUM';
         this.briefTextEl.textContent = selected.briefingText;
-        const activeRack = snap.career?.activeRack ?? 'ALLROUND';
-        const l = applyRackPreview(selected.baseLoadout, activeRack);
-        this.briefLoadoutEl.textContent = `${l.aim120}× AIM-120 · ${l.aim9x}× AIM-9X · ${l.harpoon}× HARP · ${l.mk83}× MK-83 · ${l.zuni}× ZUNI · ${l.flares} FLR`;
+        this.briefLoadoutEl.textContent = selected.recommendedWeapons;
       }
       this.briefAbortBtn.classList.toggle('is-hidden', !missionActive);
-
-      if (snap.career) {
-        for (const [rId, btn] of this.briefRackBtns) {
-          const unlocked = snap.career.unlockedRacks.includes(rId);
-          btn.disabled = !unlocked;
-          btn.classList.toggle('is-active', unlocked && snap.career.activeRack === rId);
-          btn.classList.toggle('is-locked', !unlocked);
-          const def = RACK_DEFS.find((x) => x.id === rId);
-          if (def) {
-            btn.textContent = unlocked ? def.shortLabel : `🔒 ${rId === 'LUFTUEBERLEGENHEIT' ? 'LT' : 'LT CMDR'}`;
-          }
-        }
-        for (const [sId, btn] of this.briefSkinBtns) {
-          const unlocked = snap.career.unlockedSkins.includes(sId);
-          btn.disabled = !unlocked;
-          btn.classList.toggle('is-active', unlocked && snap.career.activeSkin === sId);
-          btn.classList.toggle('is-locked', !unlocked);
-        }
-      }
 
       // Top-right Mission Objective Tracker
       if (missionActive && mission.activeMission) {

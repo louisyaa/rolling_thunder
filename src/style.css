@@ -1823,41 +1823,6 @@ body,
   padding: 6px 8px !important;
 }
 
-.rt-arch-row {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 5px;
-}
-
-.rt-arch-pill {
-  cursor: pointer;
-  padding: 6px 4px;
-  font-family: var(--font-display);
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  border: 1px solid var(--aaa-border);
-  background: rgba(16, 22, 31, 0.72);
-  color: var(--aaa-steel);
-  clip-path: var(--aaa-chamfer-sm);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  transition: all 0.12s ease;
-}
-
-.rt-arch-pill:hover {
-  color: var(--aaa-bone);
-  border-color: var(--aaa-border-strong);
-}
-
-.rt-arch-pill.is-active {
-  background: rgba(240, 165, 40, 0.18);
-  border-color: var(--aaa-amber);
-  color: var(--aaa-amber);
-}
-
 .rt-mission-intel {
   background: rgba(7, 10, 16, 0.72);
   border: 1px solid var(--aaa-border);
@@ -1981,63 +1946,16 @@ body,
   color: var(--aaa-amber);
 }
 
-.rt-inline-rack-row {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 4px;
-}
-
-.rt-mini-btn {
-  font-size: 8.5px !important;
-  padding: 5px 4px !important;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.rt-mini-btn.is-locked,
-.rt-skin-mini-btn.is-locked,
 .rt-skin-tile.is-locked,
 .rt-rack-tile.is-locked {
   opacity: 0.42;
   cursor: not-allowed;
 }
 
-.rt-skin-mini-row {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 3px;
-}
-
-.rt-skin-mini-btn {
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  padding: 3px 2px;
-  border: 1px solid var(--aaa-border);
-  background: rgba(16, 22, 31, 0.76);
-  color: var(--aaa-steel);
-}
-
-.rt-skin-mini-btn.is-active {
-  border-color: var(--aaa-amber);
-  background: rgba(240, 165, 40, 0.16);
-  color: var(--aaa-bone);
-}
-
 .rt-skin-swatch {
   width: 100%;
   height: 7px;
   display: block;
-}
-
-.rt-skin-mini-lbl {
-  font-family: var(--font-mono);
-  font-size: 6.5px;
-  letter-spacing: 0.04em;
-  white-space: nowrap;
 }
 
 .rt-brief-footer {

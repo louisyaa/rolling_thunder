@@ -5,6 +5,10 @@ import type {
   FlightPhase,
   WingmanOrder,
 } from '../types';
+import {
+  buildSculptedDestroyer,
+  NavalMaterialBank,
+} from '../scene/NavalShipBuilder';
 import type { EnemyFleetManager } from './EnemyFleetManager';
 import type { EnemyManager } from './EnemyManager';
 
@@ -155,16 +159,16 @@ export class AlliedForcesManager {
   private readonly callbacks: AlliedForcesCallbacks;
 
   // Shared materials
-  private readonly ddgHullMat: THREE.MeshStandardMaterial;
-  private readonly ddgHotMat: THREE.MeshStandardMaterial;
+  private readonly navalBank = new NavalMaterialBank();
+  private readonly ddgGeometries: THREE.BufferGeometry[] = [];
   private readonly viperAbMat: THREE.MeshBasicMaterial;
   private readonly viperAbGeo: THREE.BufferGeometry;
   private readonly ddgWakeMat: THREE.ShaderMaterial;
 
   // USS BARRY (DDG-52) nodes & combat state
-  private readonly ddgRoot = new THREE.Group();
-  private readonly ddgRadarMesh: THREE.Mesh;
-  private readonly ddgCiwsPivot: THREE.Group;
+  private readonly ddgRoot: THREE.Group;
+  private readonly ddgRadarMesh: THREE.Mesh | null;
+  private readonly ddgCiwsPivot: THREE.Group | null;
   private readonly ddgWakeMesh: THREE.Mesh;
   private readonly ddgPos = new THREE.Vector3(DDG_OFFSET_X, 0, DDG_OFFSET_Z);
   private ddgSamCooldown = 4.0;
@@ -229,7 +233,6 @@ export class AlliedForcesManager {
   private readonly tmpRight = new THREE.Vector3();
   private readonly tmpOrthoUp = new THREE.Vector3();
   private readonly tmpFwdHoriz = new THREE.Vector3();
-  private readonly tmpRightHoriz = new THREE.Vector3();
   private readonly tmpTargetPt = new THREE.Vector3();
   private readonly tmpOrigin = new THREE.Vector3();
   private readonly tmpLaunchVel = new THREE.Vector3();
@@ -237,7 +240,12 @@ export class AlliedForcesManager {
   private readonly tmpAxis = new THREE.Vector3();
   private readonly tmpMat4 = new THREE.Matrix4();
   private readonly tmpLocalNav = new THREE.Vector3();
+  private readonly tmpPlayerRight = new THREE.Vector3();
+  private readonly tmpPlayerUp = new THREE.Vector3();
+  private readonly tmpSlotVel = new THREE.Vector3();
+  private readonly tmpErrVec = new THREE.Vector3();
   private readonly worldUp = new THREE.Vector3(0, 1, 0);
+  private prevPlayerPhase: FlightPhase = 'DECK_READY';
 
   private prewarmSavedDdgWake = true;
   private prewarmSavedNav = true;
@@ -248,18 +256,6 @@ export class AlliedForcesManager {
     this.group.name = 'allied-strike-group';
     this.vfxGroup.name = 'allied-strike-group-vfx';
 
-    this.ddgHullMat = new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      roughness: 0.56,
-      metalness: 0.34,
-    });
-    this.ddgHotMat = new THREE.MeshStandardMaterial({
-      color: 0x2c343d,
-      emissive: 0x000000,
-      emissiveIntensity: 0,
-      roughness: 0.62,
-      metalness: 0.28,
-    });
     this.viperAbMat = new THREE.MeshBasicMaterial({
       color: 0x52c8ff,
       transparent: true,
@@ -270,25 +266,13 @@ export class AlliedForcesManager {
     });
     this.viperAbGeo = this.buildAfterburnerGeometry();
 
-    // 1. Build USS BARRY · DDG-52 (Arleigh Burke-class Aegis Escort Destroyer)
+    // 1. Build USS BARRY · DDG-52 (Sculpted Arleigh Burke-class Aegis Escort Destroyer)
+    const builtBarry = buildSculptedDestroyer(this.navalBank, true);
+    this.ddgRoot = builtBarry.root;
     this.ddgRoot.name = 'uss-barry-ddg52';
-    const ddgHull = new THREE.Mesh(this.buildAegisDestroyerHull(), this.ddgHullMat);
-    ddgHull.castShadow = false;
-    ddgHull.receiveShadow = false;
-    this.ddgRoot.add(ddgHull);
-
-    const ddgThermal = new THREE.Mesh(this.buildDdgThermalParts(), this.ddgHotMat);
-    ddgThermal.castShadow = false;
-    ddgThermal.receiveShadow = false;
-    this.ddgRoot.add(ddgThermal);
-
-    this.ddgRadarMesh = new THREE.Mesh(this.buildRadarBar(), this.ddgHullMat);
-    this.ddgRadarMesh.position.set(0, 27.6, -10);
-    this.ddgRoot.add(this.ddgRadarMesh);
-
-    this.ddgCiwsPivot = this.buildCiwsTurret();
-    this.ddgCiwsPivot.position.set(0, 14.8, 12);
-    this.ddgRoot.add(this.ddgCiwsPivot);
+    this.ddgRadarMesh = builtBarry.radarMesh;
+    this.ddgCiwsPivot = builtBarry.ciwsPivot;
+    this.ddgGeometries.push(...builtBarry.geometries);
 
     this.ddgRoot.position.copy(this.ddgPos);
     this.group.add(this.ddgRoot);
@@ -486,6 +470,7 @@ export class AlliedForcesManager {
 
   public resetForSortie(carrierPos: THREE.Vector3): void {
     this.wingmanOrder = 'FORM_UP';
+    this.prevPlayerPhase = 'DECK_READY';
     this.ddgSamCooldown = 4.0;
     this.ddgSamNoticeCooldown = 0;
     this.ddgCiwsBurstTimer = 0;
@@ -503,15 +488,15 @@ export class AlliedForcesManager {
       w.targetShipId = null;
       w.missileCooldown = 6.0 + i * 1.4;
       w.gunAccum = 0;
-      w.orbitAngle = -Math.PI * 0.25 + (i * Math.PI * 2) / Math.max(1, this.activeWingmanCount);
+      w.orbitAngle = i * 0.45;
+      // Bow-side climb-out pattern just ahead/starboard of CVN-76 for rapid visible join-up
       w.pos.set(
-        carrierPos.x + Math.cos(w.orbitAngle) * (1350 + (i % 3) * 140),
-        340 + i * 24,
-        carrierPos.z + Math.sin(w.orbitAngle) * (1350 + (i % 3) * 140)
+        carrierPos.x + 260 + (i % 4) * 90,
+        240 + i * 18,
+        carrierPos.z - (520 + i * 62)
       );
       w.speed = 195;
-      const tangAng = w.orbitAngle + Math.PI * 0.5;
-      w.dir.set(Math.cos(tangAng), 0, Math.sin(tangAng)).normalize();
+      w.dir.set(0, 0, -1);
       w.up.set(0, 1, 0);
       w.vel.copy(w.dir).multiplyScalar(w.speed);
       w.root.position.copy(w.pos);
@@ -535,19 +520,8 @@ export class AlliedForcesManager {
   }
 
   public setFlirThermalBoost(active: boolean): void {
-    if (active) {
-      this.ddgHullMat.emissive.setHex(0x52606e);
-      this.ddgHullMat.emissiveIntensity = 0.36;
-      this.ddgHotMat.emissive.setHex(0xffffff);
-      this.ddgHotMat.emissiveIntensity = 1.65;
-      this.viperAbMat.color.setHex(0xffffff);
-    } else {
-      this.ddgHullMat.emissive.setHex(0x000000);
-      this.ddgHullMat.emissiveIntensity = 0;
-      this.ddgHotMat.emissive.setHex(0x000000);
-      this.ddgHotMat.emissiveIntensity = 0;
-      this.viperAbMat.color.setHex(0x52c8ff);
-    }
+    this.navalBank.setFlirThermalBoost(active);
+    this.viperAbMat.color.setHex(active ? 0xffffff : 0x52c8ff);
   }
 
   public setPrewarmState(prewarm: boolean): void {
@@ -579,6 +553,7 @@ export class AlliedForcesManager {
     playerPos: THREE.Vector3,
     playerVel: THREE.Vector3,
     playerFwd: THREE.Vector3,
+    playerQuat: THREE.Quaternion,
     playerPhase: FlightPhase,
     enemyManager: EnemyManager,
     fleetManager: EnemyFleetManager,
@@ -604,6 +579,7 @@ export class AlliedForcesManager {
       playerPos,
       playerVel,
       playerFwd,
+      playerQuat,
       playerPhase,
       enemyManager,
       fleetManager,
@@ -640,7 +616,9 @@ export class AlliedForcesManager {
 
     this.ddgRoot.position.set(this.ddgPos.x, swellHeave, this.ddgPos.z);
     this.ddgRoot.rotation.set(swellPitch, 0, swellRoll);
-    this.ddgRadarMesh.rotation.y = elapsed * 1.4;
+    if (this.ddgRadarMesh) {
+      this.ddgRadarMesh.rotation.y = elapsed * 1.4;
+    }
 
     this.ddgWakeMesh.position.set(this.ddgPos.x, 0.14, this.ddgPos.z + 195);
     this.ddgWakeMat.uniforms['uTime'].value = elapsed;
@@ -710,7 +688,9 @@ export class AlliedForcesManager {
         this.tmpDesiredDir.subVectors(this.tmpTargetPt, this.tmpOrigin).normalize();
 
         const yaw = Math.atan2(-this.tmpDesiredDir.x, -this.tmpDesiredDir.z);
-        this.ddgCiwsPivot.rotation.y = yaw;
+        if (this.ddgCiwsPivot) {
+          this.ddgCiwsPivot.rotation.y = yaw;
+        }
 
         if (this.ddgCiwsBurstTimer > 0) {
           this.ddgCiwsBurstTimer -= dt;
@@ -762,6 +742,7 @@ export class AlliedForcesManager {
     playerPos: THREE.Vector3,
     playerVel: THREE.Vector3,
     playerFwd: THREE.Vector3,
+    playerQuat: THREE.Quaternion,
     playerPhase: FlightPhase,
     enemyManager: EnemyManager,
     fleetManager: EnemyFleetManager,
@@ -773,25 +754,61 @@ export class AlliedForcesManager {
     const ships = fleetManager.getShips();
     const fleetOn = fleetManager.isFleetEnabled();
 
+    // Compute player aircraft frame from live quaternion (with horizontal fallback if near-vertical)
+    this.tmpPlayerRight.set(1, 0, 0).applyQuaternion(playerQuat);
+    this.tmpPlayerUp.set(0, 1, 0).applyQuaternion(playerQuat);
+    if (this.tmpPlayerRight.lengthSq() < 1e-4) {
+      this.tmpFwdHoriz.set(playerFwd.x, 0, playerFwd.z);
+      if (this.tmpFwdHoriz.lengthSq() < 1e-4) this.tmpFwdHoriz.set(0, 0, -1);
+      this.tmpFwdHoriz.normalize();
+      this.tmpPlayerRight.set(-this.tmpFwdHoriz.z, 0, this.tmpFwdHoriz.x);
+      this.tmpPlayerUp.set(0, 1, 0);
+    } else {
+      this.tmpPlayerRight.normalize();
+      this.tmpPlayerUp.normalize();
+    }
+
+    // Clean takeoff join-up when transitioning from deck/catapult (or Übungsplatz spawn) into AIRBORNE
+    const justAirborne = playerPhase === 'AIRBORNE' && this.prevPlayerPhase !== 'AIRBORNE';
+
     for (let i = 0; i < this.wingmen.length; i++) {
       const w = this.wingmen[i];
       if (!w.active) continue;
 
+      if (justAirborne && w.pos.distanceTo(playerPos) > 750) {
+        const side = i % 2 === 0 ? 1 : -1;
+        const fwdOffset = 320 + (i % 4) * 42;
+        const latOffset = side * (95 + Math.floor(i / 2) * 48);
+        w.pos
+          .copy(playerPos)
+          .addScaledVector(playerFwd, fwdOffset)
+          .addScaledVector(this.tmpPlayerRight, latOffset);
+        w.pos.y = Math.max(180, playerPos.y + w.formUpM + 12);
+        w.dir.copy(playerFwd).normalize();
+        w.up.copy(this.tmpPlayerUp).normalize();
+        w.speed = Math.max(235, playerVel.length());
+        w.vel.copy(w.dir).multiplyScalar(w.speed);
+        w.root.position.copy(w.pos);
+        this.orientWingman(w);
+      }
+
       w.missileCooldown = Math.max(0, w.missileCooldown - dt);
       let targetSpeed = 195;
       let maxG = 4.5;
+      let speedGain = 1.9;
+      let formationBlend = 0;
       w.targetBanditId = null;
       w.targetShipId = null;
 
       if (playerPhase !== 'AIRBORNE') {
-        w.orbitAngle += dt * 0.14;
-        const r = 1350 + (i % 3) * 140;
-        const ox = carrierPos.x + Math.cos(w.orbitAngle) * r;
-        const oz = carrierPos.z + Math.sin(w.orbitAngle) * r;
-        this.tmpDesiredDir.set(ox - w.pos.x, 340 + i * 24 - w.pos.y, oz - w.pos.z);
+        // Smooth bow-side racetrack holding just ahead/starboard of CVN-76
+        w.orbitAngle += dt * 0.16;
+        const ox = carrierPos.x + 360 + Math.cos(w.orbitAngle) * 320;
+        const oz = carrierPos.z - 760 + Math.sin(w.orbitAngle) * 520;
+        this.tmpDesiredDir.set(ox - w.pos.x, 240 + i * 18 - w.pos.y, oz - w.pos.z);
         targetSpeed = 195;
-        maxG = 4.0;
-        w.throttleVisual = 0.65;
+        maxG = 4.2;
+        w.throttleVisual = 0.68;
       } else if (this.wingmanOrder === 'ENGAGE') {
         // Prefer bandits first (spread targets across squadron)
         let tgtBandit = i === 0 ? enemyManager.getBanditById(lockedBanditId) : null;
@@ -890,21 +907,25 @@ export class AlliedForcesManager {
               }
             }
           } else {
-            this.setFormUpTarget(w, playerPos, playerVel, playerFwd);
-            targetSpeed = Math.max(150, playerVel.length());
-            maxG = 5.5;
+            const ctrl = this.computeFormationControl(w, playerPos, playerVel, playerFwd);
+            targetSpeed = ctrl.targetSpeed;
+            maxG = ctrl.maxG;
+            speedGain = ctrl.speedGain;
+            formationBlend = ctrl.bankBlend;
           }
         } else {
-          this.setFormUpTarget(w, playerPos, playerVel, playerFwd);
-          targetSpeed = Math.max(150, playerVel.length());
-          maxG = 5.5;
+          const ctrl = this.computeFormationControl(w, playerPos, playerVel, playerFwd);
+          targetSpeed = ctrl.targetSpeed;
+          maxG = ctrl.maxG;
+          speedGain = ctrl.speedGain;
+          formationBlend = ctrl.bankBlend;
         }
       } else {
-        const catchup = this.setFormUpTarget(w, playerPos, playerVel, playerFwd);
-        const pSpd = Math.max(145, playerVel.length());
-        targetSpeed = THREE.MathUtils.clamp(pSpd + catchup * 0.48, 145, 420);
-        maxG = 6.2;
-        w.throttleVisual = targetSpeed > 280 ? 0.92 : 0.65;
+        const ctrl = this.computeFormationControl(w, playerPos, playerVel, playerFwd);
+        targetSpeed = ctrl.targetSpeed;
+        maxG = ctrl.maxG;
+        speedGain = ctrl.speedGain;
+        formationBlend = ctrl.bankBlend;
         w.gunAccum = 0;
       }
 
@@ -912,7 +933,11 @@ export class AlliedForcesManager {
         this.tmpDesiredDir.y = Math.max(this.tmpDesiredDir.y, 180);
       }
 
-      this.tmpDesiredDir.normalize();
+      if (this.tmpDesiredDir.lengthSq() > 1e-6) {
+        this.tmpDesiredDir.normalize();
+      } else {
+        this.tmpDesiredDir.copy(playerFwd).normalize();
+      }
       this.tmpOldDir.copy(w.dir);
       const maxTurnRate = (maxG * GRAVITY) / Math.max(w.speed, 110);
       const maxAngle = maxTurnRate * dt;
@@ -927,7 +952,7 @@ export class AlliedForcesManager {
         }
       }
 
-      w.speed += (targetSpeed - w.speed) * Math.min(1, dt * 1.9);
+      w.speed += (targetSpeed - w.speed) * Math.min(1, dt * speedGain);
       w.vel.copy(w.dir).multiplyScalar(w.speed);
       w.pos.addScaledVector(w.vel, dt);
       if (w.pos.y < 65) {
@@ -938,7 +963,10 @@ export class AlliedForcesManager {
 
       this.tmpLatAcc.subVectors(w.dir, this.tmpOldDir).multiplyScalar(w.speed / Math.max(dt, 0.001));
       this.tmpDesiredUp.copy(this.worldUp).multiplyScalar(GRAVITY).addScaledVector(this.tmpLatAcc, 0.25).normalize();
-      w.up.lerp(this.tmpDesiredUp, Math.min(1, dt * 5.2)).normalize();
+      if (formationBlend > 0.01) {
+        this.tmpDesiredUp.lerp(this.tmpPlayerUp, formationBlend).normalize();
+      }
+      w.up.lerp(this.tmpDesiredUp, Math.min(1, dt * (formationBlend > 0.1 ? 7.5 : 5.2))).normalize();
 
       w.root.position.copy(w.pos);
       this.orientWingman(w);
@@ -967,30 +995,66 @@ export class AlliedForcesManager {
       w.blip.headingDeg = (Math.atan2(w.dir.x, -w.dir.z) * RAD_TO_DEG + 360) % 360;
       w.blip.altitudeFt = Math.max(0, w.pos.y * M_TO_FT);
     }
+
+    this.prevPlayerPhase = playerPhase;
   }
 
-  private setFormUpTarget(
+  private computeFormationControl(
     w: WingmanEntity,
     playerPos: THREE.Vector3,
     playerVel: THREE.Vector3,
     playerFwd: THREE.Vector3
-  ): number {
-    this.tmpFwdHoriz.set(playerFwd.x, 0, playerFwd.z);
-    if (this.tmpFwdHoriz.lengthSq() < 1e-4) this.tmpFwdHoriz.set(0, 0, -1);
-    this.tmpFwdHoriz.normalize();
-    this.tmpRightHoriz.set(-this.tmpFwdHoriz.z, 0, this.tmpFwdHoriz.x);
-
+  ): { targetSpeed: number; maxG: number; speedGain: number; bankBlend: number } {
+    // Compute exact slot in player's 3D frame (right, aft, up)
     this.tmpTargetPt
       .copy(playerPos)
-      .addScaledVector(this.tmpRightHoriz, w.formRightM)
-      .addScaledVector(this.tmpFwdHoriz, -w.formAftM);
-    this.tmpTargetPt.y = Math.max(120, playerPos.y + w.formUpM);
+      .addScaledVector(this.tmpPlayerRight, w.formRightM)
+      .addScaledVector(playerFwd, -w.formAftM)
+      .addScaledVector(this.tmpPlayerUp, w.formUpM);
+    this.tmpTargetPt.y = Math.max(85, this.tmpTargetPt.y);
 
-    const errDist = this.tmpTargetPt.distanceTo(w.pos);
-    this.tmpDesiredDir
-      .subVectors(this.tmpTargetPt, w.pos)
-      .addScaledVector(playerVel.lengthSq() > 400 ? playerFwd : this.tmpFwdHoriz, Math.max(40, 180 - errDist * 0.35));
-    return errDist;
+    this.tmpErrVec.subVectors(this.tmpTargetPt, w.pos);
+    const errDist = this.tmpErrVec.length();
+    const pSpd = Math.max(120, playerVel.length());
+
+    if (errDist > 180) {
+      // Far catch-up: lead intercept ahead of moving slot with afterburners
+      const leadSec = THREE.MathUtils.clamp(errDist / 380, 0.25, 2.0);
+      this.tmpTargetPt.addScaledVector(playerVel, leadSec);
+      this.tmpTargetPt.y = Math.max(95, this.tmpTargetPt.y);
+      this.tmpDesiredDir.subVectors(this.tmpTargetPt, w.pos);
+      const boost = THREE.MathUtils.clamp(errDist * 0.42, 25, 135);
+      w.throttleVisual = 1.0;
+      return {
+        targetSpeed: THREE.MathUtils.clamp(pSpd + boost, 160, 440),
+        maxG: 7.5,
+        speedGain: 2.8,
+        bankBlend: 0,
+      };
+    }
+
+    // Close lock-in: critically-damped PD velocity match so wingmen fly tight & match player bank
+    const kPos = THREE.MathUtils.lerp(1.45, 0.85, errDist / 180);
+    this.tmpSlotVel.copy(playerVel).addScaledVector(this.tmpErrVec, kPos);
+    const rawSpd = this.tmpSlotVel.length();
+    const clampedSpd = THREE.MathUtils.clamp(
+      rawSpd,
+      Math.max(115, pSpd - 65),
+      Math.min(440, pSpd + 95)
+    );
+    if (rawSpd > 1e-3) {
+      this.tmpDesiredDir.copy(this.tmpSlotVel).divideScalar(rawSpd);
+    } else {
+      this.tmpDesiredDir.copy(playerFwd);
+    }
+    w.throttleVisual = clampedSpd > pSpd + 25 ? 0.92 : 0.68;
+    const bankBlend = THREE.MathUtils.clamp(1 - errDist / 160, 0, 1) * 0.82;
+    return {
+      targetSpeed: clampedSpd,
+      maxG: 8.2,
+      speedGain: 4.2,
+      bankBlend,
+    };
   }
 
   private orientWingman(w: WingmanEntity): void {
@@ -1033,88 +1097,6 @@ export class AlliedForcesManager {
     this.navPositions[idx * 3 + 2] = this.tmpLocalNav.z;
     this.navAlphas[idx] = alpha;
     this.navSizes[idx] = size;
-  }
-
-  private buildAegisDestroyerHull(): THREE.BufferGeometry {
-    const HULL_GRAY = 0x556475;
-    const HULL_DARK = 0x384350;
-    const DECK_SLATE = 0x2c3540;
-    const MARK_LIGHT = 0xdce6f0;
-    const parts: ColoredGeoPart[] = [];
-
-    const hull = new THREE.BoxGeometry(19.5, 9.2, 134);
-    hull.translate(0, 4.6, 4);
-    parts.push({ geo: hull, color: HULL_GRAY });
-
-    const bow = new THREE.ConeGeometry(13.2, 42, 4);
-    bow.rotateY(Math.PI / 4);
-    bow.rotateX(-Math.PI / 2);
-    bow.scale(1.04, 0.72, 1.0);
-    bow.translate(0, 5.2, -84);
-    parts.push({ geo: bow, color: HULL_GRAY });
-
-    const deck = new THREE.BoxGeometry(18.0, 0.7, 132);
-    deck.translate(0, 9.45, 4);
-    parts.push({ geo: deck, color: DECK_SLATE });
-
-    const fwdDeckhouse = new THREE.BoxGeometry(13.6, 9.2, 34);
-    fwdDeckhouse.translate(0, 14.0, -16);
-    parts.push({ geo: fwdDeckhouse, color: HULL_GRAY });
-
-    const bridge = new THREE.BoxGeometry(14.8, 3.8, 12);
-    bridge.translate(0, 20.0, -24);
-    parts.push({ geo: bridge, color: HULL_DARK });
-
-    const mast = new THREE.BoxGeometry(2.8, 11.0, 2.8);
-    mast.translate(0, 23.0, -10);
-    parts.push({ geo: mast, color: HULL_DARK });
-
-    const aftHangar = new THREE.BoxGeometry(14.0, 7.2, 32);
-    aftHangar.translate(0, 12.8, 22);
-    parts.push({ geo: aftHangar, color: HULL_GRAY });
-
-    const heloPad = new THREE.BoxGeometry(16.2, 0.25, 22);
-    heloPad.translate(0, 9.88, 56);
-    parts.push({ geo: heloPad, color: MARK_LIGHT });
-
-    return mergeColoredGeometries(parts);
-  }
-
-  private buildDdgThermalParts(): THREE.BufferGeometry {
-    const parts: ColoredGeoPart[] = [];
-    for (const fz of [-2, 14]) {
-      const cap = new THREE.BoxGeometry(5.8, 1.8, 7.2);
-      cap.translate(0, 19.6, fz);
-      parts.push({ geo: cap, color: 0xffffff });
-    }
-    const fwdVent = new THREE.BoxGeometry(6.8, 1.2, 6.2);
-    fwdVent.translate(0, 7.6, -44);
-    parts.push({ geo: fwdVent, color: 0xffffff });
-    return mergeColoredGeometries(parts);
-  }
-
-  private buildRadarBar(): THREE.BufferGeometry {
-    const parts: ColoredGeoPart[] = [];
-    const bar = new THREE.BoxGeometry(11.0, 1.35, 0.9);
-    parts.push({ geo: bar, color: 0xd0dae6 });
-    return mergeColoredGeometries(parts);
-  }
-
-  private buildCiwsTurret(): THREE.Group {
-    const g = new THREE.Group();
-    const dome = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.95, 1.15, 2.4, 8),
-      this.ddgHullMat
-    );
-    dome.position.y = 1.2;
-    g.add(dome);
-    const barrel = new THREE.Mesh(
-      new THREE.BoxGeometry(0.28, 0.28, 2.1),
-      this.ddgHullMat
-    );
-    barrel.position.set(0, 1.15, -1.2);
-    g.add(barrel);
-    return g;
   }
 
   private buildAfterburnerGeometry(): THREE.BufferGeometry {
@@ -1162,6 +1144,11 @@ export class AlliedForcesManager {
   }
 
   public dispose(): void {
+    this.navalBank.dispose();
+    for (const g of this.ddgGeometries) g.dispose();
+    this.ddgGeometries.length = 0;
+    this.viperAbGeo.dispose();
+    this.viperAbMat.dispose();
     this.ddgWakeMat.dispose();
     this.ddgWakeMesh.geometry.dispose();
     this.navGeo.dispose();

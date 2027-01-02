@@ -62,7 +62,36 @@ function pick<T>(arr: readonly T[]): T {
   return arr[Math.floor(Math.random() * arr.length)];
 }
 
-function getBaseLoadout(diff: MissionDifficulty): MissionLoadoutCounts {
+const EASY_ARCHETYPES: readonly MissionArchetype[] = [
+  'LUFTSCHLACHT',
+  'FLOTTENSCHLAG',
+  'STAFFELANGRIFF',
+  'NACHT_EINSATZ',
+];
+
+function getMissionLoadout(
+  diff: MissionDifficulty,
+  arch: MissionArchetype
+): MissionLoadoutCounts {
+  if (arch === 'LUFTSCHLACHT') {
+    if (diff === 'LEICHT') {
+      return { gun: 578, aim9x: 6, aim120: 6, harpoon: 0, mk83: 0, zuni: 0, flares: 120 };
+    }
+    return { gun: 578, aim9x: 4, aim120: 6, harpoon: 0, mk83: 0, zuni: 0, flares: 96 };
+  }
+  if (arch === 'FLOTTENSCHLAG' || arch === 'NACHT_EINSATZ') {
+    if (diff === 'SCHWER') {
+      return { gun: 578, aim9x: 2, aim120: 2, harpoon: 3, mk83: 6, zuni: 16, flares: 96 };
+    }
+    return { gun: 578, aim9x: 2, aim120: 2, harpoon: 4, mk83: 8, zuni: 16, flares: 96 };
+  }
+  if (arch === 'TRAEGERJAGD') {
+    if (diff === 'SCHWER') {
+      return { gun: 578, aim9x: 4, aim120: 4, harpoon: 3, mk83: 6, zuni: 16, flares: 96 };
+    }
+    return { gun: 578, aim9x: 4, aim120: 4, harpoon: 4, mk83: 8, zuni: 16, flares: 96 };
+  }
+  // STAFFELANGRIFF (combined-arms multi-role)
   if (diff === 'LEICHT') {
     return { gun: 578, aim9x: 4, aim120: 6, harpoon: 4, mk83: 8, zuni: 16, flares: 96 };
   }
@@ -73,7 +102,14 @@ function getBaseLoadout(diff: MissionDifficulty): MissionLoadoutCounts {
 }
 
 function formatLoadoutShort(l: MissionLoadoutCounts): string {
-  return `${l.aim120}× AIM-120 · ${l.aim9x}× AIM-9X · ${l.harpoon}× HARP · ${l.mk83}× MK-83 · ${l.zuni}× ZUNI · ${l.flares} FLR`;
+  const parts: string[] = [];
+  if (l.aim120 > 0) parts.push(`${l.aim120}× AIM-120`);
+  if (l.aim9x > 0) parts.push(`${l.aim9x}× AIM-9X`);
+  if (l.harpoon > 0) parts.push(`${l.harpoon}× HARP`);
+  if (l.mk83 > 0) parts.push(`${l.mk83}× MK-83`);
+  if (l.zuni > 0) parts.push(`${l.zuni}× ZUNI`);
+  parts.push(`${l.flares} FLR`);
+  return parts.join(' · ');
 }
 
 export interface CareerCompletionResult {
@@ -176,9 +212,10 @@ export class MissionManager {
 
     const samCadenceScale = diff === 'LEICHT' ? 1.45 : diff === 'SCHWER' ? 0.78 : 1.0;
     const banditAggroScale = diff === 'LEICHT' ? 1.4 : diff === 'SCHWER' ? 0.8 : 1.0;
-    const baseLoadout = getBaseLoadout(diff);
+    const eligibleArchetypes = diff === 'LEICHT' ? EASY_ARCHETYPES : MISSION_ARCHETYPES;
 
-    for (const arch of MISSION_ARCHETYPES) {
+    for (const arch of eligibleArchetypes) {
+      const baseLoadout = getMissionLoadout(diff, arch);
       let codeName = '';
       for (let attempt = 0; attempt < 20; attempt++) {
         const candidate = `OP ${pick(OP_PREFIXES)}${pick(OP_SUFFIXES)}`;
@@ -327,13 +364,11 @@ export class MissionManager {
         });
       } else if (arch === 'TRAEGERJAGD') {
         const shipClasses: ShipClass[] =
-          diff === 'LEICHT'
-            ? ['CV', 'FFG']
-            : diff === 'SCHWER'
-              ? ['CV', 'DDG', 'FFG', 'CARGO']
-              : ['CV', 'DDG', 'FFG'];
-        const w1 = diff === 'LEICHT' ? 0 : diff === 'SCHWER' ? 3 : 2;
-        const wingmanCount = diff === 'LEICHT' ? 3 : diff === 'SCHWER' ? 5 : 3;
+          diff === 'SCHWER'
+            ? ['CV', 'DDG', 'FFG', 'CARGO']
+            : ['CV', 'DDG', 'FFG'];
+        const w1 = diff === 'SCHWER' ? 3 : 2;
+        const wingmanCount = diff === 'SCHWER' ? 5 : 3;
         list.push({
           id: this.nextMissionId++,
           codeName,
@@ -352,7 +387,7 @@ export class MissionManager {
           shipClasses,
           hvtOnly: false,
           totalTargetShips: shipClasses.length,
-          banditWaves: w1 > 0 ? 1 : 0,
+          banditWaves: 1,
           wave1Count: w1,
           wave2Count: 0,
           totalTargetBandits: w1,
@@ -403,6 +438,11 @@ export class MissionManager {
       }
     }
 
+    // Randomly roll the assigned military operation order, avoiding immediate repeat
+    const choices = eligibleArchetypes.filter((a) => a !== this.selectedArchetype);
+    this.selectedArchetype =
+      choices.length > 0 ? pick(choices) : pick(eligibleArchetypes);
+
     this.previewMissions = list;
     return this.getSnapshot();
   }
@@ -449,8 +489,9 @@ export class MissionManager {
   }
 
   public getNextArchetype(): MissionArchetype {
-    const idx = MISSION_ARCHETYPES.indexOf(this.selectedArchetype);
-    return MISSION_ARCHETYPES[(idx + 1) % MISSION_ARCHETYPES.length];
+    const eligible = this.selectedDifficulty === 'LEICHT' ? EASY_ARCHETYPES : MISSION_ARCHETYPES;
+    const choices = eligible.filter((a) => a !== this.selectedArchetype);
+    return choices.length > 0 ? pick(choices) : eligible[0];
   }
 
   public abortToFreeFlight(): void {

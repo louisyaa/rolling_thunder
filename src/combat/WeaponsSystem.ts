@@ -129,9 +129,24 @@ interface SmokeParticle {
   sizeStart: number;
   sizeEnd: number;
   alphaMax: number;
+  buoyancy: number;
+  rot: number;
+  rotSpeed: number;
   r: number;
   g: number;
   b: number;
+}
+
+interface FirePuffParticle {
+  active: boolean;
+  age: number;
+  life: number;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  sizeStart: number;
+  sizeEnd: number;
+  rot: number;
+  rotSpeed: number;
 }
 
 interface SparkParticle {
@@ -149,8 +164,8 @@ interface ExplosionSlot {
   life: number;
   scale: number;
   pos: THREE.Vector3;
-  fireball: THREE.Mesh;
-  fireMat: THREE.ShaderMaterial;
+  flash: THREE.Mesh;
+  flashMat: THREE.MeshBasicMaterial;
   ring: THREE.Mesh;
   ringMat: THREE.MeshBasicMaterial;
 }
@@ -182,12 +197,13 @@ const MAX_ENEMY_TRACERS = 180;
 const MAX_MISSILES = 44;
 const MAX_BOMBS = 12;
 const MAX_ZUNIS = 40;
-const MAX_GEYSERS = 6;
+const MAX_GEYSERS = 8;
 const MAX_FLARE_POOL = 30;
-const MAX_SMOKE = 320;
-const MAX_SPARKS = 180;
-const MAX_EXPLOSIONS = 6;
-const MAX_DEBRIS = 28;
+const MAX_SMOKE = 2800;
+const MAX_FIRE_PUFFS = 280;
+const MAX_SPARKS = 360;
+const MAX_EXPLOSIONS = 14;
+const MAX_DEBRIS = 32;
 
 const ZUNI_SPEED_ADD = 720.0;
 const ZUNI_RIPPLE_INTERVAL_S = 0.14;
@@ -344,13 +360,23 @@ export class WeaponsSystem {
   private readonly flareGlowGeo: THREE.BufferGeometry;
   private readonly flareGlowPoints: THREE.Points;
 
+  private readonly cloudSpriteTex: THREE.CanvasTexture;
+  private readonly glowSpriteTex: THREE.CanvasTexture;
+
   private readonly smokePool: SmokeParticle[] = [];
-  private readonly smokePositions: Float32Array;
-  private readonly smokeColors: Float32Array;
-  private readonly smokeAlphas: Float32Array;
-  private readonly smokeSizes: Float32Array;
-  private readonly smokeGeo: THREE.BufferGeometry;
-  private readonly smokePoints: THREE.Points;
+  private smokeWriteCursor = 0;
+  private readonly smokeInstPos: Float32Array;
+  private readonly smokeInstCol: Float32Array;
+  private readonly smokeInstParams: Float32Array;
+  private readonly smokeInstGeo: THREE.InstancedBufferGeometry;
+  private readonly smokeInstMesh: THREE.Mesh;
+
+  private readonly firePuffPool: FirePuffParticle[] = [];
+  private firePuffWriteCursor = 0;
+  private readonly fireInstPos: Float32Array;
+  private readonly fireInstParams: Float32Array;
+  private readonly fireInstGeo: THREE.InstancedBufferGeometry;
+  private readonly fireInstMesh: THREE.Mesh;
 
   private readonly sparkPool: SparkParticle[] = [];
   private readonly sparkPositions: Float32Array;
@@ -377,6 +403,7 @@ export class WeaponsSystem {
     flareCount: 0,
     debrisCount: 0,
     smokeRange: 0,
+    fireRange: 0,
     sparkRange: 0,
     flareGlowRange: 0,
   };
@@ -863,64 +890,161 @@ export class WeaponsSystem {
       });
     }
 
-    // 4. Shared Smoke Pool (supports BOTH white missile/flare smoke & dark explosion/damage smoke)
-    this.smokePositions = new Float32Array(MAX_SMOKE * 3);
-    this.smokeColors = new Float32Array(MAX_SMOKE * 3);
-    this.smokeAlphas = new Float32Array(MAX_SMOKE);
-    this.smokeSizes = new Float32Array(MAX_SMOKE);
-    this.smokeGeo = new THREE.BufferGeometry();
-    this.smokeGeo.setAttribute('position', new THREE.BufferAttribute(this.smokePositions, 3));
-    this.smokeGeo.setAttribute('aColor', new THREE.BufferAttribute(this.smokeColors, 3));
-    this.smokeGeo.setAttribute('aAlpha', new THREE.BufferAttribute(this.smokeAlphas, 1));
-    this.smokeGeo.setAttribute('aSize', new THREE.BufferAttribute(this.smokeSizes, 1));
-    this.smokeGeo.setDrawRange(0, 0);
+    // 4. Shared Billboarded Instanced Smoke Pool (2800 soft cloud puffs, 1 draw call, excluded from Water reflection!)
+    this.cloudSpriteTex = this.createCloudSpriteTexture();
+    this.glowSpriteTex = this.createGlowTexture();
+
+    const baseQuad = new THREE.PlaneGeometry(1, 1);
+    this.smokeInstPos = new Float32Array(MAX_SMOKE * 3);
+    this.smokeInstCol = new Float32Array(MAX_SMOKE * 3);
+    this.smokeInstParams = new Float32Array(MAX_SMOKE * 3); // (sizeM, alpha, rotRad)
+    this.smokeInstGeo = new THREE.InstancedBufferGeometry();
+    this.smokeInstGeo.index = baseQuad.index;
+    this.smokeInstGeo.setAttribute('position', baseQuad.attributes['position']);
+    this.smokeInstGeo.setAttribute('uv', baseQuad.attributes['uv']);
+    this.smokeInstGeo.setAttribute('aInstPos', new THREE.InstancedBufferAttribute(this.smokeInstPos, 3));
+    this.smokeInstGeo.setAttribute('aInstCol', new THREE.InstancedBufferAttribute(this.smokeInstCol, 3));
+    this.smokeInstGeo.setAttribute('aInstParams', new THREE.InstancedBufferAttribute(this.smokeInstParams, 3));
+    this.smokeInstGeo.instanceCount = 0;
+
     const smokeMat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
+      uniforms: {
+        uCloudTex: { value: this.cloudSpriteTex },
+      },
       vertexShader: /* glsl */ `
-        attribute vec3 aColor;
-        attribute float aAlpha;
-        attribute float aSize;
+        attribute vec3 aInstPos;
+        attribute vec3 aInstCol;
+        attribute vec3 aInstParams;
+        varying vec2 vUv;
         varying vec3 vColor;
         varying float vAlpha;
         void main() {
-          vColor = aColor;
-          vAlpha = aAlpha;
-          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
-          gl_PointSize = clamp(aSize * (300.0 / max(-mvPos.z, 2.0)), 0.0, 64.0);
-          gl_Position = projectionMatrix * mvPos;
+          vUv = uv;
+          vColor = aInstCol;
+          vAlpha = aInstParams.y;
+          float sz = aInstParams.x;
+          float c = cos(aInstParams.z);
+          float s = sin(aInstParams.z);
+          vec2 local = vec2(position.x * c - position.y * s, position.x * s + position.y * c) * sz;
+          vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+          vec3 camUp = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+          vec3 worldPos = aInstPos + camRight * local.x + camUp * local.y;
+          gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
         }
       `,
       fragmentShader: /* glsl */ `
+        uniform sampler2D uCloudTex;
+        varying vec2 vUv;
         varying vec3 vColor;
         varying float vAlpha;
         void main() {
-          if (vAlpha <= 0.008) discard;
-          vec2 c = gl_PointCoord - vec2(0.5);
-          float d = length(c) * 2.0;
-          if (d > 1.0) discard;
-          float soft = pow(1.0 - d, 1.65);
-          gl_FragColor = vec4(vColor, soft * vAlpha);
+          if (vAlpha <= 0.006) discard;
+          vec4 tex = texture2D(uCloudTex, vUv);
+          float a = tex.a * vAlpha;
+          if (a < 0.006) discard;
+          gl_FragColor = vec4(vColor * (0.86 + 0.14 * tex.r), a);
         }
       `,
     });
-    this.smokePoints = new THREE.Points(this.smokeGeo, smokeMat);
-    this.smokePoints.frustumCulled = false;
-    this.smokePoints.renderOrder = 12;
-    this.group.add(this.smokePoints);
+    this.smokeInstMesh = new THREE.Mesh(this.smokeInstGeo, smokeMat);
+    this.smokeInstMesh.frustumCulled = false;
+    this.smokeInstMesh.renderOrder = 12;
+    this.group.add(this.smokeInstMesh);
     for (let i = 0; i < MAX_SMOKE; i++) {
       this.smokePool.push({
         active: false,
         age: 0,
-        life: 1.15,
+        life: 1.5,
         pos: new THREE.Vector3(),
         vel: new THREE.Vector3(),
-        sizeStart: 0.85,
-        sizeEnd: 5.2,
-        alphaMax: 0.42,
+        sizeStart: 1.0,
+        sizeEnd: 5.0,
+        alphaMax: 0.45,
+        buoyancy: 0.25,
+        rot: 0,
+        rotSpeed: 0,
         r: 0.9,
         g: 0.92,
         b: 0.95,
+      });
+    }
+
+    // 4b. Billowing Blackbody Fireball Cloud Pool (280 puffs, 1 draw call, zero PointLights)
+    this.fireInstPos = new Float32Array(MAX_FIRE_PUFFS * 3);
+    this.fireInstParams = new Float32Array(MAX_FIRE_PUFFS * 3); // (sizeM, ageNorm, rotRad)
+    this.fireInstGeo = new THREE.InstancedBufferGeometry();
+    this.fireInstGeo.index = baseQuad.index;
+    this.fireInstGeo.setAttribute('position', baseQuad.attributes['position']);
+    this.fireInstGeo.setAttribute('uv', baseQuad.attributes['uv']);
+    this.fireInstGeo.setAttribute('aInstPos', new THREE.InstancedBufferAttribute(this.fireInstPos, 3));
+    this.fireInstGeo.setAttribute('aInstParams', new THREE.InstancedBufferAttribute(this.fireInstParams, 3));
+    this.fireInstGeo.instanceCount = 0;
+
+    const firePuffMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      uniforms: {
+        uCloudTex: { value: this.cloudSpriteTex },
+      },
+      vertexShader: /* glsl */ `
+        attribute vec3 aInstPos;
+        attribute vec3 aInstParams;
+        varying vec2 vUv;
+        varying float vAge;
+        void main() {
+          vUv = uv;
+          vAge = aInstParams.y;
+          float sz = aInstParams.x;
+          float c = cos(aInstParams.z);
+          float s = sin(aInstParams.z);
+          vec2 local = vec2(position.x * c - position.y * s, position.x * s + position.y * c) * sz;
+          vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+          vec3 camUp = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+          vec3 worldPos = aInstPos + camRight * local.x + camUp * local.y;
+          gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D uCloudTex;
+        varying vec2 vUv;
+        varying float vAge;
+        void main() {
+          vec4 tex = texture2D(uCloudTex, vUv);
+          float mask = tex.a;
+          if (mask < 0.02) discard;
+          // Blackbody cooling ramp: #fff6cc -> #ff8c1a -> #b82a0a -> charred soot
+          vec3 cHot = vec3(1.0, 0.96, 0.80);
+          vec3 cOrg = vec3(1.0, 0.55, 0.10);
+          vec3 cRed = vec3(0.72, 0.16, 0.04);
+          vec3 cSoot = vec3(0.11, 0.10, 0.09);
+          float heat = clamp(vAge * 1.15 + (1.0 - tex.r) * 0.28, 0.0, 1.0);
+          vec3 col = mix(cHot, cOrg, smoothstep(0.0, 0.24, heat));
+          col = mix(col, cRed, smoothstep(0.24, 0.58, heat));
+          col = mix(col, cSoot, smoothstep(0.58, 0.94, heat));
+          float alpha = mask * smoothstep(0.0, 0.05, vAge) * (1.0 - smoothstep(0.55, 1.0, vAge)) * 0.92;
+          if (alpha < 0.01) discard;
+          float boost = mix(1.85, 1.0, smoothstep(0.0, 0.55, vAge));
+          gl_FragColor = vec4(col * boost, alpha);
+        }
+      `,
+    });
+    this.fireInstMesh = new THREE.Mesh(this.fireInstGeo, firePuffMat);
+    this.fireInstMesh.frustumCulled = false;
+    this.fireInstMesh.renderOrder = 15;
+    this.group.add(this.fireInstMesh);
+    for (let i = 0; i < MAX_FIRE_PUFFS; i++) {
+      this.firePuffPool.push({
+        active: false,
+        age: 0,
+        life: 1.5,
+        pos: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        sizeStart: 4,
+        sizeEnd: 18,
+        rot: 0,
+        rotSpeed: 0,
       });
     }
 
@@ -944,7 +1068,7 @@ export class WeaponsSystem {
         void main() {
           vAlpha = aAlpha;
           vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
-          gl_PointSize = clamp(aSize * (340.0 / max(-mvPos.z, 2.0)), 1.5, 18.0);
+          gl_PointSize = clamp(aSize * (360.0 / max(-mvPos.z, 2.0)), 1.5, 22.0);
           gl_Position = projectionMatrix * mvPos;
         }
       `,
@@ -956,7 +1080,7 @@ export class WeaponsSystem {
           float d = length(c) * 2.0;
           if (d > 1.0) discard;
           float glow = pow(1.0 - d, 1.7);
-          gl_FragColor = vec4(1.0, 0.72, 0.28, glow * vAlpha);
+          gl_FragColor = vec4(1.0, 0.78, 0.34, glow * vAlpha);
         }
       `,
     });
@@ -975,54 +1099,30 @@ export class WeaponsSystem {
       });
     }
 
-    // 6. Pooled 3D Explosions (fireball sphere + camera-facing shockwave ring)
-    const fireballGeo = new THREE.SphereGeometry(1.0, 14, 10);
-    const ringGeo = new THREE.RingGeometry(0.74, 1.0, 28);
+    // 6. Pooled Layer-1 Core Detonation Flash & Shockwave Ring (no smooth sphere blobs!)
+    const flashGeo = new THREE.PlaneGeometry(1.0, 1.0);
+    const ringGeo = new THREE.RingGeometry(0.76, 1.0, 32);
     for (let i = 0; i < MAX_EXPLOSIONS; i++) {
-      const fireMat = new THREE.ShaderMaterial({
+      const flashMat = new THREE.MeshBasicMaterial({
+        map: this.glowSpriteTex,
+        color: 0xfff4c2,
         transparent: true,
+        opacity: 0.0,
+        blending: THREE.AdditiveBlending,
         depthWrite: false,
-        uniforms: {
-          uAgeNorm: { value: 0 },
-        },
-        vertexShader: /* glsl */ `
-          varying vec3 vNormalView;
-          varying vec3 vViewDir;
-          void main() {
-            vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
-            vNormalView = normalize(normalMatrix * normal);
-            vViewDir = normalize(-mvPos.xyz);
-            gl_Position = projectionMatrix * mvPos;
-          }
-        `,
-        fragmentShader: /* glsl */ `
-          uniform float uAgeNorm;
-          varying vec3 vNormalView;
-          varying vec3 vViewDir;
-          void main() {
-            float ndotv = abs(dot(normalize(vNormalView), normalize(vViewDir)));
-            vec3 hot = vec3(1.0, 0.96, 0.72);
-            vec3 mid = vec3(1.0, 0.46, 0.08);
-            vec3 dark = vec3(0.28, 0.07, 0.03);
-            vec3 col = mix(hot, mid, smoothstep(0.05, 0.42, uAgeNorm));
-            col = mix(col, dark, smoothstep(0.45, 0.95, uAgeNorm));
-            float fade = (1.0 - smoothstep(0.35, 1.0, uAgeNorm)) * smoothstep(0.0, 0.14, ndotv);
-            if (fade < 0.01) discard;
-            gl_FragColor = vec4(col * 1.45, fade);
-          }
-        `,
+        side: THREE.DoubleSide,
       });
-      const fireball = new THREE.Mesh(fireballGeo, fireMat);
-      fireball.visible = false;
-      fireball.castShadow = false;
-      fireball.receiveShadow = false;
-      fireball.renderOrder = 16;
-      this.group.add(fireball);
+      const flash = new THREE.Mesh(flashGeo, flashMat);
+      flash.visible = false;
+      flash.castShadow = false;
+      flash.receiveShadow = false;
+      flash.renderOrder = 17;
+      this.group.add(flash);
 
       const ringMat = new THREE.MeshBasicMaterial({
-        color: 0xffe0a8,
+        color: 0xf4ece0,
         transparent: true,
-        opacity: 0.85,
+        opacity: 0.72,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
         side: THREE.DoubleSide,
@@ -1031,17 +1131,17 @@ export class WeaponsSystem {
       ring.visible = false;
       ring.castShadow = false;
       ring.receiveShadow = false;
-      ring.renderOrder = 17;
+      ring.renderOrder = 16;
       this.group.add(ring);
 
       this.explosions.push({
         active: false,
         age: 0,
-        life: 1.55,
+        life: 0.55,
         scale: 1.0,
         pos: new THREE.Vector3(),
-        fireball,
-        fireMat,
+        flash,
+        flashMat,
         ring,
         ringMat,
       });
@@ -1062,18 +1162,18 @@ export class WeaponsSystem {
     for (let i = 0; i < MAX_DEBRIS; i++) {
       this.debrisInst.setColorAt(
         i,
-        i < 8 ? this.colorDebrisHot : i % 2 === 0 ? this.colorDebrisChar : this.colorDebrisSlate
+        i < 10 ? this.colorDebrisHot : i % 2 === 0 ? this.colorDebrisChar : this.colorDebrisSlate
       );
       this.debrisSlots.push({
         active: false,
         age: 0,
-        life: 6.0,
+        life: 6.5,
         pos: new THREE.Vector3(),
         vel: new THREE.Vector3(),
         rot: new THREE.Euler(),
         rotVel: new THREE.Vector3(),
         scale: new THREE.Vector3(1, 0.35, 1.4),
-        smokes: i < 8,
+        smokes: i < 10,
         smokeAccum: 0,
       });
     }
@@ -1084,7 +1184,7 @@ export class WeaponsSystem {
 
     // 7. M61A2 Vulcan muzzle flash near F/A-18 nose top-center (ZERO PointLights!)
     this.muzzleFlashMat = new THREE.SpriteMaterial({
-      map: this.createGlowTexture(),
+      map: this.glowSpriteTex,
       color: 0xffd275,
       transparent: true,
       opacity: 0.92,
@@ -1142,7 +1242,8 @@ export class WeaponsSystem {
       s.zuniCount = this.zuniBodyInst.count;
       s.flareCount = this.flareInst.count;
       s.debrisCount = this.debrisInst.count;
-      s.smokeRange = this.smokeGeo.drawRange.count;
+      s.smokeRange = this.smokeInstGeo.instanceCount;
+      s.fireRange = this.fireInstGeo.instanceCount;
       s.sparkRange = this.sparkGeo.drawRange.count;
       s.flareGlowRange = this.flareGlowGeo.drawRange.count;
 
@@ -1187,12 +1288,29 @@ export class WeaponsSystem {
       this.debrisInst.count = 1;
       this.debrisInst.instanceMatrix.needsUpdate = true;
 
-      this.smokePositions[0] = 0;
-      this.smokePositions[1] = -9999;
-      this.smokePositions[2] = 0;
-      this.smokeAlphas[0] = 0.01;
-      this.smokeSizes[0] = 1.0;
-      this.smokeGeo.setDrawRange(0, 1);
+      this.smokeInstPos[0] = 0;
+      this.smokeInstPos[1] = -9999;
+      this.smokeInstPos[2] = 0;
+      this.smokeInstCol[0] = 0.9;
+      this.smokeInstCol[1] = 0.9;
+      this.smokeInstCol[2] = 0.95;
+      this.smokeInstParams[0] = 1.0;
+      this.smokeInstParams[1] = 0.01;
+      this.smokeInstParams[2] = 0.0;
+      this.smokeInstGeo.instanceCount = 1;
+      (this.smokeInstGeo.attributes['aInstPos'] as THREE.InstancedBufferAttribute).needsUpdate = true;
+      (this.smokeInstGeo.attributes['aInstCol'] as THREE.InstancedBufferAttribute).needsUpdate = true;
+      (this.smokeInstGeo.attributes['aInstParams'] as THREE.InstancedBufferAttribute).needsUpdate = true;
+
+      this.fireInstPos[0] = 0;
+      this.fireInstPos[1] = -9999;
+      this.fireInstPos[2] = 0;
+      this.fireInstParams[0] = 1.0;
+      this.fireInstParams[1] = 0.1;
+      this.fireInstParams[2] = 0.0;
+      this.fireInstGeo.instanceCount = 1;
+      (this.fireInstGeo.attributes['aInstPos'] as THREE.InstancedBufferAttribute).needsUpdate = true;
+      (this.fireInstGeo.attributes['aInstParams'] as THREE.InstancedBufferAttribute).needsUpdate = true;
 
       this.sparkPositions[0] = 0;
       this.sparkPositions[1] = -9999;
@@ -1209,7 +1327,7 @@ export class WeaponsSystem {
       this.flareGlowGeo.setDrawRange(0, 1);
 
       if (this.explosions[0]) {
-        this.explosions[0].fireball.visible = true;
+        this.explosions[0].flash.visible = true;
         this.explosions[0].ring.visible = true;
       }
       if (this.geysers[0]) {
@@ -1228,11 +1346,12 @@ export class WeaponsSystem {
       this.zuniGlowInst.count = s.zuniCount;
       this.flareInst.count = s.flareCount;
       this.debrisInst.count = s.debrisCount;
-      this.smokeGeo.setDrawRange(0, s.smokeRange);
+      this.smokeInstGeo.instanceCount = s.smokeRange;
+      this.fireInstGeo.instanceCount = s.fireRange;
       this.sparkGeo.setDrawRange(0, s.sparkRange);
       this.flareGlowGeo.setDrawRange(0, s.flareGlowRange);
       if (this.explosions[0] && !this.explosions[0].active) {
-        this.explosions[0].fireball.visible = false;
+        this.explosions[0].flash.visible = false;
         this.explosions[0].ring.visible = false;
       }
       if (this.geysers[0] && !this.geysers[0].active) {
@@ -1484,15 +1603,21 @@ export class WeaponsSystem {
     }
     for (let i = 0; i < MAX_SMOKE; i++) {
       this.smokePool[i].active = false;
-      this.smokeAlphas[i] = 0;
+      this.smokeInstParams[i * 3 + 1] = 0;
     }
+    for (let i = 0; i < MAX_FIRE_PUFFS; i++) {
+      this.firePuffPool[i].active = false;
+      this.fireInstParams[i * 3 + 1] = 1;
+    }
+    this.smokeWriteCursor = 0;
+    this.firePuffWriteCursor = 0;
     for (let i = 0; i < MAX_SPARKS; i++) {
       this.sparkPool[i].active = false;
       this.sparkAlphas[i] = 0;
     }
     for (let i = 0; i < MAX_EXPLOSIONS; i++) {
       this.explosions[i].active = false;
-      this.explosions[i].fireball.visible = false;
+      this.explosions[i].flash.visible = false;
       this.explosions[i].ring.visible = false;
     }
     for (let i = 0; i < MAX_DEBRIS; i++) {
@@ -1509,7 +1634,8 @@ export class WeaponsSystem {
     this.flareInst.count = 0;
     this.debrisInst.count = 0;
     this.flareGlowGeo.setDrawRange(0, 0);
-    this.smokeGeo.setDrawRange(0, 0);
+    this.smokeInstGeo.instanceCount = 0;
+    this.fireInstGeo.instanceCount = 0;
     this.sparkGeo.setDrawRange(0, 0);
   }
 
@@ -1771,7 +1897,7 @@ export class WeaponsSystem {
     if (slot) {
       slot.active = true;
       slot.age = 0;
-      slot.life = 2.85;
+      slot.life = 3.0;
       slot.scale = scale;
       slot.pos.set(pos.x, 0.2, pos.z);
       slot.column.position.set(pos.x, 0.1, pos.z);
@@ -1780,19 +1906,28 @@ export class WeaponsSystem {
       slot.ring.visible = true;
     }
 
-    // Crisp white ocean spray puffs shooting upward
-    for (let i = 0; i < 12; i++) {
+    // Towering white ocean spray puffs shooting upward
+    for (let i = 0; i < 20; i++) {
       this.tmpVecA.set(
-        pos.x + (Math.random() - 0.5) * 14 * scale,
+        pos.x + (Math.random() - 0.5) * 18 * scale,
         1.5,
-        pos.z + (Math.random() - 0.5) * 14 * scale
+        pos.z + (Math.random() - 0.5) * 18 * scale
       );
       this.tmpVecB.set(
-        (Math.random() - 0.5) * 18 * scale,
-        28 + Math.random() * 44 * scale,
-        (Math.random() - 0.5) * 18 * scale
+        (Math.random() - 0.5) * 26 * scale,
+        36 + Math.random() * 68 * scale,
+        (Math.random() - 0.5) * 26 * scale
       );
-      this.emitSmokePuff(this.tmpVecA, this.tmpVecB, false, 4.5 * scale, 16.5 * scale, 2.2);
+      this.emitSmokePuff(
+        this.tmpVecA,
+        this.tmpVecB,
+        false,
+        4.8 * scale,
+        19.5 * scale,
+        3.0 + Math.random() * 1.4,
+        0.58,
+        -1.2
+      );
     }
   }
 
@@ -1894,6 +2029,7 @@ export class WeaponsSystem {
   }
 
   public spawnExplosion(pos: THREE.Vector3, scale = 1.0): void {
+    // Layer 1: Core detonation flash & shockwave ring
     let slot: ExplosionSlot | null = null;
     let oldest = -1;
     for (let i = 0; i < MAX_EXPLOSIONS; i++) {
@@ -1910,40 +2046,125 @@ export class WeaponsSystem {
     if (slot) {
       slot.active = true;
       slot.age = 0;
-      slot.life = 1.55;
+      slot.life = 0.52;
       slot.scale = scale;
       slot.pos.copy(pos);
-      slot.fireball.position.copy(pos);
-      slot.fireball.visible = true;
+      slot.flash.position.copy(pos);
+      slot.flash.visible = true;
       slot.ring.position.copy(pos);
       slot.ring.visible = true;
     }
 
-    // Compact dark debris smoke plume burst (14 puffs)
-    for (let i = 0; i < 14; i++) {
+    // Layer 2: Turbulent billowing blackbody fireball cluster
+    const fireCount = Math.min(22, Math.round(10 + 7 * scale));
+    for (let i = 0; i < fireCount; i++) {
+      const theta = Math.random() * Math.PI * 2;
+      const spread = (Math.random() * 0.8 + 0.2) * 5.2 * scale;
       this.tmpVecA.set(
-        (Math.random() - 0.5) * 90 * scale,
-        (Math.random() - 0.3) * 80 * scale,
-        (Math.random() - 0.5) * 90 * scale
+        pos.x + Math.cos(theta) * spread,
+        pos.y + (Math.random() - 0.35) * 4.5 * scale,
+        pos.z + Math.sin(theta) * spread
       );
-      this.emitSmokePuff(pos, this.tmpVecA, true, 3.6 * scale, 13.0 * scale, 1.65);
+      this.tmpVecB.set(
+        (Math.random() - 0.5) * 18 * scale,
+        (6 + Math.random() * 20) * scale,
+        (Math.random() - 0.5) * 18 * scale
+      );
+      this.emitFirePuff(
+        this.tmpVecA,
+        this.tmpVecB,
+        (4.5 + Math.random() * 3.5) * scale,
+        (16.0 + Math.random() * 14.0) * scale,
+        0.95 + Math.random() * 1.15
+      );
     }
 
-    // Bright fiery spark burst (20 sparks)
-    for (let i = 0; i < 20; i++) {
+    // Layer 3: Rising thick dark smoke column (persists 6-9s)
+    const smokeCount = Math.min(26, Math.round(12 + 8 * scale));
+    for (let i = 0; i < smokeCount; i++) {
+      this.tmpVecA.set(
+        (Math.random() - 0.5) * 75 * scale,
+        (8 + Math.random() * 48) * scale,
+        (Math.random() - 0.5) * 75 * scale
+      );
+      this.emitSmokePuff(
+        pos,
+        this.tmpVecA,
+        true,
+        (4.0 + Math.random() * 1.6) * scale,
+        (19.0 + Math.random() * 8.0) * scale,
+        6.2 + Math.random() * 2.4,
+        0.68,
+        3.4
+      );
+    }
+
+    // Layer 4: High-velocity fiery sparks & tumbling wreckage debris
+    const sparkCount = Math.min(44, Math.round(18 + 16 * scale));
+    for (let i = 0; i < sparkCount; i++) {
       const sp = this.allocateSparkSlot();
       if (!sp) break;
       sp.active = true;
       sp.age = 0;
-      sp.life = 0.4 + Math.random() * 0.45;
+      sp.life = 0.45 + Math.random() * 0.65;
       sp.pos.copy(pos);
       sp.vel.set(
-        (Math.random() - 0.5) * 230 * scale,
-        (Math.random() - 0.4) * 200 * scale,
-        (Math.random() - 0.5) * 230 * scale
+        (Math.random() - 0.5) * 260 * scale,
+        (Math.random() - 0.25) * 220 * scale,
+        (Math.random() - 0.5) * 260 * scale
       );
-      sp.size = 2.0 + Math.random() * 2.2;
+      sp.size = 2.0 + Math.random() * 2.6;
     }
+
+    if (scale >= 0.9) {
+      const debrisToSpawn = Math.min(8, Math.round(scale * 3.5));
+      let spawned = 0;
+      for (let i = 0; i < MAX_DEBRIS && spawned < debrisToSpawn; i++) {
+        const d = this.debrisSlots[i];
+        if (d.active) continue;
+        d.active = true;
+        d.age = 0;
+        d.life = 3.8 + Math.random() * 2.5;
+        d.pos.copy(pos);
+        d.vel.set(
+          (Math.random() - 0.5) * 95 * scale,
+          (25 + Math.random() * 55) * scale,
+          (Math.random() - 0.5) * 95 * scale
+        );
+        d.rot.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
+        d.rotVel.set(
+          (Math.random() - 0.5) * 10,
+          (Math.random() - 0.5) * 10,
+          (Math.random() - 0.5) * 10
+        );
+        d.scale.set(
+          (0.6 + Math.random() * 1.1) * scale,
+          (0.2 + Math.random() * 0.4) * scale,
+          (0.8 + Math.random() * 1.5) * scale
+        );
+        spawned++;
+      }
+    }
+  }
+
+  public emitFirePuff(
+    pos: THREE.Vector3,
+    vel: THREE.Vector3,
+    sizeStart: number,
+    sizeEnd: number,
+    life: number
+  ): void {
+    const chosen = this.firePuffPool[this.firePuffWriteCursor];
+    this.firePuffWriteCursor = (this.firePuffWriteCursor + 1) % MAX_FIRE_PUFFS;
+    chosen.active = true;
+    chosen.age = 0;
+    chosen.life = life;
+    chosen.pos.copy(pos);
+    chosen.vel.copy(vel);
+    chosen.sizeStart = sizeStart;
+    chosen.sizeEnd = sizeEnd;
+    chosen.rot = Math.random() * Math.PI * 2;
+    chosen.rotSpeed = (Math.random() - 0.5) * 1.8;
   }
 
   public emitSmokePuff(
@@ -1952,42 +2173,37 @@ export class WeaponsSystem {
     dark: boolean,
     sizeStart?: number,
     sizeEnd?: number,
-    life?: number
+    life?: number,
+    alphaMax?: number,
+    buoyancy?: number
   ): void {
-    let chosen: SmokeParticle | null = null;
-    let oldest = -1;
-    for (let i = 0; i < MAX_SMOKE; i++) {
-      const p = this.smokePool[i];
-      if (!p.active) {
-        chosen = p;
-        break;
-      }
-      if (p.age > oldest) {
-        oldest = p.age;
-        chosen = p;
-      }
-    }
-    if (!chosen) return;
+    const chosen = this.smokePool[this.smokeWriteCursor];
+    this.smokeWriteCursor = (this.smokeWriteCursor + 1) % MAX_SMOKE;
     chosen.active = true;
     chosen.age = 0;
-    chosen.life = life ?? (dark ? 1.55 : 1.15);
+    chosen.life = life ?? (dark ? 6.0 : 12.0);
     chosen.pos.copy(pos);
     chosen.vel.set(
-      vel.x * 0.08 + (Math.random() - 0.5) * 5,
-      vel.y * 0.08 + (Math.random() - 0.3) * 5,
-      vel.z * 0.08 + (Math.random() - 0.5) * 5
+      vel.x * 0.045 + (Math.random() - 0.5) * 4.0,
+      vel.y * 0.045 + (Math.random() - 0.3) * 3.5,
+      vel.z * 0.045 + (Math.random() - 0.5) * 4.0
     );
-    chosen.sizeStart = sizeStart ?? (dark ? 2.0 : 0.85);
-    chosen.sizeEnd = sizeEnd ?? (dark ? 9.5 : 5.2);
-    chosen.alphaMax = dark ? 0.54 : 0.4;
+    chosen.sizeStart = sizeStart ?? (dark ? 2.4 : 1.0);
+    chosen.sizeEnd = sizeEnd ?? (dark ? 14.0 : 6.0);
+    chosen.alphaMax = alphaMax ?? (dark ? 0.62 : 0.46);
+    chosen.buoyancy = buoyancy ?? (dark ? 2.6 : 0.25);
+    chosen.rot = Math.random() * Math.PI * 2;
+    chosen.rotSpeed = (Math.random() - 0.5) * 0.45;
     if (dark) {
-      chosen.r = 0.14;
-      chosen.g = 0.14;
-      chosen.b = 0.16;
+      const shade = 0.1 + Math.random() * 0.08;
+      chosen.r = shade;
+      chosen.g = shade;
+      chosen.b = shade + 0.02;
     } else {
-      chosen.r = 0.92;
-      chosen.g = 0.94;
-      chosen.b = 0.98;
+      const shade = 0.9 + Math.random() * 0.08;
+      chosen.r = shade;
+      chosen.g = shade + 0.01;
+      chosen.b = Math.min(1, shade + 0.03);
     }
   }
 
@@ -2231,6 +2447,7 @@ export class WeaponsSystem {
     }
 
     this.updateExplosions(dt, cameraPos);
+    this.updateFirePuffs(dt);
     this.updateWaterGeysers(dt);
     this.updateDebris(dt, carrierDeckY);
     this.updateSmokePool(dt);
@@ -2412,7 +2629,7 @@ export class WeaponsSystem {
       s.lockedShipDistanceNm = sDistM * M_TO_NM;
       s.lockedShipInRange = sDistM <= 24000 && sOffBore <= (tgpActive ? 75.0 : 35.0);
       s.shipShootCue =
-        this.weaponMode === 'HARPOON' && s.lockedShipInRange && this.harpoonAmmo > 0;
+        this.weaponMode === 'HARPOON' && s.lockedShipInRange && (inf || this.harpoonAmmo > 0);
       s.lockedShipHpPct = Math.round((lockedShip.hp / Math.max(1, lockedShip.maxHp)) * 100);
       s.lockedShipCrippled = lockedShip.crippled;
       s.lockedShipThreatLabel = lockedShip.threatTag;
@@ -2459,15 +2676,18 @@ export class WeaponsSystem {
     (this.debrisInst.material as THREE.Material).dispose();
     this.flareGlowGeo.dispose();
     (this.flareGlowPoints.material as THREE.Material).dispose();
-    this.smokeGeo.dispose();
-    (this.smokePoints.material as THREE.Material).dispose();
+    this.smokeInstGeo.dispose();
+    (this.smokeInstMesh.material as THREE.Material).dispose();
+    this.fireInstGeo.dispose();
+    (this.fireInstMesh.material as THREE.Material).dispose();
     this.sparkGeo.dispose();
     (this.sparkPoints.material as THREE.Material).dispose();
-    this.muzzleFlashMat.map?.dispose();
+    this.cloudSpriteTex.dispose();
+    this.glowSpriteTex.dispose();
     this.muzzleFlashMat.dispose();
     this.muzzleCoreMat.dispose();
     for (let i = 0; i < this.explosions.length; i++) {
-      this.explosions[i].fireMat.dispose();
+      this.explosions[i].flashMat.dispose();
       this.explosions[i].ringMat.dispose();
     }
     for (let i = 0; i < this.geysers.length; i++) {
@@ -3756,12 +3976,12 @@ export class WeaponsSystem {
         z.dir.copy(z.vel).normalize();
       }
 
-      // White solid-rocket smoke trail during burn
-      if (z.age < 2.2) {
-        z.smokeAccum += dt * 26.0;
+      // Bold white solid-rocket smoke trail persisting ~15s
+      if (z.age < 1.8) {
+        z.smokeAccum += dt * 24.0;
         if (z.smokeAccum >= 1) {
           z.smokeAccum = Math.min(z.smokeAccum - 1, 0.99);
-          this.emitSmokePuff(z.pos, z.vel, false, 0.55, 3.4, 0.85);
+          this.emitSmokePuff(z.pos, z.vel, false, 1.25, 4.2, 15.0, 0.55, 0.18);
         }
       }
 
@@ -3902,24 +4122,68 @@ export class WeaponsSystem {
       e.age += dt;
       if (e.age >= e.life) {
         e.active = false;
-        e.fireball.visible = false;
+        e.flash.visible = false;
         e.ring.visible = false;
         continue;
       }
-      const t = e.age / e.life;
-      e.fireMat.uniforms['uAgeNorm'].value = t;
-      const fireScale = THREE.MathUtils.lerp(3.0, 38.0, Math.pow(t, 0.45)) * e.scale;
-      e.fireball.scale.setScalar(fireScale);
 
-      if (e.age < 0.62) {
-        const rt = e.age / 0.62;
+      if (e.age < 0.22) {
+        const ft = e.age / 0.22;
+        e.flash.visible = true;
+        e.flash.lookAt(cameraPos);
+        const fSize = THREE.MathUtils.lerp(8.0, 62.0, Math.pow(ft, 0.45)) * e.scale;
+        e.flash.scale.setScalar(fSize);
+        const peak = e.age < 0.025 ? e.age / 0.025 : 1.0 - (e.age - 0.025) / 0.195;
+        e.flashMat.opacity = Math.max(0, peak) * 0.98;
+      } else {
+        e.flash.visible = false;
+      }
+
+      if (e.age < 0.48) {
+        const rt = e.age / 0.48;
         e.ring.visible = true;
         e.ring.lookAt(cameraPos);
-        e.ring.scale.setScalar(THREE.MathUtils.lerp(4.0, 92.0, Math.pow(rt, 0.65)) * e.scale);
-        e.ringMat.opacity = (1 - rt) * 0.85;
+        e.ring.scale.setScalar(THREE.MathUtils.lerp(4.0, 108.0, Math.pow(rt, 0.6)) * e.scale);
+        e.ringMat.opacity = (1 - rt) * (1 - rt) * 0.75;
       } else {
         e.ring.visible = false;
       }
+    }
+  }
+
+  private updateFirePuffs(dt: number): void {
+    let activeCount = 0;
+    for (let i = 0; i < MAX_FIRE_PUFFS; i++) {
+      const p = this.firePuffPool[i];
+      if (!p.active) continue;
+      p.age += dt;
+      if (p.age >= p.life) {
+        p.active = false;
+        continue;
+      }
+      p.vel.multiplyScalar(Math.exp(-dt * 2.1));
+      p.vel.y += 6.2 * dt;
+      p.pos.addScaledVector(p.vel, dt);
+      p.rot += p.rotSpeed * dt;
+
+      const t = p.age / p.life;
+      this.fireInstPos[activeCount * 3 + 0] = p.pos.x;
+      this.fireInstPos[activeCount * 3 + 1] = p.pos.y;
+      this.fireInstPos[activeCount * 3 + 2] = p.pos.z;
+      this.fireInstParams[activeCount * 3 + 0] = THREE.MathUtils.lerp(
+        p.sizeStart,
+        p.sizeEnd,
+        Math.pow(t, 0.52)
+      );
+      this.fireInstParams[activeCount * 3 + 1] = t;
+      this.fireInstParams[activeCount * 3 + 2] = p.rot;
+      activeCount++;
+    }
+
+    this.fireInstGeo.instanceCount = activeCount;
+    if (activeCount > 0) {
+      (this.fireInstGeo.attributes['aInstPos'] as THREE.InstancedBufferAttribute).needsUpdate = true;
+      (this.fireInstGeo.attributes['aInstParams'] as THREE.InstancedBufferAttribute).needsUpdate = true;
     }
   }
 
@@ -3985,7 +4249,11 @@ export class WeaponsSystem {
   }
 
   private updateSmokePool(dt: number): void {
+    const drag = Math.exp(-dt * 1.15);
+    const windX = 2.6;
+    const windZ = 1.3;
     let activeCount = 0;
+
     for (let i = 0; i < MAX_SMOKE; i++) {
       const p = this.smokePool[i];
       if (!p.active) continue;
@@ -3994,28 +4262,36 @@ export class WeaponsSystem {
         p.active = false;
         continue;
       }
-      p.vel.multiplyScalar(Math.exp(-dt * 1.4));
-      p.vel.y += 1.4 * dt;
-      p.pos.addScaledVector(p.vel, dt);
+
+      p.vel.multiplyScalar(drag);
+      p.vel.y += p.buoyancy * dt;
+      p.pos.x += (p.vel.x + windX) * dt;
+      p.pos.y += p.vel.y * dt;
+      p.pos.z += (p.vel.z + windZ) * dt;
+      p.rot += p.rotSpeed * dt;
 
       const t = p.age / p.life;
-      this.smokePositions[activeCount * 3 + 0] = p.pos.x;
-      this.smokePositions[activeCount * 3 + 1] = p.pos.y;
-      this.smokePositions[activeCount * 3 + 2] = p.pos.z;
-      this.smokeColors[activeCount * 3 + 0] = p.r;
-      this.smokeColors[activeCount * 3 + 1] = p.g;
-      this.smokeColors[activeCount * 3 + 2] = p.b;
-      this.smokeSizes[activeCount] = THREE.MathUtils.lerp(p.sizeStart, p.sizeEnd, Math.sqrt(t));
-      this.smokeAlphas[activeCount] = Math.sin(Math.min(1, t * 6) * Math.PI * 0.5) * (1 - t) * p.alphaMax;
+      const grow = Math.pow(t, 0.56);
+      const fadeIn = Math.min(1, t * 10.0);
+      const fadeOut = Math.pow(1 - t, 1.35);
+
+      this.smokeInstPos[activeCount * 3 + 0] = p.pos.x;
+      this.smokeInstPos[activeCount * 3 + 1] = p.pos.y;
+      this.smokeInstPos[activeCount * 3 + 2] = p.pos.z;
+      this.smokeInstCol[activeCount * 3 + 0] = p.r;
+      this.smokeInstCol[activeCount * 3 + 1] = p.g;
+      this.smokeInstCol[activeCount * 3 + 2] = p.b;
+      this.smokeInstParams[activeCount * 3 + 0] = THREE.MathUtils.lerp(p.sizeStart, p.sizeEnd, grow);
+      this.smokeInstParams[activeCount * 3 + 1] = fadeIn * fadeOut * p.alphaMax;
+      this.smokeInstParams[activeCount * 3 + 2] = p.rot;
       activeCount++;
     }
 
-    this.smokeGeo.setDrawRange(0, activeCount);
+    this.smokeInstGeo.instanceCount = activeCount;
     if (activeCount > 0) {
-      (this.smokeGeo.attributes['position'] as THREE.BufferAttribute).needsUpdate = true;
-      (this.smokeGeo.attributes['aColor'] as THREE.BufferAttribute).needsUpdate = true;
-      (this.smokeGeo.attributes['aAlpha'] as THREE.BufferAttribute).needsUpdate = true;
-      (this.smokeGeo.attributes['aSize'] as THREE.BufferAttribute).needsUpdate = true;
+      (this.smokeInstGeo.attributes['aInstPos'] as THREE.InstancedBufferAttribute).needsUpdate = true;
+      (this.smokeInstGeo.attributes['aInstCol'] as THREE.InstancedBufferAttribute).needsUpdate = true;
+      (this.smokeInstGeo.attributes['aInstParams'] as THREE.InstancedBufferAttribute).needsUpdate = true;
     }
   }
 
@@ -4085,6 +4361,52 @@ export class WeaponsSystem {
     const dy = p.y - outClosest.y;
     const dz = p.z - outClosest.z;
     return dx * dx + dy * dy + dz * dz;
+  }
+
+  private createCloudSpriteTexture(): THREE.CanvasTexture {
+    const size = 128;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, size, size);
+      // Soft multi-lobe organic cloud puffs with edge fade to 0 alpha
+      const lobes: ReadonlyArray<[number, number, number, number]> = [
+        [64, 64, 48, 0.58],
+        [44, 58, 34, 0.44],
+        [84, 56, 32, 0.42],
+        [56, 44, 30, 0.38],
+        [74, 80, 31, 0.4],
+        [46, 80, 26, 0.32],
+        [86, 74, 24, 0.3],
+        [64, 60, 26, 0.48],
+      ];
+      for (const [cx, cy, r, a] of lobes) {
+        const g = ctx.createRadialGradient(cx, cy, 2, cx, cy, r);
+        g.addColorStop(0.0, `rgba(255, 255, 255, ${a})`);
+        g.addColorStop(0.45, `rgba(232, 236, 242, ${a * 0.62})`);
+        g.addColorStop(0.8, `rgba(210, 216, 224, ${a * 0.22})`);
+        g.addColorStop(1.0, 'rgba(200, 206, 214, 0.0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Subtle radial mask so no lobe ever kisses the quad border
+      ctx.globalCompositeOperation = 'destination-in';
+      const mask = ctx.createRadialGradient(64, 64, 18, 64, 64, 62);
+      mask.addColorStop(0.0, 'rgba(255,255,255,1.0)');
+      mask.addColorStop(0.72, 'rgba(255,255,255,0.85)');
+      mask.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+      ctx.fillStyle = mask;
+      ctx.fillRect(0, 0, size, size);
+      ctx.globalCompositeOperation = 'source-over';
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.generateMipmaps = true;
+    return tex;
   }
 
   private createGlowTexture(): THREE.CanvasTexture {

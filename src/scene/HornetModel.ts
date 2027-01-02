@@ -172,25 +172,19 @@ export class HornetFleet {
   private usingGlb = false;
   private glbTemplate: THREE.Group | null = null;
   private currentSkin: HornetSkinId = 'vfa27';
-  private readonly skinTextures = new Map<HornetSkinId, THREE.CanvasTexture>();
-  private readonly tailFlashTextures = new Map<'vfa103' | 'blue_angels', THREE.CanvasTexture>();
   private readonly playerSkinEntries: Array<{
     mat: THREE.MeshStandardMaterial;
-    origColor: THREE.Color;
-    origMap: THREE.Texture | null;
+    uSkinId: { value: number };
     origRoughness: number;
     origMetalness: number;
   }> = [];
-  private readonly playerTailFlashes: THREE.Mesh[] = [];
   private readonly alliedSharedMats = new Map<string, THREE.MeshStandardMaterial>();
   private readonly alliedSkinEntries: Array<{
     mat: THREE.MeshStandardMaterial;
-    origColor: THREE.Color;
-    origMap: THREE.Texture | null;
+    uSkinId: { value: number };
     origRoughness: number;
     origMetalness: number;
   }> = [];
-  private readonly alliedTailFlashes: THREE.Mesh[] = [];
   private jetFlipped: boolean;
   private deckHeight = 20.0;
   private currentHookAngle = 0;
@@ -295,7 +289,134 @@ export class HornetFleet {
     }
     this.alliedSharedMats.clear();
     this.alliedSkinEntries.length = 0;
-    this.alliedTailFlashes.length = 0;
+  }
+
+  private getSkinIndex(skinId: HornetSkinId): number {
+    if (skinId === 'vfa103') return 1;
+    if (skinId === 'night_ops') return 2;
+    if (skinId === 'arctic') return 3;
+    if (skinId === 'blue_angels') return 4;
+    return 0;
+  }
+
+  private bakeAirframePositionAttribute(root: THREE.Object3D): void {
+    root.updateMatrixWorld(true);
+    const invRoot = new THREE.Matrix4().copy(root.matrixWorld).invert();
+    const toRoot = new THREE.Matrix4();
+    const tmp = new THREE.Vector3();
+
+    root.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh)) return;
+      if (obj.name === 'PROCEDURAL_CANOPY') return;
+      const pName = obj.parent?.name ?? '';
+      if (pName === 'GEAR_NOSE' || pName === 'GEAR_MAIN_L' || pName === 'GEAR_MAIN_R') return;
+      const posAttr = obj.geometry.attributes['position'];
+      if (!posAttr) return;
+      if (obj.geometry.attributes['aAirPos']) return;
+
+      toRoot.multiplyMatrices(invRoot, obj.matrixWorld);
+      const arr = new Float32Array(posAttr.count * 3);
+      for (let i = 0; i < posAttr.count; i++) {
+        tmp.fromBufferAttribute(posAttr, i).applyMatrix4(toRoot);
+        arr[i * 3 + 0] = tmp.x;
+        arr[i * 3 + 1] = tmp.y;
+        arr[i * 3 + 2] = tmp.z;
+      }
+      obj.geometry.setAttribute('aAirPos', new THREE.BufferAttribute(arr, 3));
+    });
+  }
+
+  private attachLiveryShader(mat: THREE.MeshStandardMaterial): { value: number } {
+    const uSkinId = { value: this.getSkinIndex(this.currentSkin) };
+    const uHasMap = { value: mat.map ? 1.0 : 0.0 };
+    mat.customProgramCacheKey = () => 'fa18-livery-v1';
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms['uSkinId'] = uSkinId;
+      shader.uniforms['uHasMap'] = uHasMap;
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+attribute vec3 aAirPos;
+varying vec3 vAirPos;`
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+vAirPos = aAirPos;`
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+uniform float uSkinId;
+uniform float uHasMap;
+varying vec3 vAirPos;`
+        )
+        .replace(
+          '#include <map_fragment>',
+          `#include <map_fragment>
+if (uSkinId > 0.5) {
+  float luma = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
+  float detail = mix(1.0, clamp(luma / 0.46, 0.68, 1.24), uHasMap);
+  float absX = abs(vAirPos.x);
+  float y = vAirPos.y;
+  float z = vAirPos.z;
+  float nozzleMask = smoothstep(7.2, 7.85, z) * (1.0 - smoothstep(2.05, 2.38, y)) * (1.0 - smoothstep(1.15, 1.5, absX));
+  vec3 painted = diffuseColor.rgb;
+
+  if (uSkinId < 1.5) {
+    // VFA-103 JOLLY ROGERS: US Navy Gull Grey + Gloss-Black Twin Tails + Gold Cap + White Chevron
+    painted = vec3(0.60, 0.64, 0.69);
+    float antiGlare = step(-7.8, z) * step(z, -4.3) * step(absX, 0.56) * step(1.88, y);
+    painted = mix(painted, vec3(0.055, 0.06, 0.07), antiGlare);
+    float tailMask = smoothstep(2.0, 2.35, z) * smoothstep(2.58, 2.75, y) * smoothstep(0.65, 0.85, absX);
+    vec3 tailCol = vec3(0.032, 0.036, 0.044);
+    float finCap = smoothstep(4.24, 4.30, y);
+    tailCol = mix(tailCol, vec3(0.95, 0.68, 0.12), finCap);
+    float diagBand = 1.0 - smoothstep(0.11, 0.15, abs((y - 3.45) - (z - 4.8) * 0.34));
+    float bandWindow = step(3.5, z) * step(z, 6.2) * step(2.95, y) * step(y, 4.08);
+    tailCol = mix(tailCol, vec3(0.94, 0.96, 0.98), diagBand * bandWindow);
+    painted = mix(painted, tailCol, tailMask);
+  } else if (uSkinId < 2.5) {
+    // NIGHT OPS STEALTH: Matte Obsidian Charcoal + Graphite Radome + Subdued Amber Spine Accent
+    float upper = smoothstep(1.55, 2.0, y);
+    painted = mix(vec3(0.07, 0.082, 0.105), vec3(0.115, 0.132, 0.162), upper);
+    float radome = 1.0 - smoothstep(-7.15, -6.75, z);
+    painted = mix(painted, vec3(0.20, 0.23, 0.27), radome);
+    float spineStripe = step(absX, 0.16) * step(y, 4.35) * step(2.6, y) * step(2.4, z) * step(z, 6.1);
+    float finAccent = smoothstep(4.32, 4.38, y) * smoothstep(2.2, 2.5, z);
+    painted = mix(painted, vec3(0.84, 0.56, 0.14), max(spineStripe * 0.8, finAccent));
+  } else if (uSkinId < 3.5) {
+    // AGGRESSOR ARCTIC: Razor-Sharp 3-Tone Geometric Splinter Camo
+    vec3 cWhite = vec3(0.83, 0.87, 0.92);
+    vec3 cSlate = vec3(0.39, 0.50, 0.61);
+    vec3 cNavy = vec3(0.15, 0.22, 0.30);
+    float p1 = step(0.0, sin(z * 0.52 + absX * 0.68 + 0.4));
+    float p2 = step(0.0, cos(z * 0.38 - absX * 0.85 + y * 0.35 + 1.1));
+    float p3 = step(0.25, fract((z * 0.18 + absX * 0.22 + y * 0.11)));
+    painted = mix(cWhite, cSlate, p1);
+    painted = mix(painted, cNavy, p2 * p3);
+    float radome = 1.0 - smoothstep(-7.35, -7.05, z);
+    painted = mix(painted, cNavy, radome);
+  } else {
+    // BLUE ANGELS: Rich Glossy Cobalt Navy Blue + Crisp Gold Stripes & Wingtips
+    painted = vec3(0.032, 0.145, 0.43);
+    vec3 cGold = vec3(0.96, 0.74, 0.12);
+    float sideStripe = (1.0 - smoothstep(0.10, 0.14, abs(y - 1.98))) * smoothstep(0.55, 0.72, absX) * step(-7.3, z) * step(z, 6.4);
+    float noseCollar = smoothstep(-7.88, -7.80, z) * (1.0 - smoothstep(-7.56, -7.48, z));
+    float wingTip = smoothstep(5.80, 5.92, absX) * step(-1.8, z) * step(z, 3.8);
+    float tailCap = smoothstep(4.24, 4.30, y) * smoothstep(2.1, 2.4, z);
+    float tailChev = (1.0 - smoothstep(0.08, 0.12, abs((y - 3.35) - (z - 4.8) * 0.42))) * step(3.6, z) * step(z, 6.1) * step(2.85, y) * step(y, 4.1);
+    float goldMask = max(max(sideStripe, noseCollar), max(wingTip, max(tailCap, tailChev)));
+    painted = mix(painted, cGold, goldMask);
+  }
+
+  diffuseColor.rgb = mix(painted * detail, diffuseColor.rgb, nozzleMask);
+}`
+        );
+    };
+    return uSkinId;
   }
 
   /**
@@ -342,10 +463,10 @@ export class HornetFleet {
               shared.name === 'Meshpart1__0' ||
               shared.name === 'PROCEDURAL_CANOPY';
             if (!skip) {
+              const uSkinId = this.attachLiveryShader(shared);
               this.alliedSkinEntries.push({
                 mat: shared,
-                origColor: shared.color.clone(),
-                origMap: shared.map,
+                uSkinId,
                 origRoughness: shared.roughness,
                 origMetalness: shared.metalness,
               });
@@ -368,230 +489,51 @@ export class HornetFleet {
 
     // Center vertically around fuselage centerline for clean airborne banking
     model.position.y -= 1.85;
-    this.mountTailFlashBadges(model, this.alliedTailFlashes);
-    this.applySkinToList(this.alliedSkinEntries, this.alliedTailFlashes, this.currentSkin);
+    this.applySkinToList(this.alliedSkinEntries, this.currentSkin);
     return model;
   }
 
   /**
    * Swaps the active F/A-18E squadron skin immediately on both the player jet and all wingmen
-   * (zero FPS cost, cached CanvasTextures).
+   * (zero shader recompiles, zero FPS cost).
    */
   public applySkin(skinId: HornetSkinId): void {
     this.currentSkin = skinId;
-    this.applySkinToList(this.playerSkinEntries, this.playerTailFlashes, skinId);
-    this.applySkinToList(this.alliedSkinEntries, this.alliedTailFlashes, skinId);
+    this.applySkinToList(this.playerSkinEntries, skinId);
+    this.applySkinToList(this.alliedSkinEntries, skinId);
   }
 
   private applySkinToList(
     entries: Array<{
       mat: THREE.MeshStandardMaterial;
-      origColor: THREE.Color;
-      origMap: THREE.Texture | null;
+      uSkinId: { value: number };
       origRoughness: number;
       origMetalness: number;
     }>,
-    flashes: THREE.Mesh[],
     skinId: HornetSkinId
   ): void {
-    const tex = skinId === 'vfa27' ? null : this.getSkinTexture(skinId);
+    const idx = this.getSkinIndex(skinId);
     for (let i = 0; i < entries.length; i++) {
       const e = entries[i];
+      e.uSkinId.value = idx;
       if (skinId === 'vfa27') {
-        e.mat.color.copy(e.origColor);
-        e.mat.map = e.origMap;
         e.mat.roughness = e.origRoughness;
         e.mat.metalness = e.origMetalness;
       } else if (skinId === 'vfa103') {
-        e.mat.color.setHex(0xc8cfd6);
-        e.mat.map = tex;
-        e.mat.roughness = 0.44;
-        e.mat.metalness = 0.28;
+        e.mat.roughness = 0.42;
+        e.mat.metalness = 0.25;
       } else if (skinId === 'night_ops') {
-        e.mat.color.setHex(0xffffff);
-        e.mat.map = tex;
         e.mat.roughness = 0.78;
-        e.mat.metalness = 0.18;
+        e.mat.metalness = 0.16;
       } else if (skinId === 'arctic') {
-        e.mat.color.setHex(0xffffff);
-        e.mat.map = tex;
         e.mat.roughness = 0.56;
-        e.mat.metalness = 0.22;
+        e.mat.metalness = 0.2;
       } else {
         // blue_angels
-        e.mat.color.setHex(0xffffff);
-        e.mat.map = tex;
-        e.mat.roughness = 0.24;
-        e.mat.metalness = 0.45;
-      }
-      e.mat.needsUpdate = true;
-    }
-
-    const showFlash = skinId === 'vfa103' || skinId === 'blue_angels';
-    const flashTex = showFlash ? this.getTailFlashTexture(skinId) : null;
-    for (let i = 0; i < flashes.length; i++) {
-      const mesh = flashes[i];
-      mesh.visible = showFlash;
-      if (flashTex && mesh.material instanceof THREE.MeshStandardMaterial) {
-        mesh.material.map = flashTex;
-        mesh.material.needsUpdate = true;
+        e.mat.roughness = 0.22;
+        e.mat.metalness = 0.46;
       }
     }
-  }
-
-  private mountTailFlashBadges(parent: THREE.Object3D, out: THREE.Mesh[]): void {
-    const geo = new THREE.PlaneGeometry(1.75, 1.95);
-    const mat = new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      roughness: 0.36,
-      metalness: 0.25,
-      side: THREE.DoubleSide,
-      polygonOffset: true,
-      polygonOffsetFactor: -1,
-    });
-    for (const side of [-1, 1]) {
-      const badge = new THREE.Mesh(geo, mat);
-      badge.position.set(side * 1.48, 3.65, 6.25);
-      badge.rotation.y = Math.PI / 2;
-      badge.rotation.x = side * THREE.MathUtils.degToRad(20);
-      badge.visible = false;
-      badge.castShadow = false;
-      badge.receiveShadow = false;
-      parent.add(badge);
-      out.push(badge);
-    }
-  }
-
-  private getSkinTexture(skinId: Exclude<HornetSkinId, 'vfa27'>): THREE.CanvasTexture {
-    const cached = this.skinTextures.get(skinId);
-    if (cached) return cached;
-
-    const canvas = document.createElement('canvas');
-    canvas.width = 512;
-    canvas.height = 512;
-    const ctx = canvas.getContext('2d')!;
-
-    if (skinId === 'vfa103') {
-      ctx.fillStyle = '#9aa3ad';
-      ctx.fillRect(0, 0, 512, 512);
-      ctx.fillStyle = '#181c22';
-      ctx.fillRect(0, 0, 512, 34);
-      ctx.fillRect(0, 478, 512, 34);
-      ctx.strokeStyle = 'rgba(20, 24, 30, 0.35)';
-      ctx.lineWidth = 2;
-      for (let i = 64; i < 512; i += 64) {
-        ctx.beginPath();
-        ctx.moveTo(i, 0);
-        ctx.lineTo(i, 512);
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.moveTo(0, i);
-        ctx.lineTo(512, i);
-        ctx.stroke();
-      }
-      ctx.fillStyle = '#f0a528';
-      ctx.fillRect(0, 34, 512, 5);
-    } else if (skinId === 'night_ops') {
-      ctx.fillStyle = '#252b34';
-      ctx.fillRect(0, 0, 512, 512);
-      ctx.fillStyle = '#1c2129';
-      for (let i = 0; i < 512; i += 64) {
-        ctx.fillRect(i, 0, 2, 512);
-        ctx.fillRect(0, i, 512, 2);
-      }
-      ctx.fillStyle = 'rgba(240, 165, 40, 0.65)';
-      ctx.fillRect(0, 246, 512, 5);
-      ctx.fillRect(0, 260, 512, 2);
-    } else if (skinId === 'arctic') {
-      ctx.fillStyle = '#dce6f0';
-      ctx.fillRect(0, 0, 512, 512);
-      const shards: Array<[string, number[][]]> = [
-        ['#7a90a6', [[0, 0], [210, 0], [140, 180], [0, 140]]],
-        ['#3d4e61', [[160, 80], [380, 0], [420, 210], [200, 240]]],
-        ['#7a90a6', [[320, 220], [512, 160], [512, 420], [290, 380]]],
-        ['#3d4e61', [[0, 260], [190, 290], [240, 512], [0, 512]]],
-        ['#9fb2c5', [[260, 380], [460, 410], [512, 512], [230, 512]]],
-      ];
-      for (const [col, pts] of shards) {
-        ctx.fillStyle = col;
-        ctx.beginPath();
-        ctx.moveTo(pts[0][0], pts[0][1]);
-        for (let k = 1; k < pts.length; k++) ctx.lineTo(pts[k][0], pts[k][1]);
-        ctx.closePath();
-        ctx.fill();
-      }
-    } else {
-      // blue_angels
-      ctx.fillStyle = '#0c3378';
-      ctx.fillRect(0, 0, 512, 512);
-      ctx.fillStyle = '#f4be2c';
-      ctx.fillRect(0, 236, 512, 22);
-      ctx.fillRect(0, 268, 512, 8);
-      ctx.fillRect(0, 30, 512, 10);
-      ctx.fillRect(0, 472, 512, 10);
-    }
-
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.wrapS = THREE.RepeatWrapping;
-    tex.wrapT = THREE.RepeatWrapping;
-    this.skinTextures.set(skinId, tex);
-    return tex;
-  }
-
-  private getTailFlashTexture(skinId: 'vfa103' | 'blue_angels'): THREE.CanvasTexture {
-    const cached = this.tailFlashTextures.get(skinId);
-    if (cached) return cached;
-
-    const canvas = document.createElement('canvas');
-    canvas.width = 256;
-    canvas.height = 256;
-    const ctx = canvas.getContext('2d')!;
-
-    if (skinId === 'vfa103') {
-      ctx.fillStyle = '#0d1015';
-      ctx.fillRect(0, 0, 256, 256);
-      ctx.fillStyle = '#f0a528';
-      ctx.fillRect(0, 14, 256, 16);
-      // Crisp white chevron & stylized Jolly Rogers skull/crossbones motif
-      ctx.strokeStyle = '#f8fafc';
-      ctx.lineWidth = 14;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(68, 188);
-      ctx.lineTo(188, 108);
-      ctx.moveTo(188, 188);
-      ctx.lineTo(68, 108);
-      ctx.stroke();
-      ctx.fillStyle = '#f8fafc';
-      ctx.beginPath();
-      ctx.arc(128, 128, 30, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = '#0d1015';
-      ctx.beginPath();
-      ctx.arc(116, 124, 6, 0, Math.PI * 2);
-      ctx.arc(140, 124, 6, 0, Math.PI * 2);
-      ctx.fill();
-    } else {
-      ctx.fillStyle = '#0c3378';
-      ctx.fillRect(0, 0, 256, 256);
-      ctx.fillStyle = '#f4be2c';
-      ctx.fillRect(0, 28, 256, 22);
-      ctx.beginPath();
-      ctx.moveTo(128, 86);
-      ctx.lineTo(192, 188);
-      ctx.lineTo(156, 188);
-      ctx.lineTo(128, 138);
-      ctx.lineTo(100, 188);
-      ctx.lineTo(64, 188);
-      ctx.closePath();
-      ctx.fill();
-    }
-
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    this.tailFlashTextures.set(skinId, tex);
-    return tex;
   }
 
   private applyPlayerCockpitVisibility(): void {
@@ -948,6 +890,7 @@ export class HornetFleet {
       centerAndGround();
     }
 
+    this.bakeAirframePositionAttribute(wrapper);
     return wrapper;
   }
 
@@ -961,10 +904,6 @@ export class HornetFleet {
     this.playerClonedMaterials.length = 0;
     this.playerCockpitHiddenMeshes.length = 0;
     this.playerSkinEntries.length = 0;
-    for (let i = 0; i < this.playerTailFlashes.length; i++) {
-      this.playerTailFlashes[i].parent?.remove(this.playerTailFlashes[i]);
-    }
-    this.playerTailFlashes.length = 0;
 
     while (this.playerModelHolder.children.length > 0) {
       this.playerModelHolder.remove(this.playerModelHolder.children[0]);
@@ -979,10 +918,10 @@ export class HornetFleet {
 
     const trackPlayerSkin = (mat: THREE.Material) => {
       if (mat instanceof THREE.MeshStandardMaterial && !skipSkinName(mat.name)) {
+        const uSkinId = this.attachLiveryShader(mat);
         this.playerSkinEntries.push({
           mat,
-          origColor: mat.color.clone(),
-          origMap: mat.map,
+          uSkinId,
           origRoughness: mat.roughness,
           origMetalness: mat.metalness,
         });
@@ -1024,7 +963,6 @@ export class HornetFleet {
       }
     });
 
-    this.mountTailFlashBadges(playerModel, this.playerTailFlashes);
     this.playerModelHolder.add(playerModel);
     this.applySkin(this.currentSkin);
     this.playerGearNodes = {
@@ -2174,6 +2112,7 @@ export class HornetFleet {
       jet.add(mainGear);
     }
 
+    this.bakeAirframePositionAttribute(jet);
     return jet;
   }
 }

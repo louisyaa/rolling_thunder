@@ -1,4 +1,11 @@
 import * as THREE from 'three';
+import {
+  buildHostileCarrier,
+  buildSculptedCargo,
+  buildSculptedDestroyer,
+  buildSculptedFrigate,
+  NavalMaterialBank,
+} from '../scene/NavalShipBuilder';
 import type { FlightPhase, RadarShipBlip, ShipClass, ShipDamageWeapon } from '../types';
 
 export interface HarpoonTrackRef {
@@ -136,69 +143,6 @@ const GRAVITY = 9.81;
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
 
-interface ColoredGeoPart {
-  geo: THREE.BufferGeometry;
-  color: number;
-}
-
-/**
- * Pure-JS vertex-colored geometry merger (zero WASM, zero external util imports).
- * Converts all parts to non-indexed, ensures normals, applies solid per-vertex RGB,
- * and disposes temporary source geometries.
- */
-function mergeColoredGeometries(parts: ColoredGeoPart[]): THREE.BufferGeometry {
-  const prepared: Array<{ geo: THREE.BufferGeometry; r: number; g: number; b: number }> = [];
-  let totalVerts = 0;
-  const tmpColor = new THREE.Color();
-
-  for (let i = 0; i < parts.length; i++) {
-    const src = parts[i].geo;
-    const g = src.index ? src.toNonIndexed() : src;
-    if (!g.attributes['normal']) {
-      g.computeVertexNormals();
-    }
-    const pos = g.attributes['position'];
-    if (pos) {
-      totalVerts += pos.count;
-      tmpColor.setHex(parts[i].color);
-      prepared.push({ geo: g, r: tmpColor.r, g: tmpColor.g, b: tmpColor.b });
-    }
-    if (g !== src) {
-      src.dispose();
-    }
-  }
-
-  const positions = new Float32Array(totalVerts * 3);
-  const normals = new Float32Array(totalVerts * 3);
-  const colors = new Float32Array(totalVerts * 3);
-  let offset = 0;
-
-  for (let i = 0; i < prepared.length; i++) {
-    const item = prepared[i];
-    const g = item.geo;
-    const pos = g.attributes['position'] as THREE.BufferAttribute;
-    const norm = g.attributes['normal'] as THREE.BufferAttribute;
-    positions.set(pos.array as Float32Array, offset);
-    normals.set(norm.array as Float32Array, offset);
-    const vertCount = pos.count;
-    for (let v = 0; v < vertCount; v++) {
-      const ci = offset + v * 3;
-      colors[ci + 0] = item.r;
-      colors[ci + 1] = item.g;
-      colors[ci + 2] = item.b;
-    }
-    offset += vertCount * 3;
-    g.dispose();
-  }
-
-  const merged = new THREE.BufferGeometry();
-  merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
-  merged.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-  merged.computeBoundingSphere();
-  return merged;
-}
-
 /**
  * Pure-JS, 100% WASM-free, zero-PointLight, zero-GC Enemy Naval Flotilla Manager (Phase 4).
  * - 1x Guided-Missile Destroyer (DDG, 155m, 200 HP, SAMs + Phalanx CIWS)
@@ -217,12 +161,10 @@ export class EnemyFleetManager {
   private readonly blips: RadarShipBlip[] = [];
 
   // Shared materials
-  private readonly hullMat: THREE.MeshStandardMaterial;
-  private readonly ciwsDomeMat: THREE.MeshStandardMaterial;
-  private readonly thermalHotMat: THREE.MeshStandardMaterial;
+  private readonly navalBank = new NavalMaterialBank();
   private readonly fireGeo: THREE.BufferGeometry;
 
-  // Single pooled nav-light THREE.Points for all 4 ships (1 draw call)
+  // Single pooled nav-light THREE.Points for all 5 ships (1 draw call)
   private readonly navPositions: Float32Array;
   private readonly navColors: Float32Array;
   private readonly navAlphas: Float32Array;
@@ -263,23 +205,6 @@ export class EnemyFleetManager {
     this.group.name = 'enemy-naval-fleet';
     this.vfxGroup.name = 'enemy-naval-fleet-vfx';
 
-    this.hullMat = new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      roughness: 0.58,
-      metalness: 0.34,
-    });
-    this.ciwsDomeMat = new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      roughness: 0.42,
-      metalness: 0.3,
-    });
-    this.thermalHotMat = new THREE.MeshStandardMaterial({
-      color: 0x262c33,
-      emissive: 0x000000,
-      emissiveIntensity: 0,
-      roughness: 0.65,
-      metalness: 0.25,
-    });
     this.fireGeo = new THREE.PlaneGeometry(14, 18);
 
     // Pre-allocate hostile fleet pool (0: DDG, 1: FFG, 2-3: CARGO, 4: CV Ski-Jump Carrier)
@@ -414,21 +339,7 @@ export class EnemyFleetManager {
   }
 
   public setFlirThermalBoost(active: boolean): void {
-    if (active) {
-      this.hullMat.emissive.setHex(0x6e7884);
-      this.hullMat.emissiveIntensity = 0.42;
-      this.ciwsDomeMat.emissive.setHex(0x9aa4b0);
-      this.ciwsDomeMat.emissiveIntensity = 0.55;
-      this.thermalHotMat.emissive.setHex(0xffffff);
-      this.thermalHotMat.emissiveIntensity = 1.95;
-    } else {
-      this.hullMat.emissive.setHex(0x000000);
-      this.hullMat.emissiveIntensity = 0;
-      this.ciwsDomeMat.emissive.setHex(0x000000);
-      this.ciwsDomeMat.emissiveIntensity = 0;
-      this.thermalHotMat.emissive.setHex(0x000000);
-      this.thermalHotMat.emissiveIntensity = 0;
-    }
+    this.navalBank.setFlirThermalBoost(active);
   }
 
   public isRwrLockedByShip(): boolean {
@@ -1315,9 +1226,7 @@ export class EnemyFleetManager {
   }
 
   public dispose(): void {
-    this.hullMat.dispose();
-    this.ciwsDomeMat.dispose();
-    this.thermalHotMat.dispose();
+    this.navalBank.dispose();
     this.fireGeo.dispose();
     this.navGeo.dispose();
     (this.navPoints.material as THREE.Material).dispose();
@@ -1412,57 +1321,18 @@ export class EnemyFleetManager {
       shipClass === 'CV' ? -18.0 : shipClass === 'CARGO' ? 6.0 : -4.0
     );
 
-    if (shipClass === 'CV') {
-      const hullMesh = new THREE.Mesh(this.buildCarrierHull(), this.hullMat);
-      hullMesh.castShadow = false;
-      hullMesh.receiveShadow = false;
-      root.add(hullMesh);
+    const built =
+      shipClass === 'CV'
+        ? buildHostileCarrier(this.navalBank)
+        : shipClass === 'DDG'
+          ? buildSculptedDestroyer(this.navalBank, false)
+          : shipClass === 'FFG'
+            ? buildSculptedFrigate(this.navalBank)
+            : buildSculptedCargo(this.navalBank, id % 2 === 1);
 
-      radarMesh = new THREE.Mesh(this.buildRadarBar(14.0, 1.8), this.ciwsDomeMat);
-      radarMesh.position.set(22.5, 45.2, 10.0);
-      root.add(radarMesh);
-
-      ciwsTurretPivot = this.buildCiwsTurret();
-      ciwsTurretPivot.position.copy(ciwsLocalOffset);
-      root.add(ciwsTurretPivot);
-    } else if (shipClass === 'DDG') {
-      const hullMesh = new THREE.Mesh(this.buildDestroyerHull(), this.hullMat);
-      hullMesh.castShadow = false;
-      hullMesh.receiveShadow = false;
-      root.add(hullMesh);
-
-      radarMesh = new THREE.Mesh(this.buildRadarBar(12.0, 1.45), this.ciwsDomeMat);
-      radarMesh.position.set(0, 27.2, -10);
-      root.add(radarMesh);
-
-      ciwsTurretPivot = this.buildCiwsTurret();
-      ciwsTurretPivot.position.copy(ciwsLocalOffset);
-      root.add(ciwsTurretPivot);
-    } else if (shipClass === 'FFG') {
-      const hullMesh = new THREE.Mesh(this.buildFrigateHull(), this.hullMat);
-      hullMesh.castShadow = false;
-      hullMesh.receiveShadow = false;
-      root.add(hullMesh);
-
-      radarMesh = new THREE.Mesh(this.buildRadarBar(7.4, 0.95), this.ciwsDomeMat);
-      radarMesh.position.set(0, 19.8, -6);
-      root.add(radarMesh);
-
-      ciwsTurretPivot = this.buildCiwsTurret();
-      ciwsTurretPivot.position.copy(ciwsLocalOffset);
-      root.add(ciwsTurretPivot);
-    } else {
-      const hullMesh = new THREE.Mesh(this.buildCargoHull(id % 2 === 1), this.hullMat);
-      hullMesh.castShadow = false;
-      hullMesh.receiveShadow = false;
-      root.add(hullMesh);
-    }
-
-    // 1 merged thermal hot-spot mesh per ship (funnels/stacks/vents) for crisp FLIR signatures
-    const thermalMesh = new THREE.Mesh(this.buildThermalParts(shipClass), this.thermalHotMat);
-    thermalMesh.castShadow = false;
-    thermalMesh.receiveShadow = false;
-    root.add(thermalMesh);
+    root.add(built.root);
+    radarMesh = built.radarMesh;
+    ciwsTurretPivot = built.ciwsPivot;
 
     this.group.add(root);
 
@@ -1554,395 +1424,6 @@ export class EnemyFleetManager {
       fireMat,
       fireLocalOffset,
     };
-  }
-
-  private buildThermalParts(shipClass: ShipClass): THREE.BufferGeometry {
-    const parts: ColoredGeoPart[] = [];
-    if (shipClass === 'CV') {
-      const funnel = new THREE.BoxGeometry(8.5, 4.2, 16.0);
-      funnel.translate(22.5, 34.5, 16.0);
-      parts.push({ geo: funnel, color: 0xffffff });
-      const deckStrip = new THREE.BoxGeometry(12.0, 0.8, 120.0);
-      deckStrip.translate(-4.0, 19.8, -10.0);
-      parts.push({ geo: deckStrip, color: 0xffffff });
-    } else if (shipClass === 'DDG') {
-      for (const fz of [-2, 14]) {
-        const cap = new THREE.BoxGeometry(5.8, 1.8, 7.2);
-        cap.translate(0, 19.6, fz);
-        parts.push({ geo: cap, color: 0xffffff });
-      }
-      const fwdVent = new THREE.BoxGeometry(6.8, 1.2, 6.2);
-      fwdVent.translate(0, 7.6, -44);
-      parts.push({ geo: fwdVent, color: 0xffffff });
-    } else if (shipClass === 'FFG') {
-      const funnel = new THREE.BoxGeometry(4.4, 1.6, 5.4);
-      funnel.translate(0, 13.8, 4);
-      parts.push({ geo: funnel, color: 0xffffff });
-      const aftVent = new THREE.BoxGeometry(4.8, 1.0, 4.2);
-      aftVent.translate(0, 10.6, 16);
-      parts.push({ geo: aftVent, color: 0xffffff });
-    } else {
-      const stack = new THREE.BoxGeometry(6.4, 3.6, 7.6);
-      stack.translate(0, 24.6, 54);
-      parts.push({ geo: stack, color: 0xffffff });
-      const boiler = new THREE.BoxGeometry(10.0, 2.2, 8.0);
-      boiler.translate(0, 19.6, 48);
-      parts.push({ geo: boiler, color: 0xffffff });
-    }
-    return mergeColoredGeometries(parts);
-  }
-
-  private buildCarrierHull(): THREE.BufferGeometry {
-    const HULL_GRAY = 0x3b444f;
-    const HULL_DARK = 0x262d36;
-    const DECK_DARK = 0x1d2229;
-    const ISLAND_GRAY = 0x4b5563;
-    const MARK_WHITE = 0xdbe4ee;
-    const MARK_AMBER = 0xf0a528;
-    const JET_DARK = 0x2c3540;
-    const parts: ColoredGeoPart[] = [];
-
-    const lowerHull = new THREE.BoxGeometry(42.0, 15.0, 242.0);
-    lowerHull.translate(0, 7.5, 4.0);
-    parts.push({ geo: lowerHull, color: HULL_DARK });
-
-    const flightDeck = new THREE.BoxGeometry(56.0, 4.2, 260.0);
-    flightDeck.translate(0, 17.1, 0);
-    parts.push({ geo: flightDeck, color: DECK_DARK });
-
-    const angledDeck = new THREE.BoxGeometry(20.0, 0.35, 165.0);
-    angledDeck.rotateY(7 * DEG_TO_RAD);
-    angledDeck.translate(-9.5, 19.3, 28.0);
-    parts.push({ geo: angledDeck, color: 0x232931 });
-
-    // Bow ski-jump ramp curved upward at -Z
-    const skiRamp = new THREE.BoxGeometry(24.0, 3.2, 46.0);
-    skiRamp.rotateX(11.5 * DEG_TO_RAD);
-    skiRamp.translate(0, 21.8, -108.0);
-    parts.push({ geo: skiRamp, color: HULL_GRAY });
-
-    const centerLine = new THREE.BoxGeometry(1.1, 0.16, 150.0);
-    centerLine.rotateY(7 * DEG_TO_RAD);
-    centerLine.translate(-9.5, 19.52, 28.0);
-    parts.push({ geo: centerLine, color: MARK_WHITE });
-
-    const rampLineL = new THREE.BoxGeometry(0.9, 0.18, 44.0);
-    rampLineL.rotateX(11.5 * DEG_TO_RAD);
-    rampLineL.translate(-9.5, 23.48, -108.0);
-    parts.push({ geo: rampLineL, color: MARK_AMBER });
-
-    const rampLineR = new THREE.BoxGeometry(0.9, 0.18, 44.0);
-    rampLineR.rotateX(11.5 * DEG_TO_RAD);
-    rampLineR.translate(9.5, 23.48, -108.0);
-    parts.push({ geo: rampLineR, color: MARK_AMBER });
-
-    const islandBase = new THREE.BoxGeometry(12.0, 14.0, 44.0);
-    islandBase.translate(22.5, 26.2, 12.0);
-    parts.push({ geo: islandBase, color: ISLAND_GRAY });
-
-    const bridge = new THREE.BoxGeometry(13.5, 5.2, 22.0);
-    bridge.translate(22.5, 35.8, 4.0);
-    parts.push({ geo: bridge, color: HULL_GRAY });
-
-    const mast = new THREE.BoxGeometry(2.6, 11.5, 2.6);
-    mast.translate(22.5, 40.2, 10.0);
-    parts.push({ geo: mast, color: HULL_DARK });
-
-    for (const [jx, jz] of [
-      [15.0, 74.0],
-      [15.0, 96.0],
-      [6.0, 110.0],
-      [-14.0, 94.0],
-    ]) {
-      const fus = new THREE.BoxGeometry(2.4, 1.4, 14.0);
-      fus.translate(jx, 20.1, jz);
-      parts.push({ geo: fus, color: JET_DARK });
-      const wng = new THREE.BoxGeometry(10.5, 0.35, 4.2);
-      wng.translate(jx, 20.0, jz + 1.0);
-      parts.push({ geo: wng, color: JET_DARK });
-    }
-
-    const aftCiws = new THREE.BoxGeometry(4.2, 3.2, 4.2);
-    aftCiws.translate(-26.0, 18.2, 102.0);
-    parts.push({ geo: aftCiws, color: HULL_GRAY });
-
-    return mergeColoredGeometries(parts);
-  }
-
-  private buildDestroyerHull(): THREE.BufferGeometry {
-    const HULL_GRAY = 0x3e4752;
-    const DECK_DARK = 0x282e36;
-    const BOOT_DARK = 0x181d24;
-    const SUPER_GRAY = 0x525c68;
-    const WINDOW_DARK = 0x11171e;
-    const PAD_MARK = 0xd6b842;
-
-    const parts: ColoredGeoPart[] = [];
-
-    // 165m dark-gunmetal stealth hull
-    const boot = new THREE.BoxGeometry(20.2, 4.2, 136);
-    boot.translate(0, -1.2, 6);
-    parts.push({ geo: boot, color: BOOT_DARK });
-
-    const mainHull = new THREE.BoxGeometry(21.2, 6.2, 130);
-    mainHull.translate(0, 3.4, 8);
-    parts.push({ geo: mainHull, color: HULL_GRAY });
-
-    // Pointed flared stealth bow (-Z)
-    const bow = new THREE.ConeGeometry(10.6, 36, 4);
-    bow.rotateY(Math.PI * 0.25);
-    bow.rotateX(-Math.PI / 2);
-    bow.scale(1.0, 0.56, 1.0);
-    bow.translate(0, 3.8, -72);
-    parts.push({ geo: bow, color: HULL_GRAY });
-
-    // Main weather deck
-    const deck = new THREE.BoxGeometry(19.8, 0.5, 126);
-    deck.translate(0, 6.6, 8);
-    parts.push({ geo: deck, color: DECK_DARK });
-
-    // Aft helipad markings
-    const pad = new THREE.CylinderGeometry(7.6, 7.6, 0.22, 16);
-    pad.translate(0, 6.9, 60);
-    parts.push({ geo: pad, color: PAD_MARK });
-    const padIn = new THREE.CylinderGeometry(6.6, 6.6, 0.28, 16);
-    padIn.translate(0, 6.92, 60);
-    parts.push({ geo: padIn, color: DECK_DARK });
-
-    // Forward 5-inch Mk 45 turret + barrel
-    const turret = new THREE.BoxGeometry(4.4, 3.0, 5.2);
-    turret.translate(0, 8.2, -55);
-    parts.push({ geo: turret, color: SUPER_GRAY });
-    const barrel = new THREE.CylinderGeometry(0.3, 0.36, 8.4, 6);
-    barrel.rotateX(Math.PI / 2);
-    barrel.translate(0, 8.5, -60.5);
-    parts.push({ geo: barrel, color: BOOT_DARK });
-
-    // Prominent raised forward VLS cell block
-    const vls = new THREE.BoxGeometry(8.6, 1.6, 9.6);
-    vls.translate(0, 7.4, -44);
-    parts.push({ geo: vls, color: DECK_DARK });
-
-    // Forward stealth bridge superstructure
-    const superFwd = new THREE.BoxGeometry(15.6, 8.2, 36);
-    superFwd.translate(0, 10.6, -15);
-    parts.push({ geo: superFwd, color: SUPER_GRAY });
-
-    const bridge = new THREE.BoxGeometry(12.2, 4.6, 15);
-    bridge.translate(0, 16.6, -17);
-    parts.push({ geo: bridge, color: SUPER_GRAY });
-
-    const winBand = new THREE.BoxGeometry(12.4, 1.2, 4.4);
-    winBand.translate(0, 17.3, -22.6);
-    parts.push({ geo: winBand, color: WINDOW_DARK });
-
-    // Twin prominent masts (tall forward stealth mast + aft sensor mast)
-    const foreMast = new THREE.CylinderGeometry(1.15, 3.0, 10.6, 6);
-    foreMast.translate(0, 21.6, -10);
-    parts.push({ geo: foreMast, color: SUPER_GRAY });
-
-    const aftMast = new THREE.CylinderGeometry(0.85, 2.1, 8.2, 6);
-    aftMast.translate(0, 19.6, 18);
-    parts.push({ geo: aftMast, color: SUPER_GRAY });
-
-    // Twin angled exhaust stacks & aft hangar deckhouse
-    const hangar = new THREE.BoxGeometry(14.6, 7.2, 28);
-    hangar.translate(0, 10.2, 22);
-    parts.push({ geo: hangar, color: SUPER_GRAY });
-
-    for (const fz of [-2, 14]) {
-      const stack = new THREE.BoxGeometry(6.6, 5.4, 8.0);
-      stack.translate(0, 16.2, fz);
-      parts.push({ geo: stack, color: HULL_GRAY });
-      const soot = new THREE.BoxGeometry(5.2, 0.8, 6.4);
-      soot.translate(0, 19.0, fz);
-      parts.push({ geo: soot, color: BOOT_DARK });
-    }
-
-    return mergeColoredGeometries(parts);
-  }
-
-  private buildFrigateHull(): THREE.BufferGeometry {
-    const HULL_GRAY = 0x596573;
-    const DECK_DARK = 0x353e48;
-    const BOOT_DARK = 0x1e252d;
-    const SUPER_GRAY = 0x6c7886;
-    const WINDOW_DARK = 0x141b22;
-
-    const parts: ColoredGeoPart[] = [];
-
-    // Noticeably sleeker 110m single-mast escort frigate
-    const boot = new THREE.BoxGeometry(14.0, 3.2, 90);
-    boot.translate(0, -1.0, 4);
-    parts.push({ geo: boot, color: BOOT_DARK });
-
-    const hull = new THREE.BoxGeometry(14.8, 4.8, 86);
-    hull.translate(0, 2.5, 5);
-    parts.push({ geo: hull, color: HULL_GRAY });
-
-    const bow = new THREE.ConeGeometry(7.4, 24, 4);
-    bow.rotateY(Math.PI * 0.25);
-    bow.rotateX(-Math.PI / 2);
-    bow.scale(1.0, 0.56, 1.0);
-    bow.translate(0, 2.8, -48);
-    parts.push({ geo: bow, color: HULL_GRAY });
-
-    const deck = new THREE.BoxGeometry(13.8, 0.45, 82);
-    deck.translate(0, 5.0, 5);
-    parts.push({ geo: deck, color: DECK_DARK });
-
-    // Forward gun turret & compact VLS deck
-    const turret = new THREE.BoxGeometry(3.2, 2.1, 3.6);
-    turret.translate(0, 6.2, -34);
-    parts.push({ geo: turret, color: SUPER_GRAY });
-    const barrel = new THREE.CylinderGeometry(0.2, 0.26, 5.8, 6);
-    barrel.rotateX(Math.PI / 2);
-    barrel.translate(0, 6.4, -38.5);
-    parts.push({ geo: barrel, color: BOOT_DARK });
-
-    const vls = new THREE.BoxGeometry(5.8, 1.0, 6.0);
-    vls.translate(0, 5.6, -26);
-    parts.push({ geo: vls, color: DECK_DARK });
-
-    // Single-mast compact superstructure
-    const superBox = new THREE.BoxGeometry(11.0, 5.6, 26);
-    superBox.translate(0, 8.0, -9);
-    parts.push({ geo: superBox, color: SUPER_GRAY });
-
-    const bridge = new THREE.BoxGeometry(9.0, 3.2, 10);
-    bridge.translate(0, 12.2, -11);
-    parts.push({ geo: bridge, color: SUPER_GRAY });
-
-    const win = new THREE.BoxGeometry(9.2, 0.85, 3.2);
-    win.translate(0, 12.8, -14.8);
-    parts.push({ geo: win, color: WINDOW_DARK });
-
-    const mast = new THREE.CylinderGeometry(0.78, 2.0, 7.6, 6);
-    mast.translate(0, 16.0, -6);
-    parts.push({ geo: mast, color: SUPER_GRAY });
-
-    const funnel = new THREE.BoxGeometry(4.6, 3.6, 5.6);
-    funnel.translate(0, 11.4, 4);
-    parts.push({ geo: funnel, color: HULL_GRAY });
-
-    const hangar = new THREE.BoxGeometry(10.2, 5.0, 17);
-    hangar.translate(0, 7.6, 16);
-    parts.push({ geo: hangar, color: SUPER_GRAY });
-
-    return mergeColoredGeometries(parts);
-  }
-
-  private buildCargoHull(altPalette: boolean): THREE.BufferGeometry {
-    const HULL_LOWER = 0x6b2820; // rust-oxide anti-fouling red
-    const HULL_UPPER = altPalette ? 0x263440 : 0x2e3e4d;
-    const DECK_GRAY = 0x454e56;
-    const BRIDGE_WHITE = 0xf0f4f8;
-    const WINDOW_DARK = 0x161d24;
-    const FUNNEL_COL = altPalette ? 0xe07b22 : 0xc42d2d;
-    const CRANE_YELLOW = 0xeab308;
-
-    const parts: ColoredGeoPart[] = [];
-
-    // Wide boxy merchant hull (145m long, 24.4m beam)
-    const lower = new THREE.BoxGeometry(23.8, 4.4, 128);
-    lower.translate(0, -1.0, 2);
-    parts.push({ geo: lower, color: HULL_LOWER });
-
-    const upper = new THREE.BoxGeometry(24.4, 7.8, 132);
-    upper.translate(0, 4.5, 0);
-    parts.push({ geo: upper, color: HULL_UPPER });
-
-    // Blunt merchant bow (-Z)
-    const bow = new THREE.ConeGeometry(12.2, 24, 4);
-    bow.rotateY(Math.PI * 0.25);
-    bow.rotateX(-Math.PI / 2);
-    bow.scale(1.0, 0.72, 1.0);
-    bow.translate(0, 4.3, -72);
-    parts.push({ geo: bow, color: HULL_UPPER });
-
-    // Main deck
-    const deck = new THREE.BoxGeometry(23.6, 0.5, 128);
-    deck.translate(0, 8.5, 0);
-    parts.push({ geo: deck, color: DECK_GRAY });
-
-    // Tall crisp white aft bridge accommodation tower
-    const bridgeBase = new THREE.BoxGeometry(21.0, 12.6, 16.0);
-    bridgeBase.translate(0, 14.9, 50);
-    parts.push({ geo: bridgeBase, color: BRIDGE_WHITE });
-
-    const bridgeWings = new THREE.BoxGeometry(23.8, 3.2, 6.5);
-    bridgeWings.translate(0, 20.6, 46);
-    parts.push({ geo: bridgeWings, color: BRIDGE_WHITE });
-
-    const win = new THREE.BoxGeometry(22.8, 1.3, 2.4);
-    win.translate(0, 20.8, 43.0);
-    parts.push({ geo: win, color: WINDOW_DARK });
-
-    const funnel = new THREE.BoxGeometry(6.2, 6.8, 7.4);
-    funnel.translate(0, 24.0, 54);
-    parts.push({ geo: funnel, color: FUNNEL_COL });
-
-    // Tall, brightly colored high-contrast ISO shipping container stacks (red/orange/blue/yellow)
-    const palette = altPalette
-      ? [0x1e6bb8, 0xeab308, 0xd93829, 0xe87a1e]
-      : [0xd93829, 0xe87a1e, 0x1e6bb8, 0xeab308];
-
-    const zRows = [-44, -27, -10, 7, 24];
-    for (let r = 0; r < zRows.length; r++) {
-      const z = zRows[r];
-      const tiers = altPalette ? (r % 2 === 0 ? 4 : 3) : (r % 3 === 1 ? 4 : 3);
-      for (const lane of [-6.8, 0, 6.8]) {
-        const col = palette[(r * 3 + (lane < 0 ? 0 : lane > 0 ? 2 : 1)) % palette.length];
-        const h = tiers * 2.9;
-        const stack = new THREE.BoxGeometry(6.1, h, 14.2);
-        stack.translate(lane, 8.7 + h * 0.5, z);
-        parts.push({ geo: stack, color: col });
-      }
-    }
-
-    // Two yellow cargo deck cranes
-    for (const cz of [-18, 15]) {
-      const post = new THREE.CylinderGeometry(0.95, 1.15, 11.5, 6);
-      post.translate(0, 14.2, cz);
-      parts.push({ geo: post, color: CRANE_YELLOW });
-      const boom = new THREE.BoxGeometry(1.15, 1.05, 16.0);
-      boom.rotateX(-0.35);
-      boom.translate(0, 20.6, cz - 5.8);
-      parts.push({ geo: boom, color: CRANE_YELLOW });
-    }
-
-    return mergeColoredGeometries(parts);
-  }
-
-  private buildRadarBar(width: number, height: number): THREE.BufferGeometry {
-    const parts: ColoredGeoPart[] = [
-      { geo: new THREE.BoxGeometry(width, height, 0.85), color: 0xd0d8e0 },
-      { geo: new THREE.CylinderGeometry(0.45, 0.55, 1.2, 6), color: 0x5c6775 },
-    ];
-    return mergeColoredGeometries(parts);
-  }
-
-  private buildCiwsTurret(): THREE.Group {
-    const g = new THREE.Group();
-    const domeGeo = new THREE.CylinderGeometry(1.1, 1.2, 2.2, 8);
-    domeGeo.translate(0, 1.1, 0);
-    const capGeo = new THREE.SphereGeometry(1.1, 8, 6);
-    capGeo.translate(0, 2.2, 0);
-    const gunGeo = new THREE.BoxGeometry(0.48, 0.48, 3.2);
-    gunGeo.translate(0, 1.2, -1.6);
-
-    const mesh = new THREE.Mesh(
-      mergeColoredGeometries([
-        { geo: domeGeo, color: 0xe6ecf2 },
-        { geo: capGeo, color: 0xe6ecf2 },
-        { geo: gunGeo, color: 0x1d232b },
-      ]),
-      this.ciwsDomeMat
-    );
-    mesh.castShadow = false;
-    mesh.receiveShadow = false;
-    g.add(mesh);
-    return g;
   }
 
   private createWakeMaterial(): THREE.ShaderMaterial {
