@@ -743,6 +743,11 @@ export class Engine {
     this.hornetFleet.playerGroup.visible = !this.playerDestroyed;
     this.cockpit.setVisible(false);
     this.deckCrew.group.visible = false;
+    this.weaponsSystem.group.visible = false;
+    this.flightPhysics.effectsGroup.visible = false;
+    if (!this.sessionStarted || this.playerDestroyed || this.flightPhysics.getSnapshot().onDeck) {
+      this.weaponsSystem.clearTransientVfx();
+    }
     this.applyTgpVisualState(false);
     this.jetAudio.silenceCombatTones();
     this.emitTelemetryNow();
@@ -752,6 +757,8 @@ export class Engine {
     if (!this.sessionStarted || this.playerDestroyed) return;
     this.menuOpen = false;
     this.deckCrew.group.visible = true;
+    this.weaponsSystem.group.visible = true;
+    this.flightPhysics.effectsGroup.visible = true;
     this.flightPhysics.setInputEnabled(true);
     this.weaponsSystem.setInputEnabled(true);
     this.flightHud.setMenuHidden(false);
@@ -783,6 +790,8 @@ export class Engine {
     this.sessionStarted = true;
     this.menuOpen = false;
     this.deckCrew.group.visible = true;
+    this.weaponsSystem.group.visible = true;
+    this.flightPhysics.effectsGroup.visible = true;
     this.weaponsSystem.applyTrainingConfig(this.trainingConfig);
     if (this.trainingConfig.startMode === 'AIRBORNE') {
       this.flightPhysics.spawnAirborneOverCarrier();
@@ -812,6 +821,8 @@ export class Engine {
     this.canvasElement.classList.remove('is-destroyed-fx', 'is-impact-flash');
     this.menuOpen = false;
     this.deckCrew.group.visible = true;
+    this.weaponsSystem.group.visible = true;
+    this.flightPhysics.effectsGroup.visible = true;
     this.flightPhysics.setInputEnabled(true);
     this.weaponsSystem.setInputEnabled(true);
     this.flightHud.setMenuHidden(false);
@@ -957,6 +968,8 @@ export class Engine {
 
     this.sessionStarted = true;
     this.menuOpen = false;
+    this.weaponsSystem.group.visible = true;
+    this.flightPhysics.effectsGroup.visible = true;
     this.flightPhysics.setInputEnabled(true);
     this.weaponsSystem.setInputEnabled(true);
     this.flightHud.setMenuHidden(false);

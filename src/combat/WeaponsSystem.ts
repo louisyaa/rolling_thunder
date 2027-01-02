@@ -951,6 +951,7 @@ export class WeaponsSystem {
     this.smokeInstMesh = new THREE.Mesh(this.smokeInstGeo, smokeMat);
     this.smokeInstMesh.frustumCulled = false;
     this.smokeInstMesh.renderOrder = 12;
+    this.smokeInstMesh.visible = false;
     this.group.add(this.smokeInstMesh);
     for (let i = 0; i < MAX_SMOKE; i++) {
       this.smokePool.push({
@@ -1033,6 +1034,7 @@ export class WeaponsSystem {
     this.fireInstMesh = new THREE.Mesh(this.fireInstGeo, firePuffMat);
     this.fireInstMesh.frustumCulled = false;
     this.fireInstMesh.renderOrder = 15;
+    this.fireInstMesh.visible = false;
     this.group.add(this.fireInstMesh);
     for (let i = 0; i < MAX_FIRE_PUFFS; i++) {
       this.firePuffPool.push({
@@ -1298,6 +1300,7 @@ export class WeaponsSystem {
       this.smokeInstParams[1] = 0.01;
       this.smokeInstParams[2] = 0.0;
       this.smokeInstGeo.instanceCount = 1;
+      this.smokeInstMesh.visible = true;
       (this.smokeInstGeo.attributes['aInstPos'] as THREE.InstancedBufferAttribute).needsUpdate = true;
       (this.smokeInstGeo.attributes['aInstCol'] as THREE.InstancedBufferAttribute).needsUpdate = true;
       (this.smokeInstGeo.attributes['aInstParams'] as THREE.InstancedBufferAttribute).needsUpdate = true;
@@ -1309,6 +1312,7 @@ export class WeaponsSystem {
       this.fireInstParams[1] = 0.1;
       this.fireInstParams[2] = 0.0;
       this.fireInstGeo.instanceCount = 1;
+      this.fireInstMesh.visible = true;
       (this.fireInstGeo.attributes['aInstPos'] as THREE.InstancedBufferAttribute).needsUpdate = true;
       (this.fireInstGeo.attributes['aInstParams'] as THREE.InstancedBufferAttribute).needsUpdate = true;
 
@@ -1347,7 +1351,17 @@ export class WeaponsSystem {
       this.flareInst.count = s.flareCount;
       this.debrisInst.count = s.debrisCount;
       this.smokeInstGeo.instanceCount = s.smokeRange;
+      this.smokeInstMesh.visible = s.smokeRange > 0;
+      if (s.smokeRange === 0) {
+        this.smokeInstParams[1] = 0;
+        (this.smokeInstGeo.attributes['aInstParams'] as THREE.InstancedBufferAttribute).needsUpdate = true;
+      }
       this.fireInstGeo.instanceCount = s.fireRange;
+      this.fireInstMesh.visible = s.fireRange > 0;
+      if (s.fireRange === 0) {
+        this.fireInstParams[1] = 1;
+        (this.fireInstGeo.attributes['aInstParams'] as THREE.InstancedBufferAttribute).needsUpdate = true;
+      }
       this.sparkGeo.setDrawRange(0, s.sparkRange);
       this.flareGlowGeo.setDrawRange(0, s.flareGlowRange);
       if (this.explosions[0] && !this.explosions[0].active) {
@@ -1636,7 +1650,52 @@ export class WeaponsSystem {
     this.flareGlowGeo.setDrawRange(0, 0);
     this.smokeInstGeo.instanceCount = 0;
     this.fireInstGeo.instanceCount = 0;
+    this.smokeInstMesh.visible = false;
+    this.fireInstMesh.visible = false;
     this.sparkGeo.setDrawRange(0, 0);
+  }
+
+  /**
+   * Immediately clears all lingering smoke, fire puffs, sparks, explosions, geysers & debris
+   * (e.g. when opening the Main Menu hero camera so the sky stays crystal clear).
+   */
+  public clearTransientVfx(): void {
+    for (let i = 0; i < MAX_SMOKE; i++) {
+      this.smokePool[i].active = false;
+      this.smokeInstParams[i * 3 + 1] = 0;
+    }
+    for (let i = 0; i < MAX_FIRE_PUFFS; i++) {
+      this.firePuffPool[i].active = false;
+      this.fireInstParams[i * 3 + 1] = 1;
+    }
+    this.smokeWriteCursor = 0;
+    this.firePuffWriteCursor = 0;
+    this.smokeInstGeo.instanceCount = 0;
+    this.fireInstGeo.instanceCount = 0;
+    this.smokeInstMesh.visible = false;
+    this.fireInstMesh.visible = false;
+
+    for (let i = 0; i < MAX_SPARKS; i++) {
+      this.sparkPool[i].active = false;
+      this.sparkAlphas[i] = 0;
+    }
+    this.sparkGeo.setDrawRange(0, 0);
+
+    for (let i = 0; i < MAX_EXPLOSIONS; i++) {
+      this.explosions[i].active = false;
+      this.explosions[i].flash.visible = false;
+      this.explosions[i].ring.visible = false;
+    }
+    for (let i = 0; i < MAX_GEYSERS; i++) {
+      this.geysers[i].active = false;
+      this.geysers[i].column.visible = false;
+      this.geysers[i].ring.visible = false;
+    }
+    for (let i = 0; i < MAX_DEBRIS; i++) {
+      this.debrisSlots[i].active = false;
+      this.debrisSlots[i].smokeAccum = 0;
+    }
+    this.debrisInst.count = 0;
   }
 
   public clearEnemyTracers(filter?: 'BANDIT' | 'CIWS'): void {
@@ -4181,6 +4240,7 @@ export class WeaponsSystem {
     }
 
     this.fireInstGeo.instanceCount = activeCount;
+    this.fireInstMesh.visible = activeCount > 0;
     if (activeCount > 0) {
       (this.fireInstGeo.attributes['aInstPos'] as THREE.InstancedBufferAttribute).needsUpdate = true;
       (this.fireInstGeo.attributes['aInstParams'] as THREE.InstancedBufferAttribute).needsUpdate = true;
@@ -4288,6 +4348,7 @@ export class WeaponsSystem {
     }
 
     this.smokeInstGeo.instanceCount = activeCount;
+    this.smokeInstMesh.visible = activeCount > 0;
     if (activeCount > 0) {
       (this.smokeInstGeo.attributes['aInstPos'] as THREE.InstancedBufferAttribute).needsUpdate = true;
       (this.smokeInstGeo.attributes['aInstCol'] as THREE.InstancedBufferAttribute).needsUpdate = true;

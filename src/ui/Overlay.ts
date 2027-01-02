@@ -53,17 +53,17 @@ function formatShipComposition(m: GeneratedMission): string {
   if (!m.hasFleet || m.shipClasses.length === 0) return 'KEINE';
   const counts = new Map<string, number>();
   for (const c of m.shipClasses) {
-    const label = c === 'CARGO' ? 'CRG' : c;
+    const label = c === 'CARGO' ? 'CARGO' : c;
     counts.set(label, (counts.get(label) ?? 0) + 1);
   }
-  const order = ['CV', 'DDG', 'FFG', 'CRG'];
+  const order = ['CV', 'DDG', 'FFG', 'CARGO'];
   const parts: string[] = [];
   for (const key of order) {
     const n = counts.get(key);
     if (!n) continue;
     parts.push(n > 1 ? `${n}× ${key}` : key);
   }
-  return parts.join(' + ');
+  return parts.join(' · ');
 }
 
 function renderRankStripesSvg(stripes: number): string {
@@ -206,6 +206,7 @@ export class Overlay {
   private briefTextEl!: HTMLElement;
   private briefLoadoutEl!: HTMLElement;
   private briefAbortBtn!: HTMLButtonElement;
+  private lastBriefLoadoutSig = '';
 
   // Screen D: KARRIERE // PILOTENAKTE elements
   private careerStripesEl!: HTMLElement;
@@ -1157,7 +1158,7 @@ export class Overlay {
     });
     const title = document.createElement('div');
     title.className = 'rt-hangar-title';
-    title.innerHTML = `<span class="rt-hangar-kicker">MISSIONEN</span> // EINSATZBEFEHL`;
+    title.innerHTML = `<span class="rt-hangar-kicker">MISSIONEN</span> // EINSATZBRIEFING`;
     const regenBtn = document.createElement('button');
     regenBtn.type = 'button';
     regenBtn.className = 'rt-hangar-back rt-btn-regen';
@@ -1188,30 +1189,30 @@ export class Overlay {
     }
     panel.appendChild(diffGrp);
 
-    // Assigned Military Operation Order Card (non-configurable)
+    // Assigned Military Operation Order Card (spacious 2x2 grid + scannable ammo chips)
     const intel = document.createElement('div');
     intel.className = 'rt-mission-intel';
     intel.innerHTML = `
       <div class="rt-intel-head">
         <div>
-          <div class="rt-intel-arch" data-br="arch">STAFFELANGRIFF</div>
+          <div class="rt-intel-arch" data-br="arch">STAFFELANGRIFF · MITTEL</div>
           <div class="rt-intel-code" data-br="code">OP EISENFLUT</div>
         </div>
         <div class="rt-intel-badges">
           <span class="rt-intel-badge" data-br="time">ZEITLIMIT 09:00</span>
-          <span class="rt-intel-badge is-env" data-br="env">GOLDEN · MOD</span>
+          <span class="rt-intel-badge is-env" data-br="env">WETTER: GOLDEN · MOD</span>
         </div>
       </div>
       <div class="rt-intel-grid">
-        <div class="rt-intel-cell"><span>STAFFEL</span><strong data-br="squad">4× F/A-18E</strong></div>
-        <div class="rt-intel-cell"><span>SEEZIELE</span><strong data-br="sea">DDG + FFG + 2× CRG</strong></div>
+        <div class="rt-intel-cell"><span>STAFFEL</span><strong class="is-squad" data-br="squad">4× F/A-18E</strong></div>
+        <div class="rt-intel-cell"><span>SEEZIELE</span><strong data-br="sea">DDG · FFG · 2× CARGO</strong></div>
         <div class="rt-intel-cell"><span>LUFTBEDROHUNG</span><strong data-br="air">2 WELLEN · 4 JÄGER</strong></div>
-        <div class="rt-intel-cell"><span>SEKTOR</span><strong data-br="sector">BRG 045° · 18.0 KM</strong></div>
+        <div class="rt-intel-cell"><span>EINSATZSEKTOR</span><strong class="is-mono" data-br="sector">BRG 045° · 18.0 KM</strong></div>
       </div>
       <div class="rt-intel-brief" data-br="brief">Einsatzdaten werden geladen...</div>
       <div class="rt-intel-loadout">
-        <span>ZUGEWIESENE BEWAFFNUNG (FEST)</span>
-        <strong data-br="loadout">4× AIM-120 · 4× AIM-9X · 4× HARP · 8× MK-83 · 16× ZUNI · 96 FLR</strong>
+        <span>ZUGEWIESENE BEWAFFNUNG</span>
+        <div class="rt-loadout-chips" data-br="loadout"></div>
       </div>
     `;
     this.briefArchEl = intel.querySelector('[data-br="arch"]') as HTMLElement;
@@ -1788,7 +1789,7 @@ export class Overlay {
     this.fleetButton.textContent = fleetOn ? '[N] FLEET ●' : '[N] FLEET';
     this.missionsButton.classList.toggle('is-active-amber', missionActive);
 
-    // Sync Screen C: MISSIONEN // EINSATZBEFEHL (fixed non-configurable orders)
+    // Sync Screen C: MISSIONEN // EINSATZBRIEFING (fixed non-configurable orders)
     if (mission) {
       for (const [d, btn] of this.briefDiffBtns) {
         btn.classList.toggle('is-active', d === mission.selectedDifficulty);
@@ -1800,20 +1801,46 @@ export class Overlay {
         this.briefArchEl.textContent = `${selected.archetypeLabel} · ${selected.difficulty}`;
         this.briefCodenameEl.textContent = selected.codeName;
         this.briefTimeEl.textContent = `ZEITLIMIT ${formatMissionTime(selected.timeLimitSec)}`;
-        this.briefEnvEl.textContent = `${selected.weather} · ${selected.seaState}`;
+        this.briefEnvEl.textContent = `WETTER: ${selected.weather} · ${selected.seaState}`;
         this.briefSquadEl.textContent = `${selected.wingmanCount + 1}× F/A-18E`;
         this.briefSeaEl.textContent = formatShipComposition(selected);
+        const hasAirThreat = selected.banditWaves > 0 || selected.hasCarrier;
         this.briefAirEl.textContent =
           selected.banditWaves > 0
             ? `${selected.banditWaves} WELLEN · ${selected.totalTargetBandits} JÄGER`
             : selected.hasCarrier
               ? 'TRÄGER-DECK'
               : 'KEINE';
+        this.briefAirEl.classList.toggle('is-threat', hasAirThreat);
+        this.briefAirEl.classList.toggle('is-none', !hasAirThreat);
         this.briefSectorEl.textContent = selected.hasFleet
           ? `BRG ${String(selected.convoyBearingDeg).padStart(3, '0')}° · ${selected.convoyDistanceKm.toFixed(1)} KM`
           : 'CVN-76 LUFTRAUM';
         this.briefTextEl.textContent = selected.briefingText;
-        this.briefLoadoutEl.textContent = selected.recommendedWeapons;
+
+        const lo = selected.baseLoadout;
+        const loSig = `${lo.aim120}|${lo.aim9x}|${lo.harpoon}|${lo.mk83}|${lo.zuni}|${lo.flares}`;
+        if (loSig !== this.lastBriefLoadoutSig) {
+          this.lastBriefLoadoutSig = loSig;
+          const chips: string[] = [];
+          if (lo.aim120 > 0) {
+            chips.push(`<div class="rt-ammo-chip"><span class="rt-ammo-qty">${lo.aim120}×</span><span class="rt-ammo-name">AIM-120</span></div>`);
+          }
+          if (lo.aim9x > 0) {
+            chips.push(`<div class="rt-ammo-chip"><span class="rt-ammo-qty">${lo.aim9x}×</span><span class="rt-ammo-name">AIM-9X</span></div>`);
+          }
+          if (lo.harpoon > 0) {
+            chips.push(`<div class="rt-ammo-chip"><span class="rt-ammo-qty">${lo.harpoon}×</span><span class="rt-ammo-name">HARPOON</span></div>`);
+          }
+          if (lo.mk83 > 0) {
+            chips.push(`<div class="rt-ammo-chip"><span class="rt-ammo-qty">${lo.mk83}×</span><span class="rt-ammo-name">MK-83</span></div>`);
+          }
+          if (lo.zuni > 0) {
+            chips.push(`<div class="rt-ammo-chip"><span class="rt-ammo-qty">${lo.zuni}×</span><span class="rt-ammo-name">ZUNI</span></div>`);
+          }
+          chips.push(`<div class="rt-ammo-chip"><span class="rt-ammo-qty">${lo.flares}</span><span class="rt-ammo-name">FLARES</span></div>`);
+          this.briefLoadoutEl.innerHTML = chips.join('');
+        }
       }
       this.briefAbortBtn.classList.toggle('is-hidden', !missionActive);
 
