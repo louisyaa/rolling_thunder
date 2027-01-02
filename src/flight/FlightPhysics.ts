@@ -10,6 +10,7 @@ import {
   CAT1_X,
   type Carrier,
 } from '../scene/Carrier';
+import { SettingsManager, type KeyAction } from '../settings/SettingsManager';
 import type { DestructionReason, FlightPhase, FlightStateSnapshot } from '../types';
 
 export interface FlightEventCallbacks {
@@ -38,11 +39,11 @@ interface PuffParticle {
 const MASS_KG = 21300;
 const WING_AREA_M2 = 46.45;
 const GRAVITY = 9.81;
-const ASPECT_RATIO = 4.0;
-const OSWALD_E = 0.8;
+const ASPECT_RATIO = 3.55;
+const OSWALD_E = 0.76;
 const THRUST_IDLE_N = 8500;
 const THRUST_MIL_N = 116000; // Twin F414 MIL
-const THRUST_AB_N = 198000; // Twin F414 Full Afterburner
+const THRUST_AB_N = 208000; // Twin F414 Full Afterburner
 
 const MAX_PLAYER_HEALTH = 100;
 const HIT_INVULN_DURATION_S = 0.6;
@@ -77,13 +78,40 @@ export class FlightPhysics {
 
   private readonly carrier: Carrier;
   private readonly callbacks: FlightEventCallbacks;
+  private readonly settings: SettingsManager;
+  private readonly unsubSettings: () => void;
 
-  // Input state
-  private readonly heldKeys = new Set<string>();
+  // Input state (QWERTZ-safe code -> canonical token map, zero per-frame allocs)
+  private readonly heldCodeToToken = new Map<string, string>();
   private invertPitch = false;
+  private gEffectsScale = 1.0;
   private smoothPitchInput = 0;
   private smoothRollInput = 0;
   private smoothYawInput = 0;
+
+  // Hybrid Mouse-Aim FBW Instructor + Instant WASD Override
+  private mouseAimRequested = false;
+  private mouseAimActive = false;
+  private mouseAimOverride = false;
+  private readonly mouseAimDirWorld = new THREE.Vector3(0, 0, -1);
+
+  // Realistic Twin F414 spool & rotational inertia state
+  private spooledDry = 0.0; // 0 .. 0.84
+  private spooledAb = 0.0; // 0 .. 1.0
+  private prevAbLit = false;
+  private abIgnitionKick = 0.0;
+  private angVelPitch = 0.0;
+  private angVelRoll = 0.0;
+  private angVelYaw = 0.0;
+
+  // High-AoA buffet, LEX/wingtip vapor, G-tunnel & cockpit head inertia
+  private buffetIntensity = 0.0;
+  private vaporIntensity = 0.0;
+  private highGDuration = 0.0;
+  private gTunnelFactor = 0.0;
+  private cameraHeadOffsetX = 0.0;
+  private cameraHeadOffsetY = 0.0;
+  private cameraHeadRollRad = 0.0;
 
   // Flight state machine
   private phase: FlightPhase = 'DECK_READY';
@@ -240,11 +268,27 @@ export class FlightPhysics {
     deckServiceActive: false,
     deckServiceTimer: 0,
     deckServiceDuration: 0,
+    buffetIntensity: 0,
+    vaporIntensity: 0,
+    gTunnelFactor: 0,
+    spooledThrust: 0,
+    mouseAimActive: false,
+    mouseAimOverride: false,
+    abIgnitionKick: 0,
   };
 
-  constructor(carrier: Carrier, callbacks: FlightEventCallbacks = {}) {
+  constructor(
+    carrier: Carrier,
+    callbacks: FlightEventCallbacks = {},
+    settings?: SettingsManager
+  ) {
     this.carrier = carrier;
     this.callbacks = callbacks;
+    this.settings = settings ?? new SettingsManager();
+    this.unsubSettings = this.settings.subscribe((s) => {
+      this.invertPitch = s.invertPitch;
+      this.gEffectsScale = s.gEffects === 'OFF' ? 0.0 : s.gEffects === 'REDUCED' ? 0.45 : 1.0;
+    });
 
     // Initialize steam particle pool (180 soft billowing puffs, 1 draw call)
     const steamCount = 180;
@@ -298,6 +342,7 @@ export class FlightPhysics {
   }
 
   public dispose(): void {
+    this.unsubSettings();
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('blur', this.handleWindowBlur);
@@ -305,6 +350,17 @@ export class FlightPhysics {
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     this.steamGeo.dispose();
     this.splashGeo.dispose();
+  }
+
+  public setMouseAimContext(active: boolean, aimDirWorld: THREE.Vector3): void {
+    this.mouseAimRequested = active;
+    if (active) {
+      this.mouseAimDirWorld.copy(aimDirWorld).normalize();
+    }
+  }
+
+  public isManualStickOverride(): boolean {
+    return this.mouseAimOverride;
   }
 
   public getPhase(): FlightPhase {
@@ -316,7 +372,19 @@ export class FlightPhysics {
   }
 
   public getCameraGOffset(): number {
-    return this.cameraGOffset;
+    return this.cameraGOffset * this.gEffectsScale;
+  }
+
+  public getCameraHeadOffsetX(): number {
+    return this.cameraHeadOffsetX * this.gEffectsScale;
+  }
+
+  public getCameraHeadOffsetY(): number {
+    return this.cameraHeadOffsetY * this.gEffectsScale;
+  }
+
+  public getCameraHeadRollRad(): number {
+    return this.cameraHeadRollRad * this.gEffectsScale;
   }
 
   public getCameraShakeIntensity(): number {
@@ -420,10 +488,12 @@ export class FlightPhysics {
   public setInputEnabled(enabled: boolean): void {
     this.inputEnabled = enabled;
     if (!enabled) {
-      this.heldKeys.clear();
+      this.heldCodeToToken.clear();
       this.smoothPitchInput = 0;
       this.smoothRollInput = 0;
       this.smoothYawInput = 0;
+      this.mouseAimActive = false;
+      this.mouseAimOverride = false;
     }
   }
 
@@ -435,7 +505,8 @@ export class FlightPhysics {
   }
 
   public toggleInvertPitch(): boolean {
-    this.invertPitch = !this.invertPitch;
+    const next = !this.invertPitch;
+    this.settings.update({ invertPitch: next });
     return this.invertPitch;
   }
 
@@ -582,8 +653,24 @@ export class FlightPhysics {
     this.justBrokeMach1 = false;
     this.machBreakCooldown = 0;
     this.cameraGOffset = 0;
+    this.cameraHeadOffsetX = 0;
+    this.cameraHeadOffsetY = 0;
+    this.cameraHeadRollRad = 0;
     this.cameraShakeIntensity = 0;
     this.externalShake = 0;
+    this.spooledDry = 0;
+    this.spooledAb = 0;
+    this.prevAbLit = false;
+    this.abIgnitionKick = 0;
+    this.angVelPitch = 0;
+    this.angVelRoll = 0;
+    this.angVelYaw = 0;
+    this.buffetIntensity = 0;
+    this.vaporIntensity = 0;
+    this.highGDuration = 0;
+    this.gTunnelFactor = 0;
+    this.mouseAimActive = false;
+    this.mouseAimOverride = false;
     this.attitudeHoldEngaged = false;
     this.carrier.setCat1ShuttleZ(CAT1_SHUTTLE_START_Z);
     this.clearParticles(this.splashPool, this.splashAlphas, this.splashGeo);
@@ -600,6 +687,10 @@ export class FlightPhysics {
     this.quaternion.identity();
     this.velocity.set(0, 0, -320 / MPS_TO_KTS);
     this.throttle = 0.72;
+    this.spooledDry = 0.72;
+    this.spooledAb = 0;
+    this.prevAbLit = false;
+    this.abIgnitionKick = 0;
     this.milDetentHold = 0;
     this.milDetentCleared = false;
     this.rpm = 0.84;
@@ -637,10 +728,22 @@ export class FlightPhysics {
     this.justBrokeMach1 = false;
     this.machBreakCooldown = 0;
     this.cameraGOffset = 0;
+    this.cameraHeadOffsetX = 0;
+    this.cameraHeadOffsetY = 0;
+    this.cameraHeadRollRad = 0;
     this.cameraShakeIntensity = 0;
     this.externalShake = 0;
+    this.angVelPitch = 0;
+    this.angVelRoll = 0;
+    this.angVelYaw = 0;
+    this.buffetIntensity = 0;
+    this.vaporIntensity = 0;
+    this.highGDuration = 0;
+    this.gTunnelFactor = 0;
+    this.mouseAimActive = false;
+    this.mouseAimOverride = false;
     this.attitudeHoldEngaged = false;
-    this.heldKeys.clear();
+    this.heldCodeToToken.clear();
     this.smoothPitchInput = 0;
     this.smoothRollInput = 0;
     this.smoothYawInput = 0;
@@ -702,6 +805,13 @@ export class FlightPhysics {
     s.deckServiceActive = this.deckServiceActive;
     s.deckServiceTimer = this.deckServiceTimer;
     s.deckServiceDuration = this.deckServiceDuration;
+    s.buffetIntensity = this.buffetIntensity;
+    s.vaporIntensity = this.vaporIntensity;
+    s.gTunnelFactor = this.gTunnelFactor;
+    s.spooledThrust = THREE.MathUtils.clamp((this.spooledDry / 0.84) * 0.56 + this.spooledAb * 0.44, 0, 1);
+    s.mouseAimActive = this.mouseAimActive;
+    s.mouseAimOverride = this.mouseAimOverride;
+    s.abIgnitionKick = this.abIgnitionKick;
     return s;
   }
 
@@ -729,10 +839,36 @@ export class FlightPhysics {
       this.gearProgress = Math.max(gearTarget, this.gearProgress - gearStep);
     }
 
-    // Smooth turbine spool response
-    const targetRpm = this.phase === 'CRASHED' ? 0 : 0.16 + this.throttle * 0.84;
-    const spoolRate = this.throttle >= 0.85 ? 2.4 : 1.5;
-    this.rpm += (targetRpm - this.rpm) * Math.min(1, dt * spoolRate);
+    // Realistic Twin F414-GE-400 engine spool dynamics (~0.75s dry lag + punchy AB ignition surge)
+    if (this.phase === 'CRASHED') {
+      this.spooledDry = 0;
+      this.spooledAb = 0;
+      this.prevAbLit = false;
+      this.abIgnitionKick = 0;
+      this.rpm += (0 - this.rpm) * Math.min(1, dt * 3.0);
+    } else {
+      const targetDry = Math.min(0.84, this.throttle);
+      const dryRate =
+        targetDry > this.spooledDry ? (this.spooledDry < 0.45 ? 1.35 : 1.75) : 1.25;
+      this.spooledDry += (targetDry - this.spooledDry) * (1 - Math.exp(-dt * dryRate));
+
+      const abCommanded = this.throttle >= 0.85 && this.spooledDry >= 0.72;
+      const abTarget = abCommanded ? THREE.MathUtils.clamp((this.throttle - 0.85) / 0.15, 0.2, 1.0) : 0.0;
+      this.spooledAb += (abTarget - this.spooledAb) * (1 - Math.exp(-dt * (abCommanded ? 3.8 : 4.6)));
+
+      if (abCommanded && !this.prevAbLit && this.phase === 'AIRBORNE') {
+        this.abIgnitionKick = 1.0;
+      } else if (abCommanded && !this.prevAbLit) {
+        this.abIgnitionKick = 0.65;
+      }
+      this.prevAbLit = abCommanded;
+      if (this.abIgnitionKick > 0) {
+        this.abIgnitionKick = Math.max(0, this.abIgnitionKick - dt * 2.4);
+      }
+
+      const targetRpm = 0.16 + (this.spooledDry / 0.84) * 0.76 + this.spooledAb * 0.08;
+      this.rpm += (targetRpm - this.rpm) * Math.min(1, dt * 6.0);
+    }
 
     // Fuel consumption (burn slightly faster in AB)
     if (this.phase !== 'CRASHED') {
@@ -781,17 +917,26 @@ export class FlightPhysics {
     this.updateParticlePool(dt, this.splashPool, this.splashPositions, this.splashAlphas, this.splashSizes, this.splashGeo, true);
   }
 
+  private isActionHeld(action: KeyAction): boolean {
+    for (const token of this.heldCodeToToken.values()) {
+      if (this.settings.matchesToken(action, token)) return true;
+    }
+    return false;
+  }
+
+  private hasFallbackCode(code: string): boolean {
+    return this.heldCodeToToken.has(code) && !this.settings.isTokenBoundAnywhere(code);
+  }
+
   private updateContinuousInputs(dt: number): void {
     const throttleUp =
-      this.heldKeys.has('ShiftLeft') ||
-      this.heldKeys.has('ShiftRight') ||
-      this.heldKeys.has('Equal') ||
-      this.heldKeys.has('NumpadAdd');
+      this.isActionHeld('throttleUp') ||
+      this.hasFallbackCode('Equal') ||
+      this.hasFallbackCode('NumpadAdd');
     const throttleDown =
-      this.heldKeys.has('ControlLeft') ||
-      this.heldKeys.has('ControlRight') ||
-      this.heldKeys.has('Minus') ||
-      this.heldKeys.has('NumpadSubtract');
+      this.isActionHeld('throttleDown') ||
+      this.hasFallbackCode('Minus') ||
+      this.hasFallbackCode('NumpadSubtract');
 
     const THROTTLE_RATE = 0.42; // Smooth ~2.4s 0% -> 100% proportional ramp
     const MIL_DETENT = 0.84;
@@ -832,18 +977,27 @@ export class FlightPhysics {
       }
     }
 
-    const pullKey = this.heldKeys.has('KeyS') || this.heldKeys.has('ArrowDown');
-    const pushKey = this.heldKeys.has('KeyW') || this.heldKeys.has('ArrowUp');
+    const pullKey = this.isActionHeld('pitchUp') || this.hasFallbackCode('ArrowDown');
+    const pushKey = this.isActionHeld('pitchDown') || this.hasFallbackCode('ArrowUp');
     const rawPitch = (pullKey ? 1 : 0) - (pushKey ? 1 : 0);
     const pitchCmd = this.invertPitch ? -rawPitch : rawPitch;
 
-    const rollLeft = this.heldKeys.has('KeyA') || this.heldKeys.has('ArrowLeft');
-    const rollRight = this.heldKeys.has('KeyD') || this.heldKeys.has('ArrowRight');
+    const rollLeft = this.isActionHeld('rollLeft') || this.hasFallbackCode('ArrowLeft');
+    const rollRight = this.isActionHeld('rollRight') || this.hasFallbackCode('ArrowRight');
     const rollCmd = (rollRight ? 1 : 0) - (rollLeft ? 1 : 0);
 
-    const yawLeft = this.heldKeys.has('KeyQ');
-    const yawRight = this.heldKeys.has('KeyE');
+    const yawLeft = this.isActionHeld('yawLeft');
+    const yawRight = this.isActionHeld('yawRight');
     const yawCmd = (yawRight ? 1 : 0) - (yawLeft ? 1 : 0);
+
+    const hasManualKey = pullKey || pushKey || rollLeft || rollRight || yawLeft || yawRight;
+    this.mouseAimOverride = hasManualKey;
+    this.mouseAimActive =
+      this.mouseAimRequested &&
+      !hasManualKey &&
+      this.phase === 'AIRBORNE' &&
+      !this.onDeck &&
+      !this.aclsEngaged;
 
     const filterRate = Math.min(1, dt * 11.0);
     this.smoothPitchInput += (pitchCmd - this.smoothPitchInput) * filterRate;
@@ -994,11 +1148,12 @@ export class FlightPhysics {
     const aoaDegRaw = THREE.MathUtils.clamp(aoaRad * RAD_TO_DEG, -35, 45);
     this.aoaDeg += (aoaDegRaw - this.aoaDeg) * Math.min(1, dt * 12);
 
-    // Control surface authority scales smoothly with speed (DFCS fly-by-wire feel)
+    // Control surface authority scales with airspeed & peaks cleanly at Corner Speed (330–410 kts)
     const speedKts = speed * MPS_TO_KTS;
-    const authority = THREE.MathUtils.clamp((speedKts - 45) / 105, 0.12, 1.0);
-    // High-speed G-limiter tapers raw pitch rate gently at > 420 KTS
-    const highSpeedDamp = speedKts > 380 ? THREE.MathUtils.clamp(380 / speedKts, 0.52, 1.0) : 1.0;
+    const authority = THREE.MathUtils.clamp((speedKts - 48) / 108, 0.14, 1.0);
+    // High-speed DFCS G-limiter tapers raw pitch rate past ~395 kts so max turn rate lives at corner speed
+    const highSpeedDamp = speedKts > 395 ? THREE.MathUtils.clamp(395 / speedKts, 0.42, 1.0) : 1.0;
+    const aoaRollDamp = aoaDegRaw > 24 ? THREE.MathUtils.clamp(1.0 - (aoaDegRaw - 24) / 28, 0.42, 1.0) : 1.0;
 
     // ACLS Mode I carrier autoland disengage check (any manual stick, AB, or raising gear/hook)
     let aclsActiveThisStep = this.aclsEngaged && !this.onDeck;
@@ -1047,6 +1202,9 @@ export class FlightPhysics {
         this.velocity.y = Math.max(this.velocity.y, 4.5);
         this.onDeck = false;
       }
+      this.angVelPitch *= 0.8;
+      this.angVelRoll *= 0.8;
+      this.angVelYaw *= 0.8;
     } else if (aclsActiveThisStep) {
       // Smooth ACLS Mode I 3.5° glideslope & centerline guidance directly into Wire #3 (~136 kts)
       this.stallWarning = false;
@@ -1096,17 +1254,87 @@ export class FlightPhysics {
       const spdErr = targetSpd - speed;
       this.throttle = THREE.MathUtils.clamp(0.42 + spdErr * 0.028, 0.16, 0.78);
       this.airbrake = speed > 82;
+      this.angVelPitch *= 0.85;
+      this.angVelRoll *= 0.85;
+      this.angVelYaw *= 0.85;
     } else {
-      // Crisp F/A-18E DFCS pitch, roll, and yaw angular rates (plus ~2.5°/s roll torque on Hit 1)
-      const pitchRate = this.smoothPitchInput * 1.18 * authority * highSpeedDamp;
-      const damageRoll = this.engineFire ? DAMAGED_ROLL_TORQUE_RAD : 0;
-      const rollRate = this.smoothRollInput * 2.45 * authority + damageRoll;
-      const yawRate = this.smoothYawInput * 0.62 * authority;
-
-      // Natural stall nose-drop + subtle weathercock stabilization when stick neutral
-      const stallSpeedKts = this.flapsDown ? 104 : 116;
-      const isStalling = speedKts < stallSpeedKts || aoaDegRaw > 24.5;
+      // Natural stall check (high-AoA F/A-18E nose-pointing allows up to ~31° before warning)
+      const stallSpeedKts = this.flapsDown ? 102 : 114;
+      const isStalling = speedKts < stallSpeedKts || aoaDegRaw > 31.0;
       this.stallWarning = isStalling;
+
+      let cmdPitch = this.smoothPitchInput;
+      let cmdRoll = this.smoothRollInput;
+      let cmdYaw = this.smoothYawInput;
+      let usingInstructor = false;
+
+      // Critically-damped Hybrid Mouse-Aim F/A-18E Fly-by-Wire Instructor
+      if (this.mouseAimActive && !this.mouseAimOverride && !this.tgpModeActive && speed > 38) {
+        usingInstructor = true;
+        const localFwd = THREE.MathUtils.clamp(this.mouseAimDirWorld.dot(this.tmpFwd), -1, 1);
+        const localRight = this.mouseAimDirWorld.dot(this.tmpRight);
+        const localUp = this.mouseAimDirWorld.dot(this.tmpUp);
+        const errDeg = Math.acos(localFwd) * RAD_TO_DEG;
+
+        const horizRight = this.tmpVecB.crossVectors(this.tmpFwd, WORLD_UP);
+        let curRollRad = 0;
+        let worldLatErr = localRight;
+        let worldVertErr = localUp;
+        if (horizRight.lengthSq() > 1e-4 && Math.abs(this.tmpFwd.y) < 0.94) {
+          horizRight.normalize();
+          const horizUp = this.tmpVecC.crossVectors(horizRight, this.tmpFwd).normalize();
+          curRollRad = Math.atan2(-this.tmpRight.dot(horizUp), this.tmpRight.dot(horizRight));
+          worldLatErr = this.mouseAimDirWorld.dot(horizRight);
+          worldVertErr = this.mouseAimDirWorld.dot(horizUp);
+        }
+
+        const turnBlend = THREE.MathUtils.smoothstep(errDeg, 7.0, 14.0);
+        // Fine aim (<8°): wings gently level; Turn (>12°): bank smoothly into the lift vector
+        const fineBank = THREE.MathUtils.clamp(worldLatErr * 1.8, -0.32, 0.32);
+        const maxTurnBank = worldVertErr < -0.18 ? 115 * DEG_TO_RAD : 84 * DEG_TO_RAD;
+        const turnBank = THREE.MathUtils.clamp(
+          Math.atan2(worldLatErr, Math.max(0.18, worldVertErr + 0.28)),
+          -maxTurnBank,
+          maxTurnBank
+        );
+        const desiredBank = THREE.MathUtils.lerp(fineBank, turnBank, turnBlend);
+
+        let rollErr = desiredBank - curRollRad;
+        while (rollErr > Math.PI) rollErr -= Math.PI * 2;
+        while (rollErr < -Math.PI) rollErr += Math.PI * 2;
+
+        cmdRoll = THREE.MathUtils.clamp(rollErr * 2.15 - this.angVelRoll * 0.36, -1, 1);
+
+        const pitchErrRad = Math.atan2(localUp, Math.max(0.15, localFwd));
+        const rollAlign = THREE.MathUtils.lerp(
+          1.0,
+          THREE.MathUtils.clamp(Math.cos(rollErr * 0.65), 0.28, 1.0),
+          turnBlend
+        );
+        cmdPitch = THREE.MathUtils.clamp(
+          pitchErrRad * 3.1 * rollAlign - this.angVelPitch * 0.34,
+          -1,
+          1
+        );
+
+        const yawErrRad = Math.atan2(localRight, Math.max(0.25, localFwd));
+        cmdYaw = THREE.MathUtils.clamp(
+          yawErrRad * (1.85 - 1.15 * turnBlend) - this.angVelYaw * 0.28,
+          -0.85,
+          0.85
+        );
+      }
+
+      // Crisp F/A-18E DFCS target angular rates (plus ~2.5°/s roll torque on Hit 1)
+      const damageRoll = this.engineFire ? DAMAGED_ROLL_TORQUE_RAD : 0;
+      const targetPitchRate = cmdPitch * 1.24 * authority * highSpeedDamp;
+      const targetRollRate = cmdRoll * 2.55 * authority * aoaRollDamp + damageRoll;
+      const targetYawRate = cmdYaw * 0.66 * authority;
+
+      // Authentic 22-ton rotational inertia (crisp initial bite, weighty mass settle)
+      this.angVelPitch += (targetPitchRate - this.angVelPitch) * (1 - Math.exp(-dt * 5.6));
+      this.angVelRoll += (targetRollRate - this.angVelRoll) * (1 - Math.exp(-dt * 7.2));
+      this.angVelYaw += (targetYawRate - this.angVelYaw) * (1 - Math.exp(-dt * 4.6));
 
       let autoPitchRate = 0;
       let autoRollRate = 0;
@@ -1128,31 +1356,36 @@ export class FlightPhysics {
       } else {
         this.attitudeHoldEngaged = false;
         if (isStalling && speedKts < stallSpeedKts - 6) {
-          // Gentle aerodynamic nose-drop recovery toward airflow
-          autoPitchRate -= 0.28 * THREE.MathUtils.clamp((stallSpeedKts - speedKts) / 40, 0, 1);
-        } else if (Math.abs(this.smoothPitchInput) < 0.05 && speed > 45) {
-          // F/A-18E 1G auto-trim: softly trims AoA toward level 1G flight when stick centered
+          // Gentle aerodynamic nose-drop recovery toward airflow (no glitch spin flips)
+          autoPitchRate -= 0.34 * THREE.MathUtils.clamp((stallSpeedKts - speedKts) / 40, 0, 1);
+        } else if (!usingInstructor && Math.abs(this.smoothPitchInput) < 0.05 && speed > 45) {
+          // Real F/A-18E 1G FBW Auto-Trim: holds smooth 1G level flight hands-off
+          const bankCos = THREE.MathUtils.clamp(this.tmpUp.y, 0.2, 1.0);
+          const clReq = (MASS_KG * GRAVITY * bankCos) / Math.max(qDyn * WING_AREA_M2, 24000);
           const targetAoARad = THREE.MathUtils.clamp(
-            (MASS_KG * GRAVITY) / Math.max(qDyn * WING_AREA_M2 * 4.5, 45000) - (this.flapsDown ? 0.075 : 0.025),
-            -0.02,
-            0.18
+            (clReq - (0.14 + (this.flapsDown ? 0.36 : 0.0))) / 4.7,
+            -0.03,
+            0.22
           );
-          const bankCos = Math.max(0.15, this.tmpUp.y);
-          autoPitchRate += THREE.MathUtils.clamp((targetAoARad * bankCos - aoaRad) * 1.4, -0.35, 0.35);
+          autoPitchRate += THREE.MathUtils.clamp(
+            (targetAoARad - aoaRad) * 1.55 - this.angVelPitch * 0.25,
+            -0.38,
+            0.38
+          );
         }
       }
 
       // Weathercock yaw alignment damps sideslip automatically
-      const sideslipRate = speed > 15 ? THREE.MathUtils.clamp((vSide / speed) * 1.6, -0.5, 0.5) : 0;
+      const sideslipRate = speed > 15 ? THREE.MathUtils.clamp((vSide / speed) * 1.7, -0.52, 0.52) : 0;
 
       // Apply local rotations (quaternion-based — zero gimbal lock!)
-      this.tmpQuat.setFromAxisAngle(LOCAL_RIGHT, (pitchRate + autoPitchRate) * dt);
+      this.tmpQuat.setFromAxisAngle(LOCAL_RIGHT, (this.angVelPitch + autoPitchRate) * dt);
       this.quaternion.multiply(this.tmpQuat);
 
-      this.tmpQuat.setFromAxisAngle(LOCAL_FWD, (rollRate + autoRollRate) * dt);
+      this.tmpQuat.setFromAxisAngle(LOCAL_FWD, (this.angVelRoll + autoRollRate) * dt);
       this.quaternion.multiply(this.tmpQuat);
 
-      this.tmpQuat.setFromAxisAngle(LOCAL_UP, (-yawRate - sideslipRate) * dt);
+      this.tmpQuat.setFromAxisAngle(LOCAL_UP, (-this.angVelYaw - sideslipRate) * dt);
       this.quaternion.multiply(this.tmpQuat);
 
       this.quaternion.normalize();
@@ -1163,14 +1396,13 @@ export class FlightPhysics {
     this.tmpUp.copy(LOCAL_UP).applyQuaternion(this.quaternion).normalize();
     this.tmpRight.copy(LOCAL_RIGHT).applyQuaternion(this.quaternion).normalize();
 
-    // Twin F414-GE-400 Thrust (MIL up to 0.84, Afterburner 0.85..1.0)
-    let thrustN: number;
-    if (this.throttle >= 0.85) {
-      const abFrac = (this.throttle - 0.85) / 0.15;
-      thrustN = THREE.MathUtils.lerp(THRUST_MIL_N, THRUST_AB_N, abFrac);
-    } else {
-      const milFrac = this.throttle / 0.85;
-      thrustN = THREE.MathUtils.lerp(THRUST_IDLE_N, THRUST_MIL_N, milFrac);
+    // Twin F414-GE-400 Spooled Thrust (dry spool lag + punchy AB ignition surge)
+    const dryFrac = THREE.MathUtils.clamp(this.spooledDry / 0.84, 0, 1);
+    let thrustN =
+      THREE.MathUtils.lerp(THRUST_IDLE_N, THRUST_MIL_N, dryFrac) +
+      this.spooledAb * (THRUST_AB_N - THRUST_MIL_N);
+    if (this.abIgnitionKick > 0.01) {
+      thrustN *= 1.0 + this.abIgnitionKick * 0.08;
     }
     // High-altitude air-breathing thrust lapse
     thrustN *= Math.pow(airDensity / 1.225, 0.65);
@@ -1179,20 +1411,26 @@ export class FlightPhysics {
       thrustN *= DAMAGED_THRUST_FACTOR;
     }
 
-    // Lift curve vs AoA (with flaps camber & smooth high-AoA stall rolloff)
+    // F/A-18E High-AoA Lift Curve with trademark LEX-vortex plateau up to 32°–38° AoA
     const cl0 = 0.14 + (this.flapsDown ? 0.36 : 0.0);
-    const clMax = this.flapsDown ? 1.88 : 1.48;
-    const stallRad = 22.5 * DEG_TO_RAD;
+    const clMax = this.flapsDown ? 2.05 : 1.65;
+    const lexKneeRad = 24.0 * DEG_TO_RAD;
+    const absAoa = Math.abs(aoaRad);
+    const signAoa = aoaRad >= 0 ? 1 : -1;
     let cl: number;
-    if (Math.abs(aoaRad) <= stallRad) {
-      cl = cl0 + 4.55 * aoaRad;
+    if (absAoa <= lexKneeRad) {
+      cl = cl0 + 4.7 * aoaRad;
     } else {
-      const sign = Math.sign(aoaRad);
-      const excess = Math.abs(aoaRad) - stallRad;
-      const peak = cl0 + sign * 4.55 * stallRad;
-      cl = peak * Math.max(0.32, Math.cos(Math.min(excess * 1.8, Math.PI * 0.45)));
+      const peakCl = cl0 + signAoa * 4.7 * lexKneeRad;
+      const excessDeg = (absAoa - lexKneeRad) * RAD_TO_DEG;
+      // Smooth vortex plateau holding 78%–95% lift through 38° AoA, gradual mush beyond
+      const plateau =
+        excessDeg <= 14.0
+          ? 1.0 - (excessDeg / 14.0) * 0.14
+          : Math.max(0.36, 0.86 - ((excessDeg - 14.0) / 18.0) * 0.44);
+      cl = peakCl * plateau;
     }
-    cl = THREE.MathUtils.clamp(cl, -1.1, clMax);
+    cl = THREE.MathUtils.clamp(cl, -1.15, clMax);
 
     // Lift direction perpendicular to velocity in the aircraft's vertical lift plane
     const liftMag = qDyn * WING_AREA_M2 * cl;
@@ -1209,7 +1447,7 @@ export class FlightPhysics {
       this.tmpVecC.copy(this.tmpUp);
     }
 
-    // Parasitic + Induced + Transonic Wave Drag
+    // Parasitic + Induced + High-AoA Vortex Separation + Transonic Wave Drag
     const speedOfSound = Math.max(295, 340.29 - 0.004 * altitudeM);
     const curMach = speed / speedOfSound;
     const transonicWaveDrag =
@@ -1224,7 +1462,9 @@ export class FlightPhysics {
       transonicWaveDrag +
       supersonicWaveDrag;
     const cdi = (cl * cl) / (Math.PI * ASPECT_RATIO * OSWALD_E);
-    const dragMag = qDyn * WING_AREA_M2 * (cd0 + cdi);
+    const excessAoaRad = Math.max(0, absAoa - 14.0 * DEG_TO_RAD);
+    const cdVortex = excessAoaRad > 0 ? 0.38 * Math.pow(Math.sin(excessAoaRad), 1.65) : 0;
+    const dragMag = qDyn * WING_AREA_M2 * (cd0 + cdi + cdVortex);
 
     // Side-force keel damping (prevents sideways skidding)
     const sideForceMag = -0.5 * airDensity * speed * WING_AREA_M2 * 0.95 * vSide;
@@ -1253,6 +1493,41 @@ export class FlightPhysics {
     const rawG = this.onDeck ? 1.0 : aeroUpForce / (MASS_KG * GRAVITY);
     this.gLoad += (THREE.MathUtils.clamp(rawG, -3.5, 9.0) - this.gLoad) * Math.min(1, dt * 8);
 
+    // High-AoA / High-G aerodynamic buffeting, LEX/wingtip vapor condensation & G-tunnel vignette
+    if (this.onDeck) {
+      this.buffetIntensity *= Math.exp(-dt * 8);
+      this.vaporIntensity *= Math.exp(-dt * 8);
+      this.highGDuration = 0;
+      this.gTunnelFactor *= Math.exp(-dt * 6);
+    } else {
+      const aoaBuffet = THREE.MathUtils.smoothstep(Math.abs(this.aoaDeg), 16.5, 32.0);
+      const gBuffet = THREE.MathUtils.smoothstep(Math.abs(this.gLoad), 5.3, 8.2);
+      const speedBuffetScale = THREE.MathUtils.smoothstep(speedKts, 95, 220);
+      const targetBuffet = Math.max(aoaBuffet, gBuffet) * speedBuffetScale;
+      this.buffetIntensity += (targetBuffet - this.buffetIntensity) * Math.min(1, dt * 10);
+
+      const aoaVapor = THREE.MathUtils.smoothstep(this.aoaDeg, 14.0, 26.0);
+      const gVapor = THREE.MathUtils.smoothstep(this.gLoad, 4.5, 7.6);
+      const speedVaporScale = THREE.MathUtils.smoothstep(speedKts, 120, 260);
+      const targetVapor = Math.max(aoaVapor, gVapor) * speedVaporScale;
+      this.vaporIntensity += (targetVapor - this.vaporIntensity) * Math.min(1, dt * 6.5);
+
+      if (this.gLoad > 6.5) {
+        this.highGDuration += dt;
+        if (this.highGDuration > 1.5) {
+          const ramp = THREE.MathUtils.clamp((this.highGDuration - 1.5) / 2.2, 0, 1);
+          const gExcess = THREE.MathUtils.clamp((this.gLoad - 6.2) / 2.3, 0.35, 1.0);
+          const targetTunnel = ramp * gExcess * 0.85;
+          this.gTunnelFactor += (targetTunnel - this.gTunnelFactor) * Math.min(1, dt * 3.5);
+        }
+      } else {
+        this.highGDuration = Math.max(0, this.highGDuration - dt * 2.5);
+        if (this.gLoad <= 6.2) {
+          this.gTunnelFactor += (0 - this.gTunnelFactor) * Math.min(1, dt * 4.5);
+        }
+      }
+    }
+
     // Semi-implicit Euler integration
     this.velocity.addScaledVector(force, dt / MASS_KG);
 
@@ -1278,11 +1553,25 @@ export class FlightPhysics {
 
     this.position.addScaledVector(this.velocity, dt);
 
-    // Camera feedback: subtle afterburner rumble + stall buffet + transonic Mach 0.98–1.02 buffet + engine fire vib
-    const targetGOffset = this.throttle >= 0.85 ? 0.045 : 0.0;
-    this.cameraGOffset += (targetGOffset - this.cameraGOffset) * Math.min(1, dt * 4.5);
-    const abShake = this.throttle >= 0.85 ? 0.22 : 0.0;
+    // Subtle cockpit head inertia (AB surge pushback, bank sway, vertical G sink, roll lag)
+    const abPushZ =
+      (this.spooledAb > 0.05 ? 0.032 * this.spooledAb : 0.0) +
+      this.abIgnitionKick * 0.036 -
+      (this.airbrake && !this.onDeck ? 0.018 : 0.0);
+    this.cameraGOffset += (abPushZ - this.cameraGOffset) * Math.min(1, dt * 5.2);
+    const targetHeadX = THREE.MathUtils.clamp(-this.angVelRoll * 0.018, -0.028, 0.028);
+    const targetHeadY = this.onDeck
+      ? 0
+      : THREE.MathUtils.clamp(-(this.gLoad - 1.0) * 0.0042, -0.026, 0.012);
+    const targetHeadRoll = THREE.MathUtils.clamp(this.angVelRoll * 0.015, -0.032, 0.032);
+    this.cameraHeadOffsetX += (targetHeadX - this.cameraHeadOffsetX) * Math.min(1, dt * 7.0);
+    this.cameraHeadOffsetY += (targetHeadY - this.cameraHeadOffsetY) * Math.min(1, dt * 6.0);
+    this.cameraHeadRollRad += (targetHeadRoll - this.cameraHeadRollRad) * Math.min(1, dt * 6.5);
+
+    // Camera feedback: AB rumble + stall buffet + high-AoA buffet + transonic Mach buffet + engine fire vib
+    const abShake = this.spooledAb > 0.1 ? 0.22 * this.spooledAb : 0.0;
     const stallShake = this.stallWarning && !this.onDeck ? 0.65 : 0.0;
+    const aoaBuffetShake = !this.onDeck ? this.buffetIntensity * 0.52 * this.gEffectsScale : 0.0;
     const deckRollShake = this.onDeck && speed > 5 ? 0.28 : 0.0;
     const transonicBuffet =
       !this.onDeck && curMach > 0.96 && curMach < 1.04
@@ -1292,6 +1581,7 @@ export class FlightPhysics {
     const targetShake = Math.max(
       abShake,
       stallShake,
+      aoaBuffetShake,
       deckRollShake,
       transonicBuffet,
       damageVib,
@@ -1868,12 +2158,12 @@ export class FlightPhysics {
   }
 
   private handleWindowBlur = (): void => {
-    this.heldKeys.clear();
+    this.heldCodeToToken.clear();
   };
 
   private handleVisibilityChange = (): void => {
     if (document.hidden) {
-      this.heldKeys.clear();
+      this.heldCodeToToken.clear();
     }
   };
 
@@ -1883,12 +2173,12 @@ export class FlightPhysics {
    */
   private syncModifiers(shiftKey: boolean, ctrlKey: boolean, activeCode?: string): void {
     if (!shiftKey && activeCode !== 'ShiftLeft' && activeCode !== 'ShiftRight') {
-      this.heldKeys.delete('ShiftLeft');
-      this.heldKeys.delete('ShiftRight');
+      this.heldCodeToToken.delete('ShiftLeft');
+      this.heldCodeToToken.delete('ShiftRight');
     }
     if (!ctrlKey && activeCode !== 'ControlLeft' && activeCode !== 'ControlRight') {
-      this.heldKeys.delete('ControlLeft');
-      this.heldKeys.delete('ControlRight');
+      this.heldCodeToToken.delete('ControlLeft');
+      this.heldCodeToToken.delete('ControlRight');
     }
   }
 
@@ -1906,7 +2196,7 @@ export class FlightPhysics {
       return;
     }
 
-    // Reconcile modifier states before updating heldKeys
+    // Reconcile modifier states before updating heldCodeToToken
     this.syncModifiers(event.shiftKey, event.ctrlKey, event.code);
 
     if (
@@ -1926,38 +2216,51 @@ export class FlightPhysics {
       event.preventDefault();
     }
 
-    this.heldKeys.add(event.code);
+    const token = SettingsManager.eventToToken(event);
+    if (token) {
+      this.heldCodeToToken.set(event.code, token);
+    }
 
     if (event.repeat) return;
 
     // Allow Shift/Ctrl throttle keys, ignore OS shortcut combos (Cmd/Alt)
     if (event.metaKey || event.altKey) return;
 
-    // Layout-independent flight/throttle codes
-    if (event.code === 'Space') {
+    if (this.settings.matchesEvent('fireWeapon', event)) {
+      event.preventDefault();
       this.triggerLaunch();
       return;
     }
-    if (event.code === 'Backspace') {
-      if (!event.ctrlKey) this.setThrottlePreset('IDLE');
+    if (this.settings.matchesEvent('throttleIdle', event)) {
+      if (!event.ctrlKey || this.settings.matchesEvent('throttleIdle', event)) {
+        event.preventDefault();
+        this.setThrottlePreset('IDLE');
+      }
       return;
     }
 
-    // Letter tactical hotkeys use event.key.toLowerCase() so QWERTZ Y/Z match printed keys!
+    // Don't fire tactical letter hotkeys while Ctrl is held as a modifier unless bound directly
+    if (event.ctrlKey && !this.settings.matchesEvent('throttleDown', event)) return;
+
+    if (this.settings.matchesEvent('airbrake', event)) {
+      this.toggleAirbrake();
+      return;
+    }
+    if (this.settings.matchesEvent('gear', event)) {
+      this.toggleGear();
+      return;
+    }
+    if (this.settings.matchesEvent('flaps', event)) {
+      this.toggleFlaps();
+      return;
+    }
+    if (this.settings.matchesEvent('tailhook', event)) {
+      this.toggleHook();
+      return;
+    }
+
     if (event.ctrlKey) return;
     switch (event.key.toLowerCase()) {
-      case 'b':
-        this.toggleAirbrake();
-        break;
-      case 'g':
-        this.toggleGear();
-        break;
-      case 'f':
-        this.toggleFlaps();
-        break;
-      case 'h':
-        this.toggleHook();
-        break;
       case 'i':
         if (!this.tgpModeActive) this.toggleInvertPitch();
         break;
@@ -1974,7 +2277,7 @@ export class FlightPhysics {
   };
 
   private handleKeyUp = (event: KeyboardEvent): void => {
-    this.heldKeys.delete(event.code);
+    this.heldCodeToToken.delete(event.code);
     // Explicitly clear both left/right Shift/Ctrl when browser reports modifier released
     this.syncModifiers(event.shiftKey, event.ctrlKey);
   };

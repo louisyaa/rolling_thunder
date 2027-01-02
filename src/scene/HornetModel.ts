@@ -103,6 +103,16 @@ interface VaporConeRig {
   discMat: THREE.ShaderMaterial;
 }
 
+interface HighAoaVaporRig {
+  group: THREE.Group;
+  lexMat: THREE.ShaderMaterial;
+  tipMat: THREE.ShaderMaterial;
+  lexLeft: THREE.Mesh;
+  lexRight: THREE.Mesh;
+  tipLeft: THREE.Mesh;
+  tipRight: THREE.Mesh;
+}
+
 const GLB_NOZZLE_OFFSET = { x: 0.38, y: 2.01, z: 7.95, radius: 0.31 };
 const PROC_NOZZLE_OFFSET = { x: 0.66, y: 1.87, z: 8.85, radius: 0.37 };
 const LIGHTNING_VAPOR_TINT = new THREE.Color(0xe6f4ff);
@@ -151,6 +161,7 @@ export class HornetFleet {
   private engineFireActive = false;
   private readonly exteriorLights: ExteriorLightsRig;
   private readonly vaporCone: VaporConeRig;
+  private readonly highAoaVapor: HighAoaVaporRig;
   private playerGearNodes: GearNodeRig = { nose: null, mainL: null, mainR: null };
 
   // Cockpit clipping plane & player-only material/visibility tracking
@@ -233,6 +244,9 @@ export class HornetFleet {
     this.vaporCone = this.buildMachVaporCone();
     this.playerFlipPivot.add(this.vaporCone.group);
 
+    this.highAoaVapor = this.buildHighAoaVaporRig();
+    this.playerFlipPivot.add(this.highAoaVapor.group);
+
     this.playerGroup.add(this.playerFlipPivot);
 
     // Build procedural fallback immediately so deck + player jet are populated on frame 1
@@ -240,6 +254,11 @@ export class HornetFleet {
 
     // Probe and seamlessly upgrade to optimized /models/fa18.glb
     void this.tryLoadExternalGlb();
+  }
+
+  /** Exposed so Ocean.ts strictly excludes pooled high-AoA vapor cones from the 256px Water reflection pass */
+  public getHighAoaVaporGroup(): THREE.Group {
+    return this.highAoaVapor.group;
   }
 
   public setDeckHeight(y: number): void {
@@ -580,6 +599,7 @@ if (uSkinId > 0.5) {
         this.afterburner.group,
         this.rightEngineFire.group,
         this.vaporCone.group,
+        this.highAoaVapor.group,
         this.tailhookPivot,
         this.exteriorLights.group,
         this.exteriorLights.landingLightGroup,
@@ -657,11 +677,14 @@ if (uSkinId > 0.5) {
     deckClearanceM: number,
     transonicFactor: number,
     weather: WeatherPreset,
-    lightningFlash: number
+    lightningFlash: number,
+    vaporIntensity = 0,
+    aoaDeg = 0
   ): void {
     if (!this.playerGroup.visible) {
       this.afterburner.glowLight.intensity = 0;
       this.exteriorLights.landingSpotLight.intensity = 0;
+      this.highAoaVapor.group.visible = false;
       return;
     }
 
@@ -739,6 +762,9 @@ if (uSkinId > 0.5) {
 
     // 3D Prandtl-Glauert Mach 1 Condensation / Vapor Cone (Mach 0.94–1.06)
     this.updateMachVaporCone(elapsed, transonicFactor, weather, lightningFlash);
+
+    // Pooled High-AoA / High-G LEX & Wingtip Vapor Condensation Cones/Streaks (zero PointLights, zero GC)
+    this.updateHighAoaVapor(elapsed, vaporIntensity, aoaDeg, weather, lightningFlash);
   }
 
   /**
@@ -1878,6 +1904,192 @@ if (uSkinId > 0.5) {
     this.vaporCone.coneMat.uniforms['uFactor'].value = factor;
     this.vaporCone.discMat.uniforms['uTime'].value = elapsed * 1.25;
     this.vaporCone.discMat.uniforms['uFactor'].value = Math.pow(factor, 1.15);
+  }
+
+  /**
+   * Builds pooled F/A-18E High-AoA / High-G Leading-Edge Extension (LEX) vortex sheets
+   * and wingtip condensation ribbons. Zero PointLights, zero per-frame allocations,
+   * strictly excluded from the 256px Water.js reflection pass.
+   */
+  private buildHighAoaVaporRig(): HighAoaVaporRig {
+    const group = new THREE.Group();
+    group.name = 'fa18-high-aoa-vapor';
+    group.visible = false;
+
+    const vert = /* glsl */ `
+      uniform float uTime;
+      uniform float uFactor;
+      varying vec2 vUv;
+      varying vec3 vNormalView;
+      varying vec3 vViewDir;
+
+      void main() {
+        vUv = uv;
+        vec3 pos = position;
+        float trail = 1.0 - uv.y;
+        // Subtle vortex corkscrew ripple toward trailing edge
+        float wave = sin(uv.y * 18.0 + uTime * 24.0 + uv.x * 6.28318) * 0.06 * trail * uFactor;
+        pos.xy += wave;
+        vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
+        vNormalView = normalize(normalMatrix * normal);
+        vViewDir = normalize(-mvPos.xyz);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `;
+
+    const frag = /* glsl */ `
+      uniform float uTime;
+      uniform float uFactor;
+      uniform vec3 uColor;
+      uniform float uDensity;
+      varying vec2 vUv;
+      varying vec3 vNormalView;
+      varying vec3 vViewDir;
+
+      float hash21(vec2 p) {
+        p = fract(p * vec2(127.1, 311.7));
+        p += dot(p, p + 34.5);
+        return fract(p.x * p.y);
+      }
+
+      float noise2(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+          mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+          u.y
+        );
+      }
+
+      void main() {
+        float ang = vUv.x * 6.2831853;
+        vec2 uv1 = vec2(cos(ang) * 1.6, vUv.y * 4.5 + uTime * 8.5);
+        vec2 uv2 = vec2(sin(ang) * 2.2, vUv.y * 7.5 + uTime * 12.2);
+        float wisp = noise2(uv1) * 0.6 + noise2(uv2) * 0.4;
+
+        float leadFade = smoothstep(1.0, 0.80, vUv.y);
+        float tailFade = smoothstep(0.0, 0.52, vUv.y);
+        float ndotv = abs(dot(normalize(vNormalView), normalize(vViewDir)));
+        float fresnelSoft = smoothstep(0.05, 0.55, ndotv);
+
+        float alpha = leadFade * tailFade * fresnelSoft * smoothstep(0.22, 0.85, wisp + 0.14) * uFactor * uDensity;
+        if (alpha < 0.006) discard;
+        gl_FragColor = vec4(uColor, clamp(alpha, 0.0, 0.58));
+      }
+    `;
+
+    const lexMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uTime: { value: 0 },
+        uFactor: { value: 0 },
+        uColor: { value: new THREE.Color(0xf2f7ff) },
+        uDensity: { value: 0.42 },
+      },
+      vertexShader: vert,
+      fragmentShader: frag,
+    });
+
+    const tipMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uTime: { value: 0 },
+        uFactor: { value: 0 },
+        uColor: { value: new THREE.Color(0xf4f9ff) },
+        uDensity: { value: 0.48 },
+      },
+      vertexShader: vert,
+      fragmentShader: frag,
+    });
+
+    // Translate open cylinders so apex (top cap) sits at local z = 0 and widens along +Z (aft)
+    const lexGeo = new THREE.CylinderGeometry(0.14, 1.38, 9.2, 16, 6, true);
+    lexGeo.rotateX(-Math.PI / 2);
+    lexGeo.translate(0, 0, 4.6);
+
+    const lexLeft = new THREE.Mesh(lexGeo, lexMat);
+    lexLeft.position.set(-1.48, 2.42, -3.2);
+    lexLeft.renderOrder = 14;
+    group.add(lexLeft);
+
+    const lexRight = new THREE.Mesh(lexGeo, lexMat);
+    lexRight.position.set(1.48, 2.42, -3.2);
+    lexRight.renderOrder = 14;
+    group.add(lexRight);
+
+    const tipGeo = new THREE.CylinderGeometry(0.045, 0.30, 11.5, 10, 5, true);
+    tipGeo.rotateX(-Math.PI / 2);
+    tipGeo.translate(0, 0, 5.75);
+
+    const tipLeft = new THREE.Mesh(tipGeo, tipMat);
+    tipLeft.position.set(-6.64, 2.18, 2.85);
+    tipLeft.renderOrder = 14;
+    group.add(tipLeft);
+
+    const tipRight = new THREE.Mesh(tipGeo, tipMat);
+    tipRight.position.set(6.64, 2.18, 2.85);
+    tipRight.renderOrder = 14;
+    group.add(tipRight);
+
+    return { group, lexMat, tipMat, lexLeft, lexRight, tipLeft, tipRight };
+  }
+
+  private updateHighAoaVapor(
+    elapsed: number,
+    vaporIntensity: number,
+    aoaDeg: number,
+    weather: WeatherPreset,
+    lightningFlash: number
+  ): void {
+    const active = vaporIntensity > 0.01;
+    this.highAoaVapor.group.visible = active;
+    if (!active) return;
+
+    const factor = THREE.MathUtils.clamp(vaporIntensity, 0, 1);
+    const tint = this.highAoaVapor.lexMat.uniforms['uColor'].value as THREE.Color;
+    if (weather === 'NOON') {
+      tint.setHex(0xf4f9ff);
+    } else if (weather === 'GOLDEN') {
+      tint.setHex(0xffe0c4);
+    } else if (weather === 'DAWN') {
+      tint.setHex(0xdec7c4);
+    } else if (weather === 'STORM') {
+      tint.setHex(0xb2c4da);
+    } else if (weather === 'NIGHT') {
+      tint.setHex(0x698db8);
+    } else {
+      tint.setHex(0x405875);
+    }
+    if (lightningFlash > 0.02) {
+      tint.lerp(LIGHTNING_VAPOR_TINT, Math.min(0.92, lightningFlash * 0.85));
+    }
+    (this.highAoaVapor.tipMat.uniforms['uColor'].value as THREE.Color).copy(tint);
+
+    this.highAoaVapor.lexMat.uniforms['uTime'].value = elapsed;
+    this.highAoaVapor.lexMat.uniforms['uFactor'].value = factor;
+    this.highAoaVapor.tipMat.uniforms['uTime'].value = elapsed * 1.18;
+    this.highAoaVapor.tipMat.uniforms['uFactor'].value = Math.min(1, factor * 1.05);
+
+    const lenScale = 0.65 + factor * 0.55;
+    const radScale = 0.78 + factor * 0.34;
+    const pitchTrail = THREE.MathUtils.clamp(-aoaDeg * 0.0085, -0.22, 0.08);
+
+    this.highAoaVapor.lexLeft.scale.set(radScale, radScale, lenScale);
+    this.highAoaVapor.lexRight.scale.set(radScale, radScale, lenScale);
+    this.highAoaVapor.lexLeft.rotation.set(pitchTrail, 0.07, 0);
+    this.highAoaVapor.lexRight.rotation.set(pitchTrail, -0.07, 0);
+
+    const tipLen = 0.62 + factor * 0.65;
+    this.highAoaVapor.tipLeft.scale.set(1, 1, tipLen);
+    this.highAoaVapor.tipRight.scale.set(1, 1, tipLen);
+    this.highAoaVapor.tipLeft.rotation.set(pitchTrail * 0.7, 0.015, 0);
+    this.highAoaVapor.tipRight.rotation.set(pitchTrail * 0.7, -0.015, 0);
   }
 
   private createSharedContactShadowMaterial(): THREE.MeshBasicMaterial {

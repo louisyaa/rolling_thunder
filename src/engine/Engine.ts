@@ -17,6 +17,7 @@ import { CAT1_START_Z, CAT1_X, Carrier } from '../scene/Carrier';
 import { DeckCrew } from '../scene/DeckCrew';
 import { HornetFleet } from '../scene/HornetModel';
 import { Ocean } from '../scene/Ocean';
+import { SettingsManager, type ControlMode } from '../settings/SettingsManager';
 import type {
   CameraMode,
   CareerSnapshot,
@@ -74,6 +75,8 @@ export class Engine {
   public readonly aimDirectionWorld = new THREE.Vector3(0, 0, -1);
   /** True when Cockpit [1] pilot head-look is turned > 14° off-boresight (JHMCS active) */
   public isOffBoresight = false;
+  /** Persistent Phase 6A SettingsManager shared across all subsystems & Overlay UI */
+  public readonly settings = new SettingsManager();
 
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene: THREE.Scene;
@@ -102,10 +105,13 @@ export class Engine {
   private launchingMission = false;
   private lastTimerTickSec = -1;
   private openControlsHandler: (() => void) | null = null;
+  private settingsModalOpen = false;
+  private prevControlMode: ControlMode = 'MOUSE_AIM';
 
   private readonly unsubRegistry: () => void;
   private readonly unsubStormAudio: () => void;
   private readonly unsubAudioCore: () => void;
+  private readonly unsubSettings: () => void;
   private readonly telemetryListeners = new Set<(snap: TelemetrySnapshot) => void>();
   private readonly clock = new THREE.Clock();
   private readonly resizeObserver: ResizeObserver | null = null;
@@ -182,6 +188,23 @@ export class Engine {
   private readonly tmpOrbitEuler = new THREE.Euler(0, 0, 0, 'YXZ');
   private readonly tmpOrbitQuat = new THREE.Quaternion();
   private readonly tmpOrbitYawQuat = new THREE.Quaternion();
+  // Hybrid Mouse-Aim Instructor + Free-Look state (zero per-frame heap allocations)
+  private readonly mouseAimDirWorld = new THREE.Vector3(0, 0, -1);
+  private mouseAimInitialized = false;
+  private hasMousePos = false;
+  private lastMouseX = 0;
+  private lastMouseY = 0;
+  private cursorViewportX = 0;
+  private cursorViewportY = 0;
+  private cursorInsideCanvas = false;
+  private isRmbFreeLook = false;
+  private isKeyFreeLook = false;
+  private freeLookKeyCode: string | null = null;
+  private readonly tmpAimCamRight = new THREE.Vector3();
+  private readonly tmpAimCamUp = new THREE.Vector3();
+  private readonly tmpAimQuat = new THREE.Quaternion();
+  private readonly tmpAimClampAxis = new THREE.Vector3();
+
   private readonly hudLookCtx: FreeLookHudContext = {
     offBoresightDeg: 0,
     isOffBoresight: false,
@@ -190,6 +213,9 @@ export class Engine {
     chaseFreeLookActive: false,
     weather: 'NOON',
     lightningFlash: 0,
+    mouseAimActive: false,
+    mouseAimDirWorld: this.mouseAimDirWorld,
+    freeLookHeld: false,
   };
 
   // AN/AAQ-28 LITENING II/III FLIR Targeting Pod state (reuses main camera — zero 2nd render pass!)
@@ -376,7 +402,7 @@ export class Engine {
         this.preCrashCameraMode = null;
         this.setCameraMode(restoreMode);
       },
-    });
+    }, this.settings);
     this.scene.add(this.flightPhysics.effectsGroup);
 
     // Phase 3 Air-to-Air Combat: Supersonic AI Bandits & GC-Pooled Weapons/VFX
@@ -580,13 +606,13 @@ export class Engine {
           this.tgpManualSlew = true;
         }
       },
-    });
+    }, this.settings);
     this.scene.add(this.weaponsSystem.group);
 
     this.cockpit = new Cockpit();
     this.scene.add(this.cockpit.group);
 
-    // Exclude heavy combat VFX, naval wake/fire VFX, allied wake/AB VFX, rain curtains, night starfield, overcast deck, 3D cockpit & deck steam from the 256px Water reflection pass
+    // Exclude heavy combat VFX, naval wake/fire VFX, allied wake/AB VFX, rain curtains, night starfield, overcast deck, 3D cockpit, deck steam & high-AoA vapor from the 256px Water reflection pass
     this.ocean.setReflectionExcludedObjects([
       this.weaponsSystem.group,
       this.enemyFleetManager.vfxGroup,
@@ -596,13 +622,18 @@ export class Engine {
       this.atmosphere.getOvercastDeckGroup(),
       this.cockpit.group,
       this.flightPhysics.effectsGroup,
+      this.hornetFleet.getHighAoaVaporGroup(),
     ]);
 
-    this.flightHud = new FlightHud(hudRoot, {
-      onToggleInvertPitch: () => this.toggleInvertPitch(),
-      onResetCat1: () => this.restartSortie(),
-      onOpenControls: () => this.openControlsModal(),
-    });
+    this.flightHud = new FlightHud(
+      hudRoot,
+      {
+        onToggleInvertPitch: () => this.toggleInvertPitch(),
+        onResetCat1: () => this.restartSortie(),
+        onOpenControls: () => this.openControlsModal(),
+      },
+      this.settings
+    );
     this.flightHud.resize(this.viewportW, this.viewportH);
     this.flightHud.setMenuHidden(true);
 
@@ -635,10 +666,32 @@ export class Engine {
     // Bind 360° mouse free-look, pointer-lock, double-click recenter & wheel throttle
     this.bindMouseControls();
 
-    // Subscribe to asset/audio updates to refresh HUD immediately
+    // Subscribe to asset/audio/settings updates to refresh HUD, audio buses & FOV live
     this.unsubRegistry = this.registry.subscribe(() => this.emitTelemetryNow());
     this.unsubStormAudio = this.stormAudio.subscribe(() => this.emitTelemetryNow());
     this.unsubAudioCore = this.audioCore.subscribe(() => this.emitTelemetryNow());
+    this.prevControlMode = this.settings.getSnapshot().controlMode;
+    this.unsubSettings = this.settings.subscribe((s) => {
+      this.audioCore.setBusVolume('master', s.volMaster);
+      this.audioCore.setBusVolume('engine', s.volEngine);
+      this.audioCore.setBusVolume('combat', s.volCombat);
+      this.audioCore.setBusVolume('avionics', s.volAvionics);
+      this.audioCore.setBusVolume('ui', s.volUi);
+      if (s.controlMode !== this.prevControlMode) {
+        this.prevControlMode = s.controlMode;
+        this.mouseAimInitialized = false;
+        this.hasMousePos = false;
+      }
+      if (!this.menuOpen && !this.playerDestroyed) {
+        if (this.cameraMode === 'COCKPIT') {
+          this.camera.fov = s.fovDeg;
+          this.camera.updateProjectionMatrix();
+        } else if (this.cameraMode === 'CHASE') {
+          this.camera.fov = Math.max(48, s.fovDeg - 8);
+          this.camera.updateProjectionMatrix();
+        }
+      }
+    });
 
     window.addEventListener('resize', this.handleResize);
     if (typeof ResizeObserver !== 'undefined' && canvas.parentElement) {
@@ -735,6 +788,12 @@ export class Engine {
 
   public openMainMenu(): void {
     this.menuOpen = true;
+    this.isRmbFreeLook = false;
+    this.isKeyFreeLook = false;
+    this.freeLookKeyCode = null;
+    this.hasMousePos = false;
+    this.mouseAimInitialized = false;
+    this.weaponsSystem.setMouseTrigger(false);
     this.exitPointerLockSafe();
     this.flightPhysics.setInputEnabled(false);
     this.weaponsSystem.setInputEnabled(false);
@@ -756,6 +815,13 @@ export class Engine {
   public resumeFromMainMenu(): void {
     if (!this.sessionStarted || this.playerDestroyed) return;
     this.menuOpen = false;
+    this.settingsModalOpen = false;
+    this.isRmbFreeLook = false;
+    this.isKeyFreeLook = false;
+    this.freeLookKeyCode = null;
+    this.hasMousePos = false;
+    this.mouseAimInitialized = false;
+    this.weaponsSystem.setMouseTrigger(false);
     this.deckCrew.group.visible = true;
     this.weaponsSystem.group.visible = true;
     this.flightPhysics.effectsGroup.visible = true;
@@ -789,6 +855,13 @@ export class Engine {
 
     this.sessionStarted = true;
     this.menuOpen = false;
+    this.settingsModalOpen = false;
+    this.isRmbFreeLook = false;
+    this.isKeyFreeLook = false;
+    this.freeLookKeyCode = null;
+    this.hasMousePos = false;
+    this.mouseAimInitialized = false;
+    this.weaponsSystem.setMouseTrigger(false);
     this.deckCrew.group.visible = true;
     this.weaponsSystem.group.visible = true;
     this.flightPhysics.effectsGroup.visible = true;
@@ -820,6 +893,13 @@ export class Engine {
     }
     this.canvasElement.classList.remove('is-destroyed-fx', 'is-impact-flash');
     this.menuOpen = false;
+    this.settingsModalOpen = false;
+    this.isRmbFreeLook = false;
+    this.isKeyFreeLook = false;
+    this.freeLookKeyCode = null;
+    this.hasMousePos = false;
+    this.mouseAimInitialized = false;
+    this.weaponsSystem.setMouseTrigger(false);
     this.deckCrew.group.visible = true;
     this.weaponsSystem.group.visible = true;
     this.flightPhysics.effectsGroup.visible = true;
@@ -875,6 +955,32 @@ export class Engine {
 
   public openControlsModal(): void {
     this.openControlsHandler?.();
+  }
+
+  public setSettingsModalOpen(open: boolean): void {
+    this.settingsModalOpen = open;
+    this.isDraggingLook = false;
+    this.dragExceededThreshold = false;
+    this.isRmbFreeLook = false;
+    this.isKeyFreeLook = false;
+    this.freeLookKeyCode = null;
+    this.hasMousePos = false;
+    this.weaponsSystem.setMouseTrigger(false);
+    if (open) {
+      this.exitPointerLockSafe();
+      this.flightPhysics.setInputEnabled(false);
+      this.weaponsSystem.setInputEnabled(false);
+    } else {
+      this.mouseAimInitialized = false;
+      if (
+        !this.menuOpen &&
+        !this.playerDestroyed &&
+        this.missionManager.getSnapshot().status !== 'FAILED'
+      ) {
+        this.flightPhysics.setInputEnabled(true);
+        this.weaponsSystem.setInputEnabled(true);
+      }
+    }
   }
 
   public getCareerSnapshot(): CareerSnapshot {
@@ -968,6 +1074,13 @@ export class Engine {
 
     this.sessionStarted = true;
     this.menuOpen = false;
+    this.settingsModalOpen = false;
+    this.isRmbFreeLook = false;
+    this.isKeyFreeLook = false;
+    this.freeLookKeyCode = null;
+    this.hasMousePos = false;
+    this.mouseAimInitialized = false;
+    this.weaponsSystem.setMouseTrigger(false);
     this.weaponsSystem.group.visible = true;
     this.flightPhysics.effectsGroup.visible = true;
     this.flightPhysics.setInputEnabled(true);
@@ -1163,14 +1276,18 @@ export class Engine {
     if (mode === 'COCKPIT') {
       this.controls.enabled = false;
       this.camera.near = 0.08;
-      this.camera.fov = 64;
+      this.camera.fov = this.settings.getSnapshot().fovDeg;
       this.camera.updateProjectionMatrix();
+      this.mouseAimInitialized = false;
+      this.hasMousePos = false;
     } else if (mode === 'CHASE') {
       this.controls.enabled = false;
       this.camera.near = 0.5;
-      this.camera.fov = 54;
+      this.camera.fov = Math.max(48, this.settings.getSnapshot().fovDeg - 8);
       this.camera.updateProjectionMatrix();
       this.chaseInitialized = false;
+      this.mouseAimInitialized = false;
+      this.hasMousePos = false;
     } else if (mode === 'ORBIT') {
       this.controls.enabled = true;
       this.controls.enableRotate = true;
@@ -1416,6 +1533,7 @@ export class Engine {
     this.unsubRegistry();
     this.unsubStormAudio();
     this.unsubAudioCore();
+    this.unsubSettings();
     this.stormAudio.dispose();
     this.jetAudio.dispose();
     this.audioCore.dispose();
@@ -1435,9 +1553,13 @@ export class Engine {
 
   private bindMouseControls(): void {
     this.canvasElement.addEventListener('pointerdown', this.handleCanvasPointerDown);
+    this.canvasElement.addEventListener('pointerleave', this.handleCanvasPointerLeave);
     window.addEventListener('pointermove', this.handleWindowPointerMove);
     window.addEventListener('pointerup', this.handleWindowPointerUp);
     window.addEventListener('pointercancel', this.handleWindowPointerUp);
+    window.addEventListener('keydown', this.handleFreeLookKeyDown);
+    window.addEventListener('keyup', this.handleFreeLookKeyUp);
+    window.addEventListener('blur', this.handleWindowBlur);
     this.canvasElement.addEventListener('dblclick', this.handleCanvasDblClick);
     this.canvasElement.addEventListener('contextmenu', this.handleCanvasContextMenu);
     this.canvasElement.addEventListener('wheel', this.handleCanvasWheel, { passive: false });
@@ -1446,17 +1568,64 @@ export class Engine {
 
   private unbindMouseControls(): void {
     this.canvasElement.removeEventListener('pointerdown', this.handleCanvasPointerDown);
+    this.canvasElement.removeEventListener('pointerleave', this.handleCanvasPointerLeave);
     window.removeEventListener('pointermove', this.handleWindowPointerMove);
     window.removeEventListener('pointerup', this.handleWindowPointerUp);
     window.removeEventListener('pointercancel', this.handleWindowPointerUp);
+    window.removeEventListener('keydown', this.handleFreeLookKeyDown);
+    window.removeEventListener('keyup', this.handleFreeLookKeyUp);
+    window.removeEventListener('blur', this.handleWindowBlur);
     this.canvasElement.removeEventListener('dblclick', this.handleCanvasDblClick);
     this.canvasElement.removeEventListener('contextmenu', this.handleCanvasContextMenu);
     this.canvasElement.removeEventListener('wheel', this.handleCanvasWheel);
     document.removeEventListener('pointerlockchange', this.handlePointerLockChange);
   }
 
+  private handleFreeLookKeyDown = (event: KeyboardEvent): void => {
+    if (this.menuOpen || this.settingsModalOpen || this.playerDestroyed) return;
+    const target = event.target as HTMLElement | null;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+      return;
+    }
+    if (this.settings.matchesEvent('freeLook', event)) {
+      this.isKeyFreeLook = true;
+      this.freeLookKeyCode = event.code;
+      this.weaponsSystem.setMouseTrigger(false);
+    }
+  };
+
+  private handleFreeLookKeyUp = (event: KeyboardEvent): void => {
+    if (
+      this.isKeyFreeLook &&
+      (event.code === this.freeLookKeyCode || this.settings.matchesEvent('freeLook', event))
+    ) {
+      this.isKeyFreeLook = false;
+      this.freeLookKeyCode = null;
+      if (this.settings.getSnapshot().controlMode === 'MOUSE_AIM') {
+        this.recenterFreeLook(false);
+      }
+    }
+  };
+
+  private handleWindowBlur = (): void => {
+    this.isDraggingLook = false;
+    this.dragExceededThreshold = false;
+    this.isRmbFreeLook = false;
+    this.isKeyFreeLook = false;
+    this.freeLookKeyCode = null;
+    this.hasMousePos = false;
+    this.cursorInsideCanvas = false;
+    this.weaponsSystem.setMouseTrigger(false);
+  };
+
+  private handleCanvasPointerLeave = (): void => {
+    this.cursorInsideCanvas = false;
+    this.hasMousePos = false;
+  };
+
   private applyLookDelta(dx: number, dy: number): void {
-    const sens = 0.0042;
+    const sensScale = this.settings.getSnapshot().mouseSensitivity;
+    const sens = 0.0042 * sensScale;
     this.lookYawTarget += dx * sens;
 
     if (this.cameraMode === 'COCKPIT') {
@@ -1486,7 +1655,7 @@ export class Engine {
         return; // Keep POINT TRACK rock-steady until unlocked via [T]
       }
       const scale = TGP_ZOOM_LEVELS[this.tgpZoomIndex].slewScale;
-      const tgpSens = 0.0036 * scale;
+      const tgpSens = 0.0036 * scale * sensScale;
       this.tgpManualSlew = true;
       this.tgpYawWorld += dx * tgpSens;
       this.tgpPitchWorld = THREE.MathUtils.clamp(
@@ -1497,7 +1666,37 @@ export class Engine {
     }
   }
 
+  private applyMouseAimDelta(dx: number, dy: number): void {
+    const s = this.settings.getSnapshot();
+    const sens = 0.0024 * s.mouseSensitivity;
+    this.tmpAimCamRight.setFromMatrixColumn(this.camera.matrixWorld, 0).normalize();
+    this.tmpAimCamUp.setFromMatrixColumn(this.camera.matrixWorld, 1).normalize();
+
+    this.tmpAimQuat.setFromAxisAngle(this.tmpAimCamUp, -dx * sens);
+    this.mouseAimDirWorld.applyQuaternion(this.tmpAimQuat);
+
+    const pitchSign = s.invertPitch ? -1 : 1;
+    this.tmpAimQuat.setFromAxisAngle(this.tmpAimCamRight, -dy * sens * pitchSign);
+    this.mouseAimDirWorld.applyQuaternion(this.tmpAimQuat).normalize();
+
+    // Clamp aiming cursor within 52° cone of aircraft nose
+    this.flightPhysics.getForwardVector(this.tmpFwd);
+    const maxAngle = 52 * DEG_TO_RAD;
+    const dot = THREE.MathUtils.clamp(this.tmpFwd.dot(this.mouseAimDirWorld), -1, 1);
+    if (dot < Math.cos(maxAngle)) {
+      this.tmpAimClampAxis.crossVectors(this.tmpFwd, this.mouseAimDirWorld);
+      if (this.tmpAimClampAxis.lengthSq() > 1e-6) {
+        this.tmpAimClampAxis.normalize();
+        this.tmpAimQuat.setFromAxisAngle(this.tmpAimClampAxis, maxAngle);
+        this.mouseAimDirWorld.copy(this.tmpFwd).applyQuaternion(this.tmpAimQuat).normalize();
+      }
+    }
+  }
+
   private handleCanvasPointerDown = (event: PointerEvent): void => {
+    if (this.menuOpen || this.settingsModalOpen || this.playerDestroyed) {
+      return;
+    }
     if (
       this.cameraMode !== 'COCKPIT' &&
       this.cameraMode !== 'CHASE' &&
@@ -1513,6 +1712,23 @@ export class Engine {
       return;
     }
 
+    const isMouseAimMode =
+      this.settings.getSnapshot().controlMode === 'MOUSE_AIM' &&
+      (this.cameraMode === 'COCKPIT' || this.cameraMode === 'CHASE');
+    if (isMouseAimMode) {
+      if (event.button === 2) {
+        this.isRmbFreeLook = true;
+        this.dragLastX = event.clientX;
+        this.dragLastY = event.clientY;
+        this.weaponsSystem.setMouseTrigger(false);
+        return;
+      }
+      if (event.button === 0 && !this.isRmbFreeLook && !this.isKeyFreeLook) {
+        this.weaponsSystem.setMouseTrigger(true);
+        return;
+      }
+    }
+
     // Left (0) or Right (2) mouse button starts click-and-drag free-look / TGP slew
     if (event.button === 0 || event.button === 2) {
       this.isDraggingLook = true;
@@ -1525,6 +1741,9 @@ export class Engine {
   };
 
   private handleWindowPointerMove = (event: PointerEvent): void => {
+    if (this.menuOpen || this.settingsModalOpen || this.playerDestroyed) {
+      return;
+    }
     if (
       this.cameraMode !== 'COCKPIT' &&
       this.cameraMode !== 'CHASE' &&
@@ -1533,8 +1752,60 @@ export class Engine {
       return;
     }
 
-    if (this.isPointerLocked && document.pointerLockElement === this.canvasElement) {
+    this.cursorInsideCanvas = event.target === this.canvasElement;
+    this.cursorViewportX = event.clientX;
+    this.cursorViewportY = event.clientY;
+
+    const locked = this.isPointerLocked && document.pointerLockElement === this.canvasElement;
+    const isMouseAimMode =
+      this.settings.getSnapshot().controlMode === 'MOUSE_AIM' &&
+      (this.cameraMode === 'COCKPIT' || this.cameraMode === 'CHASE');
+
+    if (isMouseAimMode) {
+      let dx = 0;
+      let dy = 0;
+      if (locked) {
+        dx = event.movementX;
+        dy = event.movementY;
+      } else if (this.hasMousePos) {
+        dx = THREE.MathUtils.clamp(event.clientX - this.lastMouseX, -65, 65);
+        dy = THREE.MathUtils.clamp(event.clientY - this.lastMouseY, -65, 65);
+        this.lastMouseX = event.clientX;
+        this.lastMouseY = event.clientY;
+      } else {
+        this.lastMouseX = event.clientX;
+        this.lastMouseY = event.clientY;
+        this.hasMousePos = true;
+        return;
+      }
+
+      if (this.isRmbFreeLook || this.isKeyFreeLook) {
+        this.applyLookDelta(dx, dy);
+      } else if (this.mouseAimInitialized) {
+        this.applyMouseAimDelta(dx, dy);
+      } else if (locked) {
+        this.applyLookDelta(dx, dy);
+      }
+      return;
+    }
+
+    if (locked) {
       this.applyLookDelta(event.movementX, event.movementY);
+      return;
+    }
+
+    if (this.isKeyFreeLook && (this.cameraMode === 'COCKPIT' || this.cameraMode === 'CHASE')) {
+      if (this.hasMousePos) {
+        const dx = THREE.MathUtils.clamp(event.clientX - this.lastMouseX, -65, 65);
+        const dy = THREE.MathUtils.clamp(event.clientY - this.lastMouseY, -65, 65);
+        this.lastMouseX = event.clientX;
+        this.lastMouseY = event.clientY;
+        this.applyLookDelta(dx, dy);
+      } else {
+        this.lastMouseX = event.clientX;
+        this.lastMouseY = event.clientY;
+        this.hasMousePos = true;
+      }
       return;
     }
 
@@ -1558,7 +1829,16 @@ export class Engine {
     this.applyLookDelta(dx, dy);
   };
 
-  private handleWindowPointerUp = (): void => {
+  private handleWindowPointerUp = (event: PointerEvent): void => {
+    if (event.button === 0 || event.type === 'pointercancel') {
+      this.weaponsSystem.setMouseTrigger(false);
+    }
+    if (this.isRmbFreeLook && (event.button === 2 || event.type === 'pointercancel')) {
+      this.isRmbFreeLook = false;
+      if (this.settings.getSnapshot().controlMode === 'MOUSE_AIM') {
+        this.recenterFreeLook(false);
+      }
+    }
     this.isDraggingLook = false;
     this.dragExceededThreshold = false;
   };
@@ -1697,8 +1977,9 @@ export class Engine {
 
     if (this.cameraMode === 'COCKPIT') {
       // Locked into pilot seat with ±165° / -35°..+85° head free-look, rumble & G-pushback
+      const baseFov = this.settings.getSnapshot().fovDeg;
       const targetFov =
-        64 +
+        baseFov +
         (flight.afterburner ? 3.5 : 0) +
         (flight.phase === 'CAT_LAUNCH' ? flight.catProgress * 5.0 : 0);
       if (Math.abs(this.camera.fov - targetFov) > 0.04) {
@@ -1712,7 +1993,10 @@ export class Engine {
         this.flightPhysics.getCameraShakeIntensity(),
         this.elapsed,
         this.lookYaw,
-        this.lookPitch
+        this.lookPitch,
+        this.flightPhysics.getCameraHeadOffsetX(),
+        this.flightPhysics.getCameraHeadOffsetY(),
+        this.flightPhysics.getCameraHeadRollRad()
       );
       this.camera.updateMatrixWorld(true);
       return;
@@ -1793,8 +2077,9 @@ export class Engine {
       this.camera.up.set(0, 1, 0).lerp(this.tmpUp, 0.35 * (1 - orbitBlend)).normalize();
       this.camera.lookAt(this.chaseLookAt);
 
+      const baseChaseFov = Math.max(48, this.settings.getSnapshot().fovDeg - 8);
       const targetFov =
-        54 +
+        baseChaseFov +
         (flight.afterburner ? 8.5 : 0) +
         (flight.phase === 'CAT_LAUNCH' ? flight.catProgress * 6.5 : 0);
       if (Math.abs(this.camera.fov - targetFov) > 0.05) {
@@ -2087,7 +2372,46 @@ export class Engine {
         return;
       }
 
-      // 2. Step F/A-18E flight dynamics, catapult stroke, hydraulic gear, deck collision & arresting wires
+      // 2. Hybrid Mouse-Aim FBW context & non-locked trackpad edge-turn nudge
+      const activeSettings = this.settings.getSnapshot();
+      const preFlight = this.flightPhysics.getSnapshot();
+      const freeLookHeld = this.isRmbFreeLook || this.isKeyFreeLook;
+      const canMouseAim =
+        activeSettings.controlMode === 'MOUSE_AIM' &&
+        (this.cameraMode === 'COCKPIT' || this.cameraMode === 'CHASE') &&
+        !this.menuOpen &&
+        !this.settingsModalOpen &&
+        !this.playerDestroyed &&
+        !freeLookHeld &&
+        preFlight.phase === 'AIRBORNE' &&
+        !preFlight.onDeck &&
+        !preFlight.aclsEngaged;
+      if (!canMouseAim || !this.mouseAimInitialized || this.flightPhysics.isManualStickOverride()) {
+        this.flightPhysics.getForwardVector(this.mouseAimDirWorld);
+        this.mouseAimInitialized = canMouseAim;
+      } else if (this.hasMousePos && this.cursorInsideCanvas && !this.isPointerLocked) {
+        const edgeX = 42;
+        const edgeY = 36;
+        let edgeDx = 0;
+        let edgeDy = 0;
+        if (this.cursorViewportX < edgeX) {
+          edgeDx = -((edgeX - this.cursorViewportX) / edgeX);
+        } else if (this.cursorViewportX > this.viewportW - edgeX) {
+          edgeDx = (this.cursorViewportX - (this.viewportW - edgeX)) / edgeX;
+        }
+        if (this.cursorViewportY < edgeY) {
+          edgeDy = -((edgeY - this.cursorViewportY) / edgeY);
+        } else if (this.cursorViewportY > this.viewportH - edgeY) {
+          edgeDy = (this.cursorViewportY - (this.viewportH - edgeY)) / edgeY;
+        }
+        if (edgeDx !== 0 || edgeDy !== 0) {
+          const nudgeScale = 340 * simDelta;
+          this.applyMouseAimDelta(edgeDx * nudgeScale, edgeDy * nudgeScale);
+        }
+      }
+      this.flightPhysics.setMouseAimContext(canMouseAim, this.mouseAimDirWorld);
+
+      // 2b. Step F/A-18E flight dynamics, catapult stroke, hydraulic gear, deck collision & arresting wires
       this.flightPhysics.update(simDelta, this.carrierMotionGroup);
       this.syncPlayerTransform();
       const flight = this.flightPhysics.getSnapshot();
@@ -2110,7 +2434,7 @@ export class Engine {
       this.atmosphere.update(simDelta, this.elapsed, this.camera.position, this.flightPhysics.velocity);
       const lightningFlash = this.atmosphere.getLightningFlashEnergy();
 
-      // 6. Infinite Ocean (20km x 20km recentered on player XZ) + Player Hornet effects (AB, gear, lights, Mach cone)
+      // 6. Infinite Ocean (20km x 20km recentered on player XZ) + Player Hornet effects (AB, gear, lights, Mach cone, LEX vapor)
       this.ocean.recenter(this.flightPhysics.position.x, this.flightPhysics.position.z);
       this.ocean.update(simDelta, this.elapsed, this.atmosphere.getSunDirection(), lightningFlash);
       this.hornetFleet.updatePlayerEffects(
@@ -2123,7 +2447,9 @@ export class Engine {
         this.flightPhysics.getDeckClearanceMeters(),
         flight.transonicFactor,
         weather,
-        lightningFlash
+        lightningFlash,
+        flight.vaporIntensity,
+        flight.aoaDeg
       );
 
       // 7. Compute aiming-ready world ray & off-boresight angle for JHMCS / AIM-9X
@@ -2311,7 +2637,13 @@ export class Engine {
         this.prevTowerAheadOfMachCone = false;
       }
 
-      this.jetAudio.update(delta, flight, this.cameraMode, camDistToJet, aheadOfMachCone);
+      const gScale =
+        activeSettings.gEffects === 'OFF'
+          ? 0.0
+          : activeSettings.gEffects === 'REDUCED'
+            ? 0.45
+            : 1.0;
+      this.jetAudio.update(delta, flight, this.cameraMode, camDistToJet, aheadOfMachCone, gScale);
       this.jetAudio.updateCombatAudio(delta, combat, flight, this.cameraMode);
 
       // 9. Direct Three.js render pass — zero post-processing or bloom blowouts
@@ -2336,6 +2668,8 @@ export class Engine {
         this.cameraMode === 'CHASE' && Math.hypot(this.lookYaw, this.lookPitch) > 0.08;
       this.hudLookCtx.weather = weather;
       this.hudLookCtx.lightningFlash = lightningFlash;
+      this.hudLookCtx.mouseAimActive = flight.mouseAimActive && !freeLookHeld;
+      this.hudLookCtx.freeLookHeld = freeLookHeld;
 
       let activeTgpHud: TgpHudState | undefined;
       if (this.cameraMode === 'TGP') {

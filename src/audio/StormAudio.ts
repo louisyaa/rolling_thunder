@@ -189,7 +189,7 @@ export class StormAudio {
       // Strictly initialize all GainNodes at 0.0 BEFORE connecting to destination bus
       const bus = ctx.createGain();
       bus.gain.value = 0.0;
-      bus.connect(masterBus);
+      bus.connect(this.audioCore.getEngineBus() ?? masterBus);
 
       const rain = ctx.createGain();
       rain.gain.value = 0.0;

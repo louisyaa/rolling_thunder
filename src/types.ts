@@ -87,6 +87,13 @@ export interface FlightStateSnapshot {
   deckServiceActive: boolean;
   deckServiceTimer: number;
   deckServiceDuration: number;
+  buffetIntensity: number;
+  vaporIntensity: number;
+  gTunnelFactor: number;
+  spooledThrust: number;
+  mouseAimActive: boolean;
+  mouseAimOverride: boolean;
+  abIgnitionKick: number;
 }
 
 export type TrainingStartMode = 'CAT1' | 'AIRBORNE';
@@ -498,4 +505,5 @@ export interface TelemetrySnapshot {
 export const STORAGE_KEYS = {
   FLIP_JET: 'rolling_thunder_flip_jet_v2',
   CAREER: 'rolling_thunder_career_v1',
+  SETTINGS: 'rolling_thunder_settings_v1',
 } as const;

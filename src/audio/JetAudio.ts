@@ -36,7 +36,21 @@ export class JetAudio {
   private readonly unsubRunning: () => void;
 
   private busGain: GainNode | null = null;
+  private combatBusGain: GainNode | null = null;
+  private avionicsBusGain: GainNode | null = null;
   private canopyFilter: BiquadFilterNode | null = null;
+
+  // Phase 6A high-AoA airflow/buffet rumble & subtle pilot anti-G straining breath
+  private buffetSource: AudioBufferSourceNode | null = null;
+  private buffetFilter: BiquadFilterNode | null = null;
+  private buffetLfo: OscillatorNode | null = null;
+  private buffetLfoGain: GainNode | null = null;
+  private buffetGain: GainNode | null = null;
+
+  private gBreathSource: AudioBufferSourceNode | null = null;
+  private gBreathFilter: BiquadFilterNode | null = null;
+  private gBreathGain: GainNode | null = null;
+  private gBreathPhase = 0;
 
   // Continuous external engine synthesis nodes
   private turbineOsc1: OscillatorNode | null = null;
@@ -138,6 +152,7 @@ export class JetAudio {
     this.prevHarpoonLocked = false;
     this.aim120PulseTimer = 0;
     this.harpoonPulseTimer = 0;
+    this.gBreathPhase = 0;
     this.silenceCombatTones();
 
     const ctx = this.audioCore.getContext();
@@ -146,6 +161,8 @@ export class JetAudio {
       safeSetTarget(this.abGain?.gain, 0.0, now, 0.04);
       safeSetTarget(this.abLfoGain?.gain, 0.0, now, 0.04);
       safeSetTarget(this.ciwsGain?.gain, 0.0, now, 0.02);
+      safeSetTarget(this.buffetGain?.gain, 0.0, now, 0.04);
+      safeSetTarget(this.gBreathGain?.gain, 0.0, now, 0.04);
     }
   }
 
@@ -174,7 +191,8 @@ export class JetAudio {
     flight: FlightStateSnapshot,
     cameraMode: CameraMode,
     cameraDistanceToJetM: number,
-    aheadOfMachCone = false
+    aheadOfMachCone = false,
+    gEffectsScale = 1.0
   ): void {
     if (this.disposed || !this.graphBuilt || !this.busGain) {
       return;
@@ -257,10 +275,11 @@ export class JetAudio {
 
     const abActive = isAlive && flight.afterburner && throttle >= 0.85;
     const abFrac = abActive ? Math.max(0.25, (throttle - 0.85) / 0.15) : 0;
-    const abVol = safeGain(abActive ? (0.28 + abFrac * 0.34) * distAtten : 0);
-    const abCutoff = safeFreq(110 + abFrac * 145, ctx);
-    const abLfoHz = Math.max(4, Math.min(60, 22 + abFrac * 14));
-    const abLfoDepth = abActive ? 48 : 0;
+    const abKick = Math.max(0, Math.min(1, safeFinite(flight.abIgnitionKick, 0)));
+    const abVol = safeGain(abActive ? (0.28 + abFrac * 0.34 + abKick * 0.24) * distAtten : 0);
+    const abCutoff = safeFreq(110 + abFrac * 145 + abKick * 120, ctx);
+    const abLfoHz = Math.max(4, Math.min(60, 22 + abFrac * 14 + abKick * 8));
+    const abLfoDepth = abActive ? 48 + abKick * 34 : 0;
 
     const inCockpit = (cameraMode === 'COCKPIT' || cameraMode === 'TGP') && isAlive;
     const humVol = safeGain(
@@ -269,6 +288,40 @@ export class JetAudio {
     const humHz1 = safeFreq(74 + rpm * 22, ctx);
     const humHz2 = safeFreq(112 + rpm * 34, ctx);
     const humFilterHz = safeFreq(isSupersonic ? 135 : 175, ctx);
+
+    // High-AoA / high-G aerodynamic buffet rumble + subtle high-speed airflow rush
+    const buffetRaw =
+      isAlive && flight.phase === 'AIRBORNE' && !flight.onDeck
+        ? Math.max(0, Math.min(1, safeFinite(flight.buffetIntensity, 0)))
+        : 0;
+    const windBase =
+      inCockpit && flight.phase === 'AIRBORNE' && !flight.onDeck
+        ? Math.max(0, Math.min(0.045, ((airspeedKts - 300) / 360) * 0.045))
+        : 0;
+    const buffetViewScale = inCockpit ? 0.26 : cameraMode === 'CHASE' ? 0.14 : 0.04 * distAtten;
+    const buffetVol = safeGain(buffetRaw * buffetViewScale + windBase, 0.38);
+    const buffetFreq = safeFreq(78 + buffetRaw * 76 + (windBase > 0 ? ktsNorm * 42 : 0), ctx);
+    const buffetLfoHz = 11 + buffetRaw * 7;
+    const buffetLfoDepth = buffetRaw * 32;
+
+    // Subtle pilot anti-G straining / breath cue when sustained >6.5G tunnel builds
+    const gTunnel =
+      isAlive && flight.phase === 'AIRBORNE' && !flight.onDeck
+        ? Math.max(0, Math.min(1, safeFinite(flight.gTunnelFactor, 0)))
+        : 0;
+    const gScale = Math.max(0, Math.min(1, safeFinite(gEffectsScale, 1.0)));
+    let gBreathVol = 0;
+    if (
+      gTunnel > 0.12 &&
+      gScale > 0.05 &&
+      (cameraMode === 'COCKPIT' || cameraMode === 'CHASE')
+    ) {
+      this.gBreathPhase = (this.gBreathPhase + dt * 0.55) % 1.0;
+      const cadence = 0.25 + 0.75 * Math.pow(Math.sin(this.gBreathPhase * Math.PI), 2);
+      gBreathVol = safeGain((0.018 + gTunnel * 0.072) * cadence * gScale, 0.14);
+    } else {
+      this.gBreathPhase = 0;
+    }
 
     // On first valid telemetry frame (while busGain is still 0.0!), snap parameters directly
     // to true carrier-deck IDLE state so there is zero frequency sweep or blast on fade-in!
@@ -293,6 +346,12 @@ export class JetAudio {
       safeSetValue(this.cockpitHumOsc2?.frequency, humHz2, now);
       safeSetValue(this.cockpitHumFilter?.frequency, humFilterHz, now);
       safeSetValue(this.cockpitHumGain?.gain, humVol, now);
+
+      safeSetValue(this.buffetFilter?.frequency, buffetFreq, now);
+      safeSetValue(this.buffetLfo?.frequency, buffetLfoHz, now);
+      safeSetValue(this.buffetLfoGain?.gain, buffetLfoDepth, now);
+      safeSetValue(this.buffetGain?.gain, buffetVol, now);
+      safeSetValue(this.gBreathGain?.gain, gBreathVol, now);
     } else {
       safeSetTarget(this.canopyFilter?.frequency, safeFreq(canopyCutoff, ctx), now, gainTau);
 
@@ -317,6 +376,13 @@ export class JetAudio {
       safeSetTarget(this.cockpitHumOsc2?.frequency, humHz2, now, 0.1);
       safeSetTarget(this.cockpitHumFilter?.frequency, humFilterHz, now, 0.08);
       safeSetTarget(this.cockpitHumGain?.gain, humVol, now, 0.07);
+
+      // 5. High-AoA Airflow / Buffet Rumble + Anti-G Breath Cue
+      safeSetTarget(this.buffetFilter?.frequency, buffetFreq, now, 0.055);
+      safeSetTarget(this.buffetLfo?.frequency, buffetLfoHz, now, 0.08);
+      safeSetTarget(this.buffetLfoGain?.gain, buffetLfoDepth, now, 0.06);
+      safeSetTarget(this.buffetGain?.gain, buffetVol, now, 0.06);
+      safeSetTarget(this.gBreathGain?.gain, gBreathVol, now, 0.08);
     }
 
     // Smoothly fade JetAudio bus in (~0.16s) ONLY after valid telemetry calibrated the graph!
@@ -775,7 +841,7 @@ export class JetAudio {
     if (
       this.disposed ||
       !this.graphBuilt ||
-      !this.busGain ||
+      !this.combatBusGain ||
       !ctx ||
       ctx.state !== 'running' ||
       this.audioCore.isMuted() ||
@@ -784,7 +850,7 @@ export class JetAudio {
       return;
     }
     const now = safeTime(ctx);
-    const dest = this.busGain;
+    const dest = this.combatBusGain;
 
     const src = ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
@@ -957,7 +1023,7 @@ export class JetAudio {
 
   private playLockTone(f1: number, f2: number, dur: number, peakGain: number): void {
     const ctx = this.audioCore.getContext();
-    if (!ctx || ctx.state !== 'running' || !this.busGain) return;
+    if (!ctx || ctx.state !== 'running' || !this.avionicsBusGain) return;
     const now = safeTime(ctx);
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
@@ -979,7 +1045,7 @@ export class JetAudio {
 
     osc.connect(bp);
     bp.connect(gain);
-    gain.connect(this.busGain);
+    gain.connect(this.avionicsBusGain);
     osc.onended = () => {
       try {
         osc.disconnect();
@@ -1001,7 +1067,7 @@ export class JetAudio {
     if (
       this.disposed ||
       !this.graphBuilt ||
-      !this.busGain ||
+      !this.combatBusGain ||
       !ctx ||
       ctx.state !== 'running' ||
       this.audioCore.isMuted() ||
@@ -1014,7 +1080,7 @@ export class JetAudio {
     this.lastMissileLaunchMs = nowMs;
 
     const now = safeTime(ctx);
-    const dest = this.busGain;
+    const dest = this.combatBusGain;
     const isAmraam = kind === 'AIM-120';
     const isHarpoon = kind === 'HARPOON';
 
@@ -1092,7 +1158,7 @@ export class JetAudio {
     if (
       this.disposed ||
       !this.graphBuilt ||
-      !this.busGain ||
+      !this.combatBusGain ||
       !ctx ||
       ctx.state !== 'running' ||
       this.audioCore.isMuted() ||
@@ -1105,7 +1171,7 @@ export class JetAudio {
     this.lastZuniLaunchMs = nowMs;
 
     const now = safeTime(ctx);
-    const dest = this.busGain;
+    const dest = this.combatBusGain;
 
     // 1. Crisp ignition punch
     const thump = ctx.createOscillator();
@@ -1171,7 +1237,7 @@ export class JetAudio {
     if (
       this.disposed ||
       !this.graphBuilt ||
-      !this.busGain ||
+      !this.combatBusGain ||
       !ctx ||
       ctx.state !== 'running' ||
       this.audioCore.isMuted() ||
@@ -1184,7 +1250,7 @@ export class JetAudio {
     this.lastBombDropMs = nowMs;
 
     const now = safeTime(ctx);
-    const dest = this.busGain;
+    const dest = this.combatBusGain;
 
     // 1. Heavy BRU-32 ejector-rack clunk (165 -> 36 Hz)
     const thud = ctx.createOscillator();
@@ -1318,7 +1384,7 @@ export class JetAudio {
     if (
       this.disposed ||
       !this.graphBuilt ||
-      !this.busGain ||
+      !this.combatBusGain ||
       !ctx ||
       ctx.state !== 'running' ||
       this.audioCore.isMuted() ||
@@ -1341,7 +1407,7 @@ export class JetAudio {
     if (eff < 0.008) return;
 
     const t0 = safeTime(ctx, ac.delaySec);
-    const dest = this.busGain;
+    const dest = this.combatBusGain;
     this.activeExplosionNodes += 1;
 
     // Layer 1: Sub-bass pressure wave (78 -> 20 Hz) through soft saturation waveshaper
@@ -1562,7 +1628,7 @@ export class JetAudio {
     if (
       this.disposed ||
       !this.graphBuilt ||
-      !this.busGain ||
+      !this.combatBusGain ||
       !ctx ||
       ctx.state !== 'running' ||
       this.audioCore.isMuted() ||
@@ -1575,7 +1641,7 @@ export class JetAudio {
     this.lastFlarePopMs = nowMs;
 
     const now = safeTime(ctx);
-    const dest = this.busGain;
+    const dest = this.combatBusGain;
 
     const popOsc = ctx.createOscillator();
     const popGain = ctx.createGain();
@@ -1642,7 +1708,7 @@ export class JetAudio {
     if (
       this.disposed ||
       !this.graphBuilt ||
-      !this.busGain ||
+      !this.combatBusGain ||
       !ctx ||
       ctx.state !== 'running' ||
       this.audioCore.isMuted() ||
@@ -1665,7 +1731,7 @@ export class JetAudio {
     if (eff < 0.008) return;
 
     const t0 = safeTime(ctx, ac.delaySec);
-    const dest = this.busGain;
+    const dest = this.combatBusGain;
     this.activeExplosionNodes += 1;
 
     // 1. Sub-bass detonation drop (96 -> 20 Hz)
@@ -1731,10 +1797,10 @@ export class JetAudio {
    */
   public playKillConfirm(): void {
     const ctx = this.audioCore.getContext();
+    const uiDest = this.audioCore.getUiBus() ?? this.audioCore.getMasterBus();
     if (
       this.disposed ||
-      !this.graphBuilt ||
-      !this.busGain ||
+      !uiDest ||
       !ctx ||
       ctx.state !== 'running' ||
       this.audioCore.isMuted()
@@ -1746,7 +1812,7 @@ export class JetAudio {
     this.lastKillConfirmMs = nowMs;
 
     const now = safeTime(ctx);
-    const dest = this.busGain;
+    const dest = uiDest;
     const notes: { freq: number; offset: number; dur: number; peak: number }[] = [
       { freq: 880.0, offset: 0.0, dur: 0.038, peak: 0.085 },
       { freq: 1174.66, offset: 0.056, dur: 0.052, peak: 0.095 },
@@ -1782,7 +1848,7 @@ export class JetAudio {
    */
   public playDestructionFailSting(): void {
     const ctx = this.audioCore.getContext();
-    const master = this.audioCore.getMasterBus();
+    const master = this.audioCore.getUiBus() ?? this.audioCore.getMasterBus();
     if (this.disposed || !ctx || !master || ctx.state !== 'running' || this.audioCore.isMuted()) {
       return;
     }
@@ -1940,7 +2006,7 @@ export class JetAudio {
    */
   public playUiHover(): void {
     const ctx = this.audioCore.getContext();
-    const master = this.audioCore.getMasterBus();
+    const master = this.audioCore.getUiBus() ?? this.audioCore.getMasterBus();
     if (this.disposed || !ctx || !master || ctx.state !== 'running' || this.audioCore.isMuted()) {
       return;
     }
@@ -1976,7 +2042,7 @@ export class JetAudio {
    */
   public playTimerWarnTick(): void {
     const ctx = this.audioCore.getContext();
-    const master = this.audioCore.getMasterBus();
+    const master = this.audioCore.getAvionicsBus() ?? this.audioCore.getMasterBus();
     if (this.disposed || !ctx || !master || ctx.state !== 'running' || this.audioCore.isMuted()) {
       return;
     }
@@ -2008,7 +2074,7 @@ export class JetAudio {
    */
   public playUiConfirm(): void {
     const ctx = this.audioCore.getContext();
-    const master = this.audioCore.getMasterBus();
+    const master = this.audioCore.getUiBus() ?? this.audioCore.getMasterBus();
     if (this.disposed || !ctx || !master || ctx.state !== 'running' || this.audioCore.isMuted()) {
       return;
     }
@@ -2072,7 +2138,7 @@ export class JetAudio {
     if (
       this.disposed ||
       !this.graphBuilt ||
-      !this.busGain ||
+      !this.avionicsBusGain ||
       !ctx ||
       ctx.state !== 'running' ||
       this.audioCore.isMuted()
@@ -2089,7 +2155,7 @@ export class JetAudio {
     safeLinearRamp(gain.gain, 0.065, now + 0.003);
     safeExpRamp(gain.gain, safeExpGain(0.001), now + 0.028);
     osc.connect(gain);
-    gain.connect(this.busGain);
+    gain.connect(this.avionicsBusGain);
     osc.onended = () => {
       try {
         osc.disconnect();
@@ -2110,7 +2176,7 @@ export class JetAudio {
     if (
       this.disposed ||
       !this.graphBuilt ||
-      !this.busGain ||
+      !this.combatBusGain ||
       !ctx ||
       ctx.state !== 'running' ||
       this.audioCore.isMuted() ||
@@ -2123,7 +2189,7 @@ export class JetAudio {
     this.lastDamageImpactMs = nowMs;
 
     const now = safeTime(ctx);
-    const dest = this.busGain;
+    const dest = this.combatBusGain;
 
     // 1. Deep punchy hull impact thud (140 -> 28 Hz)
     const thud = ctx.createOscillator();
@@ -2218,7 +2284,7 @@ export class JetAudio {
     if (
       this.disposed ||
       !this.graphBuilt ||
-      !this.busGain ||
+      !this.avionicsBusGain ||
       !ctx ||
       ctx.state !== 'running' ||
       this.audioCore.isMuted()
@@ -2250,7 +2316,7 @@ export class JetAudio {
     safeExpRamp(gain.gain, safeExpGain(0.001), now + 0.43);
 
     osc.connect(gain);
-    gain.connect(this.busGain);
+    gain.connect(this.avionicsBusGain);
     osc.onended = () => {
       try {
         osc.disconnect();
@@ -2271,7 +2337,7 @@ export class JetAudio {
     if (
       this.disposed ||
       !this.graphBuilt ||
-      !this.busGain ||
+      !this.combatBusGain ||
       !ctx ||
       ctx.state !== 'running' ||
       this.audioCore.isMuted() ||
@@ -2284,7 +2350,7 @@ export class JetAudio {
     this.lastBulletWhizMs = nowMs;
 
     const now = safeTime(ctx);
-    const dest = this.busGain;
+    const dest = this.combatBusGain;
 
     // 1. Air-rip bandpass noise snap (3800 -> 950 Hz)
     const src = ctx.createBufferSource();
@@ -2351,7 +2417,7 @@ export class JetAudio {
     if (
       this.disposed ||
       !this.graphBuilt ||
-      !this.busGain ||
+      !this.combatBusGain ||
       !ctx ||
       ctx.state !== 'running' ||
       this.audioCore.isMuted() ||
@@ -2364,7 +2430,7 @@ export class JetAudio {
     this.lastGunHitMs = nowMs;
 
     const now = safeTime(ctx);
-    const dest = this.busGain;
+    const dest = this.combatBusGain;
 
     // 1. Metallic hull ping (920 -> 640 Hz)
     const ping = ctx.createOscillator();
@@ -2450,7 +2516,7 @@ export class JetAudio {
 
   private playRwrChirp(isMissileLaunch: boolean): void {
     const ctx = this.audioCore.getContext();
-    if (!ctx || ctx.state !== 'running' || !this.busGain) return;
+    if (!ctx || ctx.state !== 'running' || !this.avionicsBusGain) return;
     const now = safeTime(ctx);
 
     const osc = ctx.createOscillator();
@@ -2479,7 +2545,7 @@ export class JetAudio {
 
     osc.connect(filter);
     filter.connect(gain);
-    gain.connect(this.busGain);
+    gain.connect(this.avionicsBusGain);
     osc.onended = () => {
       try {
         osc.disconnect();
@@ -2528,6 +2594,9 @@ export class JetAudio {
     stopSafe(this.ciwsOsc2);
     stopSafe(this.ciwsNoise);
     stopSafe(this.ciwsLfo);
+    stopSafe(this.buffetSource);
+    stopSafe(this.buffetLfo);
+    stopSafe(this.gBreathSource);
 
     this.turbineOsc1 = null;
     this.turbineOsc2 = null;
@@ -2559,23 +2628,36 @@ export class JetAudio {
     this.ciwsFilter = null;
     this.ciwsDistLp = null;
     this.ciwsGain = null;
+    this.buffetSource = null;
+    this.buffetFilter = null;
+    this.buffetLfo = null;
+    this.buffetLfoGain = null;
+    this.buffetGain = null;
+    this.gBreathSource = null;
+    this.gBreathFilter = null;
+    this.gBreathGain = null;
     this.brownNoiseBuffer = null;
     this.satCurve = null;
 
-    if (this.busGain) {
+    const busesToClose = [this.busGain, this.combatBusGain, this.avionicsBusGain];
+    for (let i = 0; i < busesToClose.length; i++) {
+      const b = busesToClose[i];
+      if (!b) continue;
       try {
         const ctx = this.audioCore.getContext();
         if (ctx) {
           const now = safeTime(ctx);
-          this.busGain.gain.cancelScheduledValues(now);
-          safeSetValue(this.busGain.gain, 0.0, now);
+          b.gain.cancelScheduledValues(now);
+          safeSetValue(b.gain, 0.0, now);
         }
-        this.busGain.disconnect();
+        b.disconnect();
       } catch {
         // Ignore
       }
-      this.busGain = null;
     }
+    this.busGain = null;
+    this.combatBusGain = null;
+    this.avionicsBusGain = null;
 
     this.graphBuilt = false;
   }
@@ -2588,7 +2670,7 @@ export class JetAudio {
 
   private playStallBeep(): void {
     const ctx = this.audioCore.getContext();
-    if (!ctx || ctx.state !== 'running' || !this.busGain) return;
+    if (!ctx || ctx.state !== 'running' || !this.avionicsBusGain) return;
     const now = safeTime(ctx);
 
     const osc = ctx.createOscillator();
@@ -2610,7 +2692,7 @@ export class JetAudio {
 
     osc.connect(filter);
     filter.connect(gain);
-    gain.connect(this.busGain);
+    gain.connect(this.avionicsBusGain);
     osc.onended = () => {
       try {
         osc.disconnect();
@@ -2627,10 +2709,18 @@ export class JetAudio {
   private buildEngineGraph(ctx: AudioContext, masterBus: GainNode): void {
     const now = safeTime(ctx);
 
-    // Strictly 0.0 before connecting to masterBus -> zero startup pop
+    // Strictly 0.0 before connecting to engineBus -> zero startup pop
     this.busGain = ctx.createGain();
     this.busGain.gain.value = 0.0;
-    this.busGain.connect(masterBus);
+    this.busGain.connect(this.audioCore.getEngineBus() ?? masterBus);
+
+    this.combatBusGain = ctx.createGain();
+    this.combatBusGain.gain.value = 0.78;
+    this.combatBusGain.connect(this.audioCore.getCombatBus() ?? masterBus);
+
+    this.avionicsBusGain = ctx.createGain();
+    this.avionicsBusGain.gain.value = 0.85;
+    this.avionicsBusGain.connect(this.audioCore.getAvionicsBus() ?? masterBus);
 
     this.canopyFilter = ctx.createBiquadFilter();
     this.canopyFilter.type = 'lowpass';
@@ -2851,7 +2941,7 @@ export class JetAudio {
     vulcanDrive.connect(this.vulcanGain);
     this.vulcanSubOsc.connect(vulcanSubMix);
     vulcanSubMix.connect(this.vulcanGain);
-    this.vulcanGain.connect(this.busGain);
+    this.vulcanGain.connect(this.combatBusGain);
 
     this.vulcanOsc1.start(now);
     this.vulcanOsc2.start(now);
@@ -2887,7 +2977,7 @@ export class JetAudio {
     this.seekerOsc1.connect(this.seekerFilter);
     this.seekerOsc2.connect(this.seekerFilter);
     this.seekerFilter.connect(this.seekerGain);
-    this.seekerGain.connect(this.busGain);
+    this.seekerGain.connect(this.avionicsBusGain);
 
     this.seekerOsc1.start(now);
     this.seekerOsc2.start(now);
@@ -2931,11 +3021,56 @@ export class JetAudio {
     this.ciwsNoise.connect(this.ciwsFilter);
     this.ciwsFilter.connect(this.ciwsDistLp);
     this.ciwsDistLp.connect(this.ciwsGain);
-    this.ciwsGain.connect(this.busGain);
+    this.ciwsGain.connect(this.combatBusGain);
 
     this.ciwsOsc1.start(now);
     this.ciwsOsc2.start(now);
     this.ciwsNoise.start(now);
     this.ciwsLfo.start(now);
+
+    // 8. Phase 6A High-AoA Aerodynamic Buffet Rumble + Canopy Airflow (initialized at 0.0 gain)
+    this.buffetSource = ctx.createBufferSource();
+    this.buffetSource.buffer = this.brownNoiseBuffer;
+    this.buffetSource.loop = true;
+
+    this.buffetFilter = ctx.createBiquadFilter();
+    this.buffetFilter.type = 'bandpass';
+    this.buffetFilter.frequency.value = safeFreq(96, ctx);
+    this.buffetFilter.Q.value = safeQ(1.4);
+
+    this.buffetLfo = ctx.createOscillator();
+    this.buffetLfo.type = 'sine';
+    this.buffetLfo.frequency.value = 12;
+    this.buffetLfoGain = ctx.createGain();
+    this.buffetLfoGain.gain.value = 0.0;
+    this.buffetLfo.connect(this.buffetLfoGain);
+    this.buffetLfoGain.connect(this.buffetFilter.frequency);
+
+    this.buffetGain = ctx.createGain();
+    this.buffetGain.gain.value = 0.0;
+
+    this.buffetSource.connect(this.buffetFilter);
+    this.buffetFilter.connect(this.buffetGain);
+    this.buffetGain.connect(this.busGain);
+    this.buffetSource.start(now);
+    this.buffetLfo.start(now);
+
+    // 9. Phase 6A Subtle Pilot Anti-G Straining / Breath Cue (initialized at 0.0 gain)
+    this.gBreathSource = ctx.createBufferSource();
+    this.gBreathSource.buffer = this.noiseBuffer;
+    this.gBreathSource.loop = true;
+
+    this.gBreathFilter = ctx.createBiquadFilter();
+    this.gBreathFilter.type = 'bandpass';
+    this.gBreathFilter.frequency.value = safeFreq(520, ctx);
+    this.gBreathFilter.Q.value = safeQ(2.6);
+
+    this.gBreathGain = ctx.createGain();
+    this.gBreathGain.gain.value = 0.0;
+
+    this.gBreathSource.connect(this.gBreathFilter);
+    this.gBreathFilter.connect(this.gBreathGain);
+    this.gBreathGain.connect(this.busGain);
+    this.gBreathSource.start(now);
   }
 }

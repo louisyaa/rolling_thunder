@@ -309,7 +309,10 @@ export class Cockpit {
     shakeIntensity: number,
     elapsed: number,
     lookYawRad = 0,
-    lookPitchRad = 0
+    lookPitchRad = 0,
+    headOffsetX = 0,
+    headOffsetY = 0,
+    headRollRad = 0
   ): void {
     const shakeX =
       shakeIntensity *
@@ -327,14 +330,14 @@ export class Cockpit {
     const neckX = Math.sin(lookYawRad) * 0.045 + sideSign * shoulderLean;
     const neckZ = (1 - Math.cos(lookYawRad)) * 0.025;
 
-    // Eye sits at cockpit origin + dynamic G-pushback (+Z back toward seat) + micro-rumble
+    // Eye sits at cockpit origin + dynamic G-pushback (+Z back toward seat) + inertia + micro-rumble
     this.tmpOffset
-      .set(shakeX + neckX, shakeY, gOffsetZ + neckZ)
+      .set(shakeX + neckX + headOffsetX, shakeY + headOffsetY, gOffsetZ + neckZ)
       .applyQuaternion(this.group.quaternion);
     outPos.copy(this.group.position).add(this.tmpOffset);
 
-    // Apply pilot head free-look in cockpit local frame (YXZ: yaw around canopy up, then pitch)
-    this.tmpHeadEuler.set(lookPitchRad, -lookYawRad, 0, 'YXZ');
+    // Apply pilot head free-look in cockpit local frame (YXZ: yaw around canopy up, then pitch & subtle roll lag)
+    this.tmpHeadEuler.set(lookPitchRad, -lookYawRad, headRollRad, 'YXZ');
     this.tmpHeadQuat.setFromEuler(this.tmpHeadEuler);
     outQuat.copy(this.group.quaternion).multiply(this.tmpHeadQuat);
   }

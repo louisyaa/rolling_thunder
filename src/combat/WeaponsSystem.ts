@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { SettingsManager } from '../settings/SettingsManager';
 import type {
   CameraMode,
   CombatHudSnapshot,
@@ -248,6 +249,12 @@ export class WeaponsSystem {
   public readonly group = new THREE.Group();
 
   private readonly callbacks: WeaponsSystemCallbacks;
+  private readonly settings: SettingsManager;
+  private readonly unsubSettings: () => void;
+  private smokeLifeScale = 1.0;
+  private smokeRateScale = 1.0;
+  private mouseTriggerHeld = false;
+  private heldFireCode: string | null = null;
 
   // Configurable loadout caps (Übungsplatz / Mission defaults)
   private maxGunAmmo = MAX_GUN_AMMO;
@@ -530,8 +537,13 @@ export class WeaponsSystem {
     missiles: [],
   };
 
-  constructor(callbacks: WeaponsSystemCallbacks) {
+  constructor(callbacks: WeaponsSystemCallbacks, settings?: SettingsManager) {
     this.callbacks = callbacks;
+    this.settings = settings ?? new SettingsManager();
+    this.unsubSettings = this.settings.subscribe((s) => {
+      this.smokeLifeScale = s.smokeQuality === 'PERFORMANCE' ? 0.5 : 1.0;
+      this.smokeRateScale = s.smokeQuality === 'PERFORMANCE' ? 0.6 : 1.0;
+    });
     this.group.name = 'weapons-and-vfx';
 
     // 1. M61A2 Vulcan Tracers (InstancedMesh, 1 draw call)
@@ -1380,10 +1392,26 @@ export class WeaponsSystem {
     this.inputEnabled = enabled;
     if (!enabled) {
       this.triggerHeld = false;
+      this.mouseTriggerHeld = false;
+      this.heldFireCode = null;
       this.pendingSingleShot = false;
       this.pendingTargetCycle = false;
       this.pendingFlareBurst = false;
     }
+  }
+
+  public setMouseTrigger(held: boolean): void {
+    if (!held) {
+      this.mouseTriggerHeld = false;
+      return;
+    }
+    if (!this.inputEnabled || this.lastPlayerPhase !== 'AIRBORNE' || this.triggerBlockedFromLaunch) {
+      return;
+    }
+    if (!this.mouseTriggerHeld) {
+      this.pendingSingleShot = true;
+    }
+    this.mouseTriggerHeld = true;
   }
 
   public applyTrainingConfig(cfg: TrainingConfig): void {
@@ -1591,6 +1619,8 @@ export class WeaponsSystem {
     this.activeNavalSamCount = 0;
     this.activeBanditMissileCount = 0;
     this.triggerHeld = false;
+    this.mouseTriggerHeld = false;
+    this.heldFireCode = null;
     this.triggerBlockedFromLaunch = false;
     this.pendingSingleShot = false;
     this.pendingTargetCycle = false;
@@ -2368,7 +2398,8 @@ export class WeaponsSystem {
 
     // 4. Firing logic (Vulcan continuous, Missiles/Harpoon/MK-83 single-shot with distinct cooldowns)
     let vulcanFiring = false;
-    if (isAirborne && this.weaponMode === 'GUN' && this.triggerHeld && (inf || this.gunAmmo > 0)) {
+    const anyTriggerHeld = this.triggerHeld || this.mouseTriggerHeld;
+    if (isAirborne && this.weaponMode === 'GUN' && anyTriggerHeld && (inf || this.gunAmmo > 0)) {
       vulcanFiring = true;
       this.gunFireAccum += dt * 60.0; // 60 rds/s ammo -> 20 visual tracers/s
       while (this.gunFireAccum >= 1 && (inf || this.gunAmmo > 0)) {
@@ -2407,8 +2438,8 @@ export class WeaponsSystem {
       }
     }
 
-    // LAU-10 ZUNI 127mm Rocket ripple firing (0.14s intervals while holding [Space])
-    if (isAirborne && this.weaponMode === 'ZUNI' && this.triggerHeld && (inf || this.zuniAmmo > 0)) {
+    // LAU-10 ZUNI 127mm Rocket ripple firing (0.14s intervals while holding fire)
+    if (isAirborne && this.weaponMode === 'ZUNI' && anyTriggerHeld && (inf || this.zuniAmmo > 0)) {
       this.zuniRippleTimer -= dt;
       while (this.zuniRippleTimer <= 0 && (inf || this.zuniAmmo > 0)) {
         this.zuniRippleTimer += ZUNI_RIPPLE_INTERVAL_S;
@@ -2710,6 +2741,7 @@ export class WeaponsSystem {
   }
 
   public dispose(): void {
+    this.unsubSettings();
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('blur', this.handleBlur);
@@ -3827,41 +3859,50 @@ export class WeaponsSystem {
         }
       }
 
-      // Smoke trail puffs differentiated by missile class
-      let smokeRate = 25;
-      let smokeStart = 0.85;
-      let smokeEnd = 5.2;
-      let smokeLife = 1.15;
+      // Smoke trail puffs differentiated by missile class (VOLL: 16–20s persistent, LEISTUNG: 50%)
+      let smokeRate = 18;
+      let smokeStart = 0.95;
+      let smokeEnd = 5.4;
+      let smokeLife = 18.0;
       if (m.kind === 'HARPOON') {
-        smokeRate = 22;
-        smokeStart = 1.1;
-        smokeEnd = 6.2;
-        smokeLife = 1.55;
+        smokeRate = 16;
+        smokeStart = 1.15;
+        smokeEnd = 6.4;
+        smokeLife = 20.0;
       } else if (m.enemyKind === 'LR_SAM') {
-        smokeRate = 28;
-        smokeStart = 1.25;
-        smokeEnd = 7.4;
-        smokeLife = 1.45;
-      } else if (m.enemyKind === 'MR_SAM') {
-        smokeRate = 24;
-        smokeStart = 0.95;
-        smokeEnd = 5.6;
-        smokeLife = 1.2;
-      } else if (m.enemyKind === 'BVR_AAM') {
-        smokeRate = 24;
-        smokeStart = 0.85;
-        smokeEnd = 5.0;
-        smokeLife = 1.15;
-      } else if (m.enemyKind === 'IR_AAM') {
         smokeRate = 20;
-        smokeStart = 0.62;
-        smokeEnd = 3.6;
-        smokeLife = 0.9;
+        smokeStart = 1.25;
+        smokeEnd = 7.6;
+        smokeLife = 20.0;
+      } else if (m.enemyKind === 'MR_SAM') {
+        smokeRate = 18;
+        smokeStart = 1.0;
+        smokeEnd = 5.8;
+        smokeLife = 18.0;
+      } else if (m.enemyKind === 'BVR_AAM') {
+        smokeRate = 18;
+        smokeStart = 0.9;
+        smokeEnd = 5.2;
+        smokeLife = 18.0;
+      } else if (m.enemyKind === 'IR_AAM') {
+        smokeRate = 16;
+        smokeStart = 0.72;
+        smokeEnd = 4.0;
+        smokeLife = 16.0;
       }
-      m.smokeAccum += dt * smokeRate;
+      m.smokeAccum += dt * smokeRate * this.smokeRateScale;
       if (m.smokeAccum >= 1) {
         m.smokeAccum = Math.min(m.smokeAccum - 1, 0.99);
-        this.emitSmokePuff(m.pos, m.vel, false, smokeStart, smokeEnd, smokeLife);
+        this.emitSmokePuff(
+          m.pos,
+          m.vel,
+          false,
+          smokeStart,
+          smokeEnd,
+          smokeLife * this.smokeLifeScale,
+          0.48,
+          0.16
+        );
       }
 
       if (m.kind === 'HARPOON') {
@@ -4035,12 +4076,12 @@ export class WeaponsSystem {
         z.dir.copy(z.vel).normalize();
       }
 
-      // Bold white solid-rocket smoke trail persisting ~15s
+      // Bold white solid-rocket smoke trail persisting ~15s (scaled by smokeQuality)
       if (z.age < 1.8) {
-        z.smokeAccum += dt * 24.0;
+        z.smokeAccum += dt * 24.0 * this.smokeRateScale;
         if (z.smokeAccum >= 1) {
           z.smokeAccum = Math.min(z.smokeAccum - 1, 0.99);
-          this.emitSmokePuff(z.pos, z.vel, false, 1.25, 4.2, 15.0, 0.55, 0.18);
+          this.emitSmokePuff(z.pos, z.vel, false, 1.25, 4.2, 15.0 * this.smokeLifeScale, 0.55, 0.18);
         }
       }
 
@@ -4551,12 +4592,16 @@ export class WeaponsSystem {
 
   private handleBlur = (): void => {
     this.triggerHeld = false;
+    this.mouseTriggerHeld = false;
+    this.heldFireCode = null;
     this.triggerBlockedFromLaunch = false;
   };
 
   private handleVisibility = (): void => {
     if (document.hidden) {
       this.triggerHeld = false;
+      this.mouseTriggerHeld = false;
+      this.heldFireCode = null;
       this.triggerBlockedFromLaunch = false;
     }
   };
@@ -4573,7 +4618,8 @@ export class WeaponsSystem {
     if (event.metaKey || event.altKey || event.ctrlKey) return;
 
     const k = event.key.toLowerCase();
-    if (event.code === 'Tab' || k === 'u') {
+    const isCycleAlias = k === 'u' && !this.settings.isTokenBoundAnywhere('key:u');
+    if (this.settings.matchesEvent('cycleWeapon', event) || isCycleAlias) {
       event.preventDefault();
       if (!event.repeat) {
         const idx = WEAPON_ORDER.indexOf(this.weaponMode);
@@ -4583,9 +4629,10 @@ export class WeaponsSystem {
       return;
     }
 
-    if (event.code === 'Space') {
+    if (this.settings.matchesEvent('fireWeapon', event)) {
       if (this.lastPlayerPhase === 'AIRBORNE' && !this.triggerBlockedFromLaunch) {
         this.triggerHeld = true;
+        this.heldFireCode = event.code;
         if (!event.repeat) {
           this.pendingSingleShot = true;
         }
@@ -4595,13 +4642,16 @@ export class WeaponsSystem {
 
     if (event.repeat) return;
 
+    if (this.settings.matchesEvent('aimLock', event)) {
+      this.pendingTargetCycle = true;
+      return;
+    }
+    if (this.settings.matchesEvent('flares', event)) {
+      this.pendingFlareBurst = true;
+      return;
+    }
+
     switch (k) {
-      case 't':
-        this.pendingTargetCycle = true;
-        break;
-      case 'c':
-        this.pendingFlareBurst = true;
-        break;
       case 'k':
         this.callbacks.onToggleOrSpawnWave();
         break;
@@ -4614,8 +4664,12 @@ export class WeaponsSystem {
   };
 
   private handleKeyUp = (event: KeyboardEvent): void => {
-    if (event.code === 'Space') {
+    if (
+      event.code === this.heldFireCode ||
+      this.settings.matchesEvent('fireWeapon', event)
+    ) {
       this.triggerHeld = false;
+      this.heldFireCode = null;
       this.triggerBlockedFromLaunch = false;
     }
   };

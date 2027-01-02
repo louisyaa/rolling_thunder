@@ -1,6 +1,17 @@
 import { MEDAL_DEFS, PILOT_RANKS, RACK_DEFS, SKIN_DEFS } from '../career/CareerManager';
 import type { Engine } from '../engine/Engine';
 import { MISSION_DIFFICULTIES } from '../missions/MissionManager';
+import {
+  HUD_COLOR_SWATCHES,
+  KEY_ACTION_DEFS,
+  SettingsManager,
+  type ControlMode,
+  type GEffectsLevel,
+  type KeyAction,
+  type SettingsState,
+  type SmokeQuality,
+  type UnitSystem,
+} from '../settings/SettingsManager';
 import type {
   AssetStatus,
   CameraMode,
@@ -41,6 +52,9 @@ const DROP_IN_ASSETS: { key: DropInAssetKey; folder: string }[] = [
 ];
 
 type MenuScreen = 'HOME' | 'HANGAR' | 'MISSIONS' | 'CAREER';
+type SettingsTab = 'CONTROL' | 'KEYS' | 'HUD' | 'AUDIO';
+type ColorSettingKey = 'hudBaseColor' | 'ccipColor' | 'lockColor' | 'enemyColor';
+type VolumeSettingKey = 'volMaster' | 'volEngine' | 'volCombat' | 'volAvionics' | 'volUi';
 
 function formatMissionTime(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));
@@ -154,10 +168,11 @@ export class Overlay {
   private debriefUnlocksEl!: HTMLElement;
   private debriefDismissed = false;
 
-  // Main Menu (HOME | HANGAR | MISSIONS | CAREER) + unified STEUERUNG modal
+  // Main Menu (HOME | HANGAR | MISSIONS | CAREER) + 4-tab EINSTELLUNGEN modal
   private activeMenuScreen: MenuScreen = 'HOME';
   private pendingMenuScreen: MenuScreen | null = null;
-  private controlsModalOpen = false;
+  private settingsModalOpen = false;
+  private activeSettingsTab: SettingsTab = 'CONTROL';
   private mainMenuEl!: HTMLElement;
   private menuHomeScreenEl!: HTMLElement;
   private menuHangarScreenEl!: HTMLElement;
@@ -169,7 +184,36 @@ export class Overlay {
   private menuRailButtons: HTMLElement[] = [];
   private menuDescEl!: HTMLElement;
   private menuEnvStripTextEl!: HTMLElement;
-  private menuControlsModalEl!: HTMLElement;
+  private settingsModalEl!: HTMLElement;
+  private settingsTabBtns = new Map<SettingsTab, HTMLButtonElement>();
+  private settingsTabPanes = new Map<SettingsTab, HTMLElement>();
+  private capturingAction: KeyAction | null = null;
+  private keybindPillBtns = new Map<KeyAction, HTMLButtonElement>();
+  private keybindNoticeEl!: HTMLElement;
+  private keybindNoticeTimer: number | null = null;
+  private settingsResetStatusEl!: HTMLElement;
+  private settingsResetTimer: number | null = null;
+  private hudPreviewCanvas!: HTMLCanvasElement;
+
+  // Settings control refs
+  private setModeBtns = new Map<ControlMode, HTMLButtonElement>();
+  private setSensSlider!: HTMLInputElement;
+  private setSensValEl!: HTMLElement;
+  private setInvertBtns = new Map<boolean, HTMLButtonElement>();
+  private setGEfxBtns = new Map<GEffectsLevel, HTMLButtonElement>();
+  private setUnitBtns = new Map<UnitSystem, HTMLButtonElement>();
+  private setColorRefs = new Map<
+    ColorSettingKey,
+    { swatches: Map<string, HTMLButtonElement>; input: HTMLInputElement; hex: HTMLElement }
+  >();
+  private setHudOpacitySlider!: HTMLInputElement;
+  private setHudOpacityValEl!: HTMLElement;
+  private setHudOutlineBtns = new Map<boolean, HTMLButtonElement>();
+  private setVolRefs = new Map<VolumeSettingKey, { slider: HTMLInputElement; val: HTMLElement }>();
+  private setFovSlider!: HTMLInputElement;
+  private setFovValEl!: HTMLElement;
+  private setSmokeBtns = new Map<SmokeQuality, HTMLButtonElement>();
+  private setPerfBtns = new Map<boolean, HTMLButtonElement>();
 
   // Screen B: ÜBUNGSPLATZ state
   private menuDraftConfig: TrainingConfig = {
@@ -239,7 +283,6 @@ export class Overlay {
   private hpEl!: HTMLElement;
   private flipJetBtn!: HTMLButtonElement;
   private stormFlashBtn!: HTMLButtonElement;
-  private ctrlInvertPitchBtn!: HTMLButtonElement;
 
   private lastMenuOpen = false;
   private lastSessionStarted = false;
@@ -248,14 +291,17 @@ export class Overlay {
   private telemetryVisible = false;
   private optionsDrawerOpen = false;
   private unsubscribeTelemetry: () => void;
+  private unsubSettings: () => void;
 
   constructor(root: HTMLElement, engine: Engine) {
     this.root = root;
     this.engine = engine;
 
     this.renderShell();
-    this.engine.registerControlsOpener(() => this.setControlsModalOpen(true));
+    this.engine.registerControlsOpener(() => this.setSettingsModalOpen(true));
     this.bindKeyboard();
+    window.addEventListener('keydown', this.handleRebindCapture, true);
+    this.unsubSettings = this.engine.settings.subscribe((s) => this.syncSettingsUI(s));
     this.unsubscribeTelemetry = this.engine.subscribeTelemetry((snap) => {
       this.sync(snap);
     });
@@ -263,7 +309,17 @@ export class Overlay {
 
   public dispose(): void {
     this.unsubscribeTelemetry();
+    this.unsubSettings();
+    if (this.keybindNoticeTimer !== null) {
+      window.clearTimeout(this.keybindNoticeTimer);
+      this.keybindNoticeTimer = null;
+    }
+    if (this.settingsResetTimer !== null) {
+      window.clearTimeout(this.settingsResetTimer);
+      this.settingsResetTimer = null;
+    }
     window.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keydown', this.handleRebindCapture, true);
     this.hudEl.remove();
   }
 
@@ -424,7 +480,21 @@ export class Overlay {
       this.toggleTelemetry();
     });
 
-    utilBtns.append(this.audioButton, this.f3ToggleButton);
+    const optSettingsBtn = document.createElement('button');
+    optSettingsBtn.type = 'button';
+    optSettingsBtn.className = 'rt-seg-btn rt-opt-btn rt-opt-settings';
+    optSettingsBtn.textContent = 'EINSTELLUNGEN';
+    optSettingsBtn.title = 'Einstellungen öffnen ([?])';
+    this.attachUiAudio(optSettingsBtn);
+    optSettingsBtn.addEventListener('click', () => {
+      optSettingsBtn.blur();
+      this.optionsDrawerOpen = false;
+      this.optionsDrawer.classList.add('is-hidden');
+      this.optionsToggleBtn.classList.remove('is-active');
+      this.setSettingsModalOpen(true);
+    });
+
+    utilBtns.append(this.audioButton, this.f3ToggleButton, optSettingsBtn);
 
     this.optionsModeEl = document.createElement('span');
     this.optionsModeEl.className = 'rt-opt-mode';
@@ -680,7 +750,7 @@ export class Overlay {
 
     hud.append(cmdStrip, optDrawer, topRightStack, bottomLeft, dModal);
     this.buildMainMenu(hud);
-    this.buildControlsModal(hud);
+    this.buildSettingsModal(hud);
     this.buildDestroyOverlay(hud);
     this.root.appendChild(hud);
   }
@@ -749,7 +819,7 @@ export class Overlay {
     const descHangar = 'Bewaffnung, Munitionsmodus und Startposition im Hangar konfigurieren.';
     const descMission = 'Zufällige Einsatzbefehle (Leicht / Mittel / Schwer) mit fester Bewaffnung & Zeitlimit.';
     const descCareer = 'US-Navy-Ränge, Medaillen, F/A-18E Lackierungen & Rollen-Zuladungen.';
-    const descCtrl = 'Kompakte Übersicht aller Flug-, Waffen-, TGP- und ACLS-Tasten.';
+    const descCtrl = 'Steuerungsmodus, Tastenbelegung, HUD- & Visierfarben, Audio-Mixer & Sichtfeld.';
 
     this.menuResumeBtn = document.createElement('button');
     this.menuResumeBtn.type = 'button';
@@ -839,13 +909,13 @@ export class Overlay {
     const ctrlBtn = document.createElement('button');
     ctrlBtn.type = 'button';
     ctrlBtn.className = 'rt-rail-item';
-    ctrlBtn.innerHTML = `<span class="rt-rail-title">STEUERUNG</span>`;
+    ctrlBtn.innerHTML = `<span class="rt-rail-title">EINSTELLUNGEN</span>`;
     this.attachUiAudio(ctrlBtn);
     ctrlBtn.addEventListener('pointerenter', () => setActiveRailItem(ctrlBtn, descCtrl));
     ctrlBtn.addEventListener('focus', () => setActiveRailItem(ctrlBtn, descCtrl));
     ctrlBtn.addEventListener('click', () => {
       ctrlBtn.blur();
-      this.setControlsModalOpen(true);
+      this.setSettingsModalOpen(true);
     });
     this.menuRailButtons.push(ctrlBtn);
     rail.appendChild(ctrlBtn);
@@ -1432,66 +1502,819 @@ export class Overlay {
     }
   }
 
-  private buildControlsModal(hud: HTMLElement): void {
-    const ctrlModal = document.createElement('div');
-    ctrlModal.className = 'rt-ctrl-modal-backdrop is-hidden';
-    ctrlModal.innerHTML = `
-      <div class="rt-ctrl-modal">
-        <div class="rt-ctrl-modal-head">
-          <div>
-            <div class="rt-hangar-kicker">CVN-76 // REFERENZ</div>
-            <h3>STEUERUNG &amp; TASTENBELEGUNG</h3>
-          </div>
-          <div class="rt-ctrl-head-actions">
-            <button type="button" class="rt-hangar-back rt-ctrl-pitch">[I] PITCH: NORM</button>
-            <button type="button" class="rt-hangar-back rt-ctrl-close">&larr; ZURÜCK [ESC]</button>
-          </div>
-        </div>
-        <div class="rt-ctrl-modal-grid">
-          <div class="rt-ctrl-col">
-            <div class="rt-ctrl-sec">FLUG &amp; TRÄGER</div>
-            <div class="rt-km-row"><span>Pitch / Roll / Yaw</span><strong>W S / A D / Q E</strong></div>
-            <div class="rt-km-row"><span>Schub</span><strong>Mausrad / Shift / Strg</strong></div>
-            <div class="rt-km-row"><span>Schub IDLE (0%)</span><strong>Backspace</strong></div>
-            <div class="rt-km-row"><span>Katapult-Start (&ge;85% AB)</span><strong>Space</strong></div>
-            <div class="rt-km-row"><span>Fahrwerk / Klappen</span><strong>G / F</strong></div>
-            <div class="rt-km-row"><span>Fanghaken / Luftbremse</span><strong>H / B</strong></div>
-            <div class="rt-km-row"><span>ACLS Autoland (&le;4 NM)</span><strong>P</strong></div>
-            <div class="rt-km-row"><span>Optionen / Missionen</span><strong>O / J</strong></div>
-            <div class="rt-km-row"><span>Neustart / Hauptmenü</span><strong>R / Esc</strong></div>
-          </div>
-          <div class="rt-ctrl-col">
-            <div class="rt-ctrl-sec">WAFFEN, STAFFEL &amp; SENSOREN</div>
-            <div class="rt-km-row"><span>Feuern / Salve</span><strong>Space</strong></div>
-            <div class="rt-km-row"><span>6 Waffen (inkl. ZUNI)</span><strong>Tab / U</strong></div>
-            <div class="rt-km-row"><span>Ziel-Lock / Unlock</span><strong>T</strong></div>
-            <div class="rt-km-row"><span>Flares / Chaff (6er Burst)</span><strong>C</strong></div>
-            <div class="rt-km-row"><span>Staffel (Formation / Angriff)</span><strong>Y</strong></div>
-            <div class="rt-km-row"><span>Mission abschließen (RTB)</span><strong>Enter</strong></div>
-            <div class="rt-km-row"><span>Bandits / Flotte umschalten</span><strong>K / N</strong></div>
-            <div class="rt-km-row"><span>Schnellkamera (1 / 2 / 5)</span><strong>V</strong></div>
-            <div class="rt-km-row"><span>TGP Zoom / FLIR</span><strong>Z / I (in TGP)</strong></div>
-            <div class="rt-km-row"><span>Kopf-Drehung / Pointer-Lock</span><strong>Maus / X</strong></div>
-          </div>
-        </div>
+  private buildSettingsModal(hud: HTMLElement): void {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'rt-settings-backdrop is-hidden';
+
+    const modal = document.createElement('section');
+    modal.className = 'rt-settings-modal';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-label', 'Einstellungen');
+
+    // Header
+    const head = document.createElement('div');
+    head.className = 'rt-settings-head';
+    head.innerHTML = `
+      <div>
+        <div class="rt-hangar-kicker">CVN-76 // KONFIGURATION</div>
+        <h3>EINSTELLUNGEN</h3>
       </div>
     `;
-    this.ctrlInvertPitchBtn = ctrlModal.querySelector('.rt-ctrl-pitch') as HTMLButtonElement;
-    this.attachUiAudio(this.ctrlInvertPitchBtn);
-    this.ctrlInvertPitchBtn.addEventListener('click', () => {
-      this.ctrlInvertPitchBtn.blur();
-      const inv = this.engine.toggleInvertPitch();
-      this.ctrlInvertPitchBtn.textContent = inv ? '[I] PITCH: INVERT' : '[I] PITCH: NORM';
-      this.ctrlInvertPitchBtn.classList.toggle('is-active', inv);
+    const closeTopBtn = document.createElement('button');
+    closeTopBtn.type = 'button';
+    closeTopBtn.className = 'rt-hangar-back';
+    closeTopBtn.textContent = '← ZURÜCK [ESC]';
+    this.attachUiAudio(closeTopBtn);
+    closeTopBtn.addEventListener('click', () => {
+      closeTopBtn.blur();
+      this.setSettingsModalOpen(false);
     });
-    const closeCtrlBtn = ctrlModal.querySelector('.rt-ctrl-close') as HTMLButtonElement;
-    this.attachUiAudio(closeCtrlBtn);
-    closeCtrlBtn.addEventListener('click', () => this.setControlsModalOpen(false));
-    ctrlModal.addEventListener('click', (e) => {
-      if (e.target === ctrlModal) this.setControlsModalOpen(false);
+    head.appendChild(closeTopBtn);
+    modal.appendChild(head);
+
+    // 4-Tab Bar
+    const tabBar = document.createElement('nav');
+    tabBar.className = 'rt-settings-tabs';
+    const tabDefs: { id: SettingsTab; label: string }[] = [
+      { id: 'CONTROL', label: 'STEUERUNG' },
+      { id: 'KEYS', label: 'TASTEN' },
+      { id: 'HUD', label: 'HUD & VISIERE' },
+      { id: 'AUDIO', label: 'AUDIO & GRAFIK' },
+    ];
+    for (const td of tabDefs) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rt-settings-tab';
+      btn.textContent = td.label;
+      this.attachUiAudio(btn);
+      btn.addEventListener('click', () => {
+        btn.blur();
+        this.setSettingsTab(td.id);
+      });
+      this.settingsTabBtns.set(td.id, btn);
+      tabBar.appendChild(btn);
+    }
+    modal.appendChild(tabBar);
+
+    const body = document.createElement('div');
+    body.className = 'rt-settings-body';
+
+    // ─── Tab 1: STEUERUNG ───
+    const paneCtrl = document.createElement('div');
+    paneCtrl.className = 'rt-settings-pane';
+
+    const makeSegRow = <T extends string | boolean>(
+      label: string,
+      opts: { value: T; text: string }[],
+      map: Map<T, HTMLButtonElement>,
+      onPick: (val: T) => void,
+      isThreeCol = false
+    ): HTMLElement => {
+      const row = document.createElement('div');
+      row.className = 'rt-set-row';
+      const lbl = document.createElement('span');
+      lbl.className = 'rt-set-label';
+      lbl.textContent = label;
+      const grp = document.createElement('div');
+      grp.className = isThreeCol ? 'rt-seg-group rt-seg-group-3' : 'rt-seg-group';
+      for (const o of opts) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'rt-seg-btn';
+        b.textContent = o.text;
+        this.attachUiAudio(b);
+        b.addEventListener('click', () => {
+          b.blur();
+          onPick(o.value);
+        });
+        map.set(o.value, b);
+        grp.appendChild(b);
+      }
+      row.append(lbl, grp);
+      return row;
+    };
+
+    paneCtrl.appendChild(
+      makeSegRow<ControlMode>(
+        'STEUERUNGSMODUS',
+        [
+          { value: 'MOUSE_AIM', text: 'MAUS-ZIELEN (HYBRID)' },
+          { value: 'CLASSIC_WASD', text: 'KLASSISCH (WASD)' },
+        ],
+        this.setModeBtns,
+        (controlMode) => this.engine.settings.update({ controlMode })
+      )
+    );
+
+    const sensRow = document.createElement('div');
+    sensRow.className = 'rt-set-row';
+    const sensLbl = document.createElement('span');
+    sensLbl.className = 'rt-set-label';
+    sensLbl.textContent = 'MAUS-EMPFINDLICHKEIT';
+    const sensWrap = document.createElement('div');
+    sensWrap.className = 'rt-slider-wrap';
+    this.setSensSlider = document.createElement('input');
+    this.setSensSlider.type = 'range';
+    this.setSensSlider.className = 'rt-slider';
+    this.setSensSlider.min = '0.4';
+    this.setSensSlider.max = '2.0';
+    this.setSensSlider.step = '0.1';
+    this.setSensValEl = document.createElement('span');
+    this.setSensValEl.className = 'rt-slider-val';
+    this.setSensSlider.addEventListener('input', () => {
+      this.engine.settings.update({ mouseSensitivity: parseFloat(this.setSensSlider.value) });
     });
-    this.menuControlsModalEl = ctrlModal;
-    hud.appendChild(ctrlModal);
+    sensWrap.append(this.setSensSlider, this.setSensValEl);
+    sensRow.append(sensLbl, sensWrap);
+    paneCtrl.appendChild(sensRow);
+
+    paneCtrl.appendChild(
+      makeSegRow<boolean>(
+        'PITCH INVERTIEREN',
+        [
+          { value: false, text: 'AUS' },
+          { value: true, text: 'AN' },
+        ],
+        this.setInvertBtns,
+        (invertPitch) => this.engine.settings.update({ invertPitch })
+      )
+    );
+
+    paneCtrl.appendChild(
+      makeSegRow<GEffectsLevel>(
+        'G-EFFEKTE & COCKPIT-KOPFBEWEGUNG',
+        [
+          { value: 'ON', text: 'AN' },
+          { value: 'REDUCED', text: 'REDUZIERT' },
+          { value: 'OFF', text: 'AUS' },
+        ],
+        this.setGEfxBtns,
+        (gEffects) => this.engine.settings.update({ gEffects }),
+        true
+      )
+    );
+
+    paneCtrl.appendChild(
+      makeSegRow<UnitSystem>(
+        'EINHEITEN',
+        [
+          { value: 'MILITARY', text: 'MILITÄR (KTS / FT / NM)' },
+          { value: 'METRIC', text: 'METRISCH (KM/H / M / KM)' },
+        ],
+        this.setUnitBtns,
+        (units) => this.engine.settings.update({ units })
+      )
+    );
+
+    const hintBox = document.createElement('div');
+    hintBox.className = 'rt-set-hint-box';
+    hintBox.innerHTML =
+      '<strong>HYBRID MAUS-ZIELEN:</strong> Maus bewegt das Ziel-Fadenkreuz, der F/A-18E Fly-by-Wire Instructor steuert weich nach. ' +
+      'Jede <strong>WASD</strong>-Taste übernimmt sofort manuell (kein Zurückschnappen beim Loslassen). ' +
+      '<strong>LMB</strong> feuert · <strong>RMB / [C]</strong> freie Sicht · <strong>Mausrad</strong> Schub · <strong>[F2]</strong> Pointer-Lock.';
+    paneCtrl.appendChild(hintBox);
+    this.settingsTabPanes.set('CONTROL', paneCtrl);
+    body.appendChild(paneCtrl);
+
+    // ─── Tab 2: TASTEN (QWERTZ-Safe Interactive Keybind Grid) ───
+    const paneKeys = document.createElement('div');
+    paneKeys.className = 'rt-settings-pane is-hidden';
+
+    this.keybindNoticeEl = document.createElement('div');
+    this.keybindNoticeEl.className = 'rt-keybind-notice';
+    this.keybindNoticeEl.textContent =
+      'Klicke eine Taste zum Neubelegen · [ESC] bricht ab · Konflikte werden automatisch getauscht';
+    paneKeys.appendChild(this.keybindNoticeEl);
+
+    const kbGrid = document.createElement('div');
+    kbGrid.className = 'rt-keybind-grid';
+
+    const buildKbCol = (title: string, group: 'COMBAT' | 'FLIGHT'): HTMLElement => {
+      const col = document.createElement('div');
+      col.className = 'rt-settings-col';
+      const sec = document.createElement('div');
+      sec.className = 'rt-set-sec';
+      sec.textContent = title;
+      col.appendChild(sec);
+      for (const def of KEY_ACTION_DEFS) {
+        if (def.group !== group) continue;
+        const row = document.createElement('div');
+        row.className = 'rt-kb-row';
+        const name = document.createElement('span');
+        name.textContent = def.label;
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = 'rt-kb-pill';
+        this.attachUiAudio(pill);
+        pill.addEventListener('click', () => {
+          pill.blur();
+          this.beginKeyCapture(def.action);
+        });
+        this.keybindPillBtns.set(def.action, pill);
+        row.append(name, pill);
+        col.appendChild(row);
+      }
+      return col;
+    };
+
+    kbGrid.append(
+      buildKbCol('WAFFEN, KAMERA & SYSTEME', 'COMBAT'),
+      buildKbCol('FLUGSTEUERUNG & SCHUB', 'FLIGHT')
+    );
+    paneKeys.appendChild(kbGrid);
+    this.settingsTabPanes.set('KEYS', paneKeys);
+    body.appendChild(paneKeys);
+
+    // ─── Tab 3: HUD & VISIERE + Live Preview Canvas ───
+    const paneHud = document.createElement('div');
+    paneHud.className = 'rt-settings-pane is-hidden';
+
+    const hudGrid = document.createElement('div');
+    hudGrid.className = 'rt-hud-custom-grid';
+
+    const hudLeft = document.createElement('div');
+    hudLeft.className = 'rt-settings-col';
+
+    const colorDefs: { key: ColorSettingKey; label: string }[] = [
+      { key: 'hudBaseColor', label: 'HUD-BASISFARBE' },
+      { key: 'ccipColor', label: 'CCIP VISIER (MK-83 / ZUNI)' },
+      { key: 'lockColor', label: 'ZIEL-LOCK & RAKETEN-VISIER' },
+      { key: 'enemyColor', label: 'FEIND-MARKER' },
+    ];
+
+    for (const cd of colorDefs) {
+      const row = document.createElement('div');
+      row.className = 'rt-color-row';
+      const top = document.createElement('div');
+      top.className = 'rt-color-row-head';
+      const lbl = document.createElement('span');
+      lbl.className = 'rt-set-label';
+      lbl.textContent = cd.label;
+      const hex = document.createElement('span');
+      hex.className = 'rt-color-hex';
+      top.append(lbl, hex);
+
+      const picker = document.createElement('div');
+      picker.className = 'rt-swatch-row';
+      const swatches = new Map<string, HTMLButtonElement>();
+      for (const sw of HUD_COLOR_SWATCHES) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'rt-swatch-btn';
+        b.style.background = sw.hex;
+        b.title = `${sw.label} (${sw.hex})`;
+        this.attachUiAudio(b);
+        b.addEventListener('click', () => {
+          b.blur();
+          this.engine.settings.update({ [cd.key]: sw.hex });
+        });
+        swatches.set(sw.hex.toLowerCase(), b);
+        picker.appendChild(b);
+      }
+      const native = document.createElement('input');
+      native.type = 'color';
+      native.className = 'rt-color-native';
+      native.title = 'Eigene Farbe wählen';
+      native.addEventListener('input', () => {
+        this.engine.settings.update({ [cd.key]: native.value });
+      });
+      picker.appendChild(native);
+
+      this.setColorRefs.set(cd.key, { swatches, input: native, hex });
+      row.append(top, picker);
+      hudLeft.appendChild(row);
+    }
+
+    const opRow = document.createElement('div');
+    opRow.className = 'rt-set-row';
+    const opLbl = document.createElement('span');
+    opLbl.className = 'rt-set-label';
+    opLbl.textContent = 'HUD-DECKKRAFT';
+    const opWrap = document.createElement('div');
+    opWrap.className = 'rt-slider-wrap';
+    this.setHudOpacitySlider = document.createElement('input');
+    this.setHudOpacitySlider.type = 'range';
+    this.setHudOpacitySlider.className = 'rt-slider';
+    this.setHudOpacitySlider.min = '50';
+    this.setHudOpacitySlider.max = '100';
+    this.setHudOpacitySlider.step = '1';
+    this.setHudOpacityValEl = document.createElement('span');
+    this.setHudOpacityValEl.className = 'rt-slider-val';
+    this.setHudOpacitySlider.addEventListener('input', () => {
+      this.engine.settings.update({
+        hudOpacity: parseInt(this.setHudOpacitySlider.value, 10) / 100,
+      });
+    });
+    opWrap.append(this.setHudOpacitySlider, this.setHudOpacityValEl);
+    opRow.append(opLbl, opWrap);
+    hudLeft.appendChild(opRow);
+
+    hudLeft.appendChild(
+      makeSegRow<boolean>(
+        'KONTRAST-KONTUR',
+        [
+          { value: true, text: 'AN' },
+          { value: false, text: 'AUS' },
+        ],
+        this.setHudOutlineBtns,
+        (hudContrastOutline) => this.engine.settings.update({ hudContrastOutline })
+      )
+    );
+
+    const previewCard = document.createElement('div');
+    previewCard.className = 'rt-hud-preview-card';
+    const prevHead = document.createElement('div');
+    prevHead.className = 'rt-set-sec';
+    prevHead.textContent = 'LIVE HUD-VORSCHAU';
+    this.hudPreviewCanvas = document.createElement('canvas');
+    this.hudPreviewCanvas.className = 'rt-hud-preview-canvas';
+    this.hudPreviewCanvas.width = 276;
+    this.hudPreviewCanvas.height = 248;
+    const prevLegend = document.createElement('div');
+    prevLegend.className = 'rt-hud-preview-legend';
+    prevLegend.textContent = 'TAGHIMMEL · SONNE · HORIZONT';
+    previewCard.append(prevHead, this.hudPreviewCanvas, prevLegend);
+
+    hudGrid.append(hudLeft, previewCard);
+    paneHud.appendChild(hudGrid);
+    this.settingsTabPanes.set('HUD', paneHud);
+    body.appendChild(paneHud);
+
+    // ─── Tab 4: AUDIO & GRAFIK ───
+    const paneAudio = document.createElement('div');
+    paneAudio.className = 'rt-settings-pane is-hidden';
+
+    const agGrid = document.createElement('div');
+    agGrid.className = 'rt-audio-gfx-grid';
+
+    const audioCol = document.createElement('div');
+    audioCol.className = 'rt-settings-col';
+    const audioSec = document.createElement('div');
+    audioSec.className = 'rt-set-sec';
+    audioSec.textContent = 'AUDIO-MIXER (5 KANÄLE)';
+    audioCol.appendChild(audioSec);
+
+    const volDefs: { key: VolumeSettingKey; label: string }[] = [
+      { key: 'volMaster', label: 'GESAMTLAUTSTÄRKE' },
+      { key: 'volEngine', label: 'TRIEBWERK & COCKPIT' },
+      { key: 'volCombat', label: 'WAFFEN & EXPLOSIONEN' },
+      { key: 'volAvionics', label: 'WARNUNGEN & SEEKER' },
+      { key: 'volUi', label: 'UI-SOUNDS' },
+    ];
+    for (const vd of volDefs) {
+      const row = document.createElement('div');
+      row.className = 'rt-set-row rt-set-row-stack';
+      const headLine = document.createElement('div');
+      headLine.className = 'rt-color-row-head';
+      const lbl = document.createElement('span');
+      lbl.className = 'rt-set-label';
+      lbl.textContent = vd.label;
+      const val = document.createElement('span');
+      val.className = 'rt-slider-val';
+      headLine.append(lbl, val);
+
+      const slider = document.createElement('input');
+      slider.type = 'range';
+      slider.className = 'rt-slider';
+      slider.min = '0';
+      slider.max = '100';
+      slider.step = '1';
+      slider.addEventListener('input', () => {
+        this.engine.settings.update({ [vd.key]: parseInt(slider.value, 10) / 100 });
+      });
+      this.setVolRefs.set(vd.key, { slider, val });
+      row.append(headLine, slider);
+      audioCol.appendChild(row);
+    }
+
+    const gfxCol = document.createElement('div');
+    gfxCol.className = 'rt-settings-col';
+    const gfxSec = document.createElement('div');
+    gfxSec.className = 'rt-set-sec';
+    gfxSec.textContent = 'GRAFIK & ANZEIGE';
+    gfxCol.appendChild(gfxSec);
+
+    const fovRow = document.createElement('div');
+    fovRow.className = 'rt-set-row rt-set-row-stack';
+    const fovHead = document.createElement('div');
+    fovHead.className = 'rt-color-row-head';
+    const fovLbl = document.createElement('span');
+    fovLbl.className = 'rt-set-label';
+    fovLbl.textContent = 'COCKPIT / CHASE SICHTFELD (FOV)';
+    this.setFovValEl = document.createElement('span');
+    this.setFovValEl.className = 'rt-slider-val';
+    fovHead.append(fovLbl, this.setFovValEl);
+    this.setFovSlider = document.createElement('input');
+    this.setFovSlider.type = 'range';
+    this.setFovSlider.className = 'rt-slider';
+    this.setFovSlider.min = '60';
+    this.setFovSlider.max = '90';
+    this.setFovSlider.step = '1';
+    this.setFovSlider.addEventListener('input', () => {
+      this.engine.settings.update({ fovDeg: parseInt(this.setFovSlider.value, 10) });
+    });
+    fovRow.append(fovHead, this.setFovSlider);
+    gfxCol.appendChild(fovRow);
+
+    gfxCol.appendChild(
+      makeSegRow<SmokeQuality>(
+        'RAUCHSPUR-QUALITÄT',
+        [
+          { value: 'FULL', text: 'VOLL (20s)' },
+          { value: 'PERFORMANCE', text: 'LEISTUNG (10s)' },
+        ],
+        this.setSmokeBtns,
+        (smokeQuality) => this.engine.settings.update({ smokeQuality })
+      )
+    );
+
+    gfxCol.appendChild(
+      makeSegRow<boolean>(
+        'PERFORMANCE-ANZEIGE ([F3])',
+        [
+          { value: false, text: 'AUS' },
+          { value: true, text: 'AN' },
+        ],
+        this.setPerfBtns,
+        (showPerfHud) => this.engine.settings.update({ showPerfHud })
+      )
+    );
+
+    agGrid.append(audioCol, gfxCol);
+    paneAudio.appendChild(agGrid);
+    this.settingsTabPanes.set('AUDIO', paneAudio);
+    body.appendChild(paneAudio);
+
+    modal.appendChild(body);
+
+    // Footer
+    const foot = document.createElement('div');
+    foot.className = 'rt-settings-foot';
+    const footLeft = document.createElement('div');
+    footLeft.className = 'rt-settings-foot-left';
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'rt-hangar-back rt-settings-reset';
+    resetBtn.textContent = 'STANDARD WIEDERHERSTELLEN';
+    this.attachUiAudio(resetBtn);
+    resetBtn.addEventListener('click', () => {
+      resetBtn.blur();
+      this.cancelKeyCapture();
+      this.engine.settings.resetToDefaults();
+      this.settingsResetStatusEl.textContent = 'STANDARDS WIEDERHERGESTELLT';
+      if (this.settingsResetTimer !== null) window.clearTimeout(this.settingsResetTimer);
+      this.settingsResetTimer = window.setTimeout(() => {
+        this.settingsResetStatusEl.textContent = '';
+        this.settingsResetTimer = null;
+      }, 2800);
+    });
+    this.settingsResetStatusEl = document.createElement('span');
+    this.settingsResetStatusEl.className = 'rt-settings-reset-msg';
+    footLeft.append(resetBtn, this.settingsResetStatusEl);
+
+    const doneBtn = document.createElement('button');
+    doneBtn.type = 'button';
+    doneBtn.className = 'rt-cta-amber rt-settings-done';
+    doneBtn.textContent = 'SCHLIESSEN [ESC]';
+    this.attachUiAudio(doneBtn);
+    doneBtn.addEventListener('click', () => {
+      doneBtn.blur();
+      this.setSettingsModalOpen(false);
+    });
+
+    foot.append(footLeft, doneBtn);
+    modal.appendChild(foot);
+
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) this.setSettingsModalOpen(false);
+    });
+    backdrop.appendChild(modal);
+    this.settingsModalEl = backdrop;
+    hud.appendChild(backdrop);
+
+    this.setSettingsTab('CONTROL');
+  }
+
+  private setSettingsTab(tab: SettingsTab): void {
+    this.cancelKeyCapture();
+    this.activeSettingsTab = tab;
+    for (const [id, btn] of this.settingsTabBtns) {
+      btn.classList.toggle('is-active', id === tab);
+    }
+    for (const [id, pane] of this.settingsTabPanes) {
+      pane.classList.toggle('is-hidden', id !== tab);
+    }
+    if (tab === 'HUD') {
+      this.renderHudPreview(this.engine.settings.getSnapshot());
+    }
+  }
+
+  private beginKeyCapture(action: KeyAction): void {
+    this.cancelKeyCapture();
+    this.capturingAction = action;
+    const pill = this.keybindPillBtns.get(action);
+    if (pill) {
+      pill.classList.add('is-capturing');
+      pill.textContent = 'TASTE DRÜCKEN...';
+    }
+  }
+
+  private cancelKeyCapture(): void {
+    if (this.capturingAction === null) return;
+    const action = this.capturingAction;
+    this.capturingAction = null;
+    const pill = this.keybindPillBtns.get(action);
+    if (pill) {
+      pill.classList.remove('is-capturing');
+      pill.textContent = this.engine.settings.getKeyLabel(action);
+    }
+  }
+
+  private handleRebindCapture = (event: KeyboardEvent): void => {
+    if (this.capturingAction === null) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+
+    if (event.code === 'Escape') {
+      this.cancelKeyCapture();
+      return;
+    }
+
+    const token = SettingsManager.eventToToken(event);
+    if (!token) return;
+
+    const action = this.capturingAction;
+    this.capturingAction = null;
+    const res = this.engine.settings.rebindKey(action, token);
+    const pill = this.keybindPillBtns.get(action);
+    if (pill) pill.classList.remove('is-capturing');
+
+    if (res.swappedWith) {
+      this.keybindNoticeEl.textContent =
+        `TASTE ${res.label} GETAUSCHT MIT „${SettingsManager.getActionLabel(res.swappedWith)}“`;
+      this.keybindNoticeEl.classList.add('is-warn');
+      if (this.keybindNoticeTimer !== null) window.clearTimeout(this.keybindNoticeTimer);
+      this.keybindNoticeTimer = window.setTimeout(() => {
+        this.keybindNoticeEl.textContent =
+          'Klicke eine Taste zum Neubelegen · [ESC] bricht ab · Konflikte werden automatisch getauscht';
+        this.keybindNoticeEl.classList.remove('is-warn');
+        this.keybindNoticeTimer = null;
+      }, 3500);
+    }
+    this.syncSettingsUI(this.engine.settings.getSnapshot());
+  };
+
+  private syncSettingsUI(s: Readonly<SettingsState>): void {
+    // Sync telemetry panel 2-way with showPerfHud
+    this.telemetryVisible = s.showPerfHud;
+    this.telemetryPanel.classList.toggle('is-hidden', !s.showPerfHud);
+    this.f3ToggleButton.classList.toggle('is-active', s.showPerfHud);
+
+    // Tab 1: STEUERUNG
+    for (const [k, btn] of this.setModeBtns) btn.classList.toggle('is-active', s.controlMode === k);
+    this.setSensSlider.value = String(s.mouseSensitivity);
+    this.setSensValEl.textContent = `${s.mouseSensitivity.toFixed(1)}×`;
+    for (const [k, btn] of this.setInvertBtns) btn.classList.toggle('is-active', s.invertPitch === k);
+    for (const [k, btn] of this.setGEfxBtns) btn.classList.toggle('is-active', s.gEffects === k);
+    for (const [k, btn] of this.setUnitBtns) btn.classList.toggle('is-active', s.units === k);
+
+    // Tab 2: TASTEN
+    for (const [action, pill] of this.keybindPillBtns) {
+      if (this.capturingAction === action) continue;
+      pill.textContent = SettingsManager.formatTokenLabel(s.keybinds[action]);
+    }
+
+    // Tab 3: HUD & VISIERE
+    for (const [key, ref] of this.setColorRefs) {
+      const val = s[key].toLowerCase();
+      ref.input.value = val;
+      ref.hex.textContent = val.toUpperCase();
+      for (const [hex, swBtn] of ref.swatches) {
+        swBtn.classList.toggle('is-active', hex === val);
+      }
+    }
+    const opPct = Math.round(s.hudOpacity * 100);
+    this.setHudOpacitySlider.value = String(opPct);
+    this.setHudOpacityValEl.textContent = `${opPct}%`;
+    for (const [k, btn] of this.setHudOutlineBtns) {
+      btn.classList.toggle('is-active', s.hudContrastOutline === k);
+    }
+
+    // Tab 4: AUDIO & GRAFIK
+    for (const [key, ref] of this.setVolRefs) {
+      const pct = Math.round(s[key] * 100);
+      ref.slider.value = String(pct);
+      ref.val.textContent = `${pct}%`;
+    }
+    this.setFovSlider.value = String(s.fovDeg);
+    this.setFovValEl.textContent = `${s.fovDeg}°`;
+    for (const [k, btn] of this.setSmokeBtns) btn.classList.toggle('is-active', s.smokeQuality === k);
+    for (const [k, btn] of this.setPerfBtns) btn.classList.toggle('is-active', s.showPerfHud === k);
+
+    if (this.settingsModalOpen && this.activeSettingsTab === 'HUD') {
+      this.renderHudPreview(s);
+    }
+  }
+
+  private renderHudPreview(s: Readonly<SettingsState>): void {
+    const canvas = this.hudPreviewCanvas;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = canvas.width;
+    const h = canvas.height;
+    const cx = w * 0.5;
+    const cy = h * 0.52;
+
+    // Bright daylight sky + sun glare + ocean horizon backdrop to test contrast outline!
+    const skyGrad = ctx.createLinearGradient(0, 0, 0, cy + 16);
+    skyGrad.addColorStop(0, '#2c5f96');
+    skyGrad.addColorStop(0.55, '#7db2dc');
+    skyGrad.addColorStop(1, '#dcebf7');
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(0, 0, w, cy + 16);
+
+    const sunGrad = ctx.createRadialGradient(w * 0.62, cy * 0.42, 4, w * 0.62, cy * 0.42, 82);
+    sunGrad.addColorStop(0, 'rgba(255, 252, 232, 0.95)');
+    sunGrad.addColorStop(0.4, 'rgba(255, 236, 190, 0.42)');
+    sunGrad.addColorStop(1, 'rgba(255, 236, 190, 0)');
+    ctx.fillStyle = sunGrad;
+    ctx.fillRect(0, 0, w, cy + 16);
+
+    const seaGrad = ctx.createLinearGradient(0, cy + 16, 0, h);
+    seaGrad.addColorStop(0, '#2b5578');
+    seaGrad.addColorStop(1, '#102438');
+    ctx.fillStyle = seaGrad;
+    ctx.fillRect(0, cy + 16, w, h - (cy + 16));
+
+    ctx.save();
+    ctx.globalAlpha = s.hudOpacity;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    const outline = s.hudContrastOutline;
+    const setShadow = (col: string) => {
+      if (outline) {
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.92)';
+        ctx.shadowBlur = 3;
+      } else {
+        ctx.shadowColor = col;
+        ctx.shadowBlur = 5;
+      }
+    };
+
+    // Pitch ladder & horizon
+    setShadow(s.hudBaseColor);
+    ctx.strokeStyle = s.hudBaseColor;
+    ctx.fillStyle = s.hudBaseColor;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(cx - 64, cy + 16);
+    ctx.lineTo(cx - 18, cy + 16);
+    ctx.moveTo(cx + 18, cy + 16);
+    ctx.lineTo(cx + 64, cy + 16);
+    // +10° pitch rung
+    ctx.moveTo(cx - 38, cy - 22);
+    ctx.lineTo(cx - 16, cy - 22);
+    ctx.lineTo(cx - 16, cy - 17);
+    ctx.moveTo(cx + 38, cy - 22);
+    ctx.lineTo(cx + 16, cy - 22);
+    ctx.lineTo(cx + 16, cy - 17);
+    ctx.stroke();
+
+    // Waterline (-v-)
+    const drawWl = () => {
+      ctx.beginPath();
+      ctx.moveTo(cx - 14, cy);
+      ctx.lineTo(cx - 6, cy);
+      ctx.lineTo(cx - 3, cy + 5);
+      ctx.lineTo(cx, cy);
+      ctx.lineTo(cx + 3, cy + 5);
+      ctx.lineTo(cx + 6, cy);
+      ctx.lineTo(cx + 14, cy);
+      ctx.stroke();
+    };
+    if (outline) {
+      ctx.strokeStyle = 'rgba(0,0,0,0.82)';
+      ctx.lineWidth = 3.2;
+      drawWl();
+    }
+    ctx.strokeStyle = s.hudBaseColor;
+    ctx.lineWidth = 1.5;
+    drawWl();
+
+    // Speed & Altitude boxes (reflecting unit system!)
+    const isMetric = s.units === 'METRIC';
+    ctx.font = '700 10px "JetBrains Mono", monospace';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = 'rgba(4,16,8,0.62)';
+    ctx.fillRect(10, cy - 10, 44, 20);
+    ctx.fillRect(w - 56, cy - 10, 46, 20);
+    ctx.strokeStyle = s.hudBaseColor;
+    ctx.lineWidth = 1.3;
+    ctx.strokeRect(10, cy - 10, 44, 20);
+    ctx.strokeRect(w - 56, cy - 10, 46, 20);
+    ctx.fillStyle = s.hudBaseColor;
+    ctx.textAlign = 'center';
+    ctx.fillText(isMetric ? '667' : '360', 32, cy);
+    ctx.fillText(isMetric ? '1.5K' : '5.0K', w - 33, cy);
+    ctx.font = '600 8px "JetBrains Mono", monospace';
+    ctx.fillText(isMetric ? 'KM/H' : 'KTS', 32, cy - 17);
+    ctx.fillText(isMetric ? 'ALT M' : 'ALT FT', w - 33, cy - 17);
+
+    // Mouse-Aim ring
+    ctx.strokeStyle = s.hudBaseColor;
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.arc(cx + 22, cy - 14, 11, 0.25, Math.PI * 0.5 - 0.25);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx + 22, cy - 14, 11, Math.PI * 0.5 + 0.25, Math.PI - 0.25);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx + 22, cy - 14, 11, Math.PI + 0.25, Math.PI * 1.5 - 0.25);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx + 22, cy - 14, 11, Math.PI * 1.5 + 0.25, Math.PI * 2 - 0.25);
+    ctx.stroke();
+
+    // CCIP Fall Line & Pipper (ccipColor)
+    ctx.shadowBlur = 0;
+    const ccipX = cx - 8;
+    const ccipY = cy + 62;
+    const drawCcip = () => {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy + 7);
+      ctx.lineTo(ccipX, ccipY - 10);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(ccipX, ccipY, 10, 0, Math.PI * 2);
+      ctx.stroke();
+    };
+    if (outline) {
+      ctx.strokeStyle = 'rgba(0,0,0,0.85)';
+      ctx.lineWidth = 3.4;
+      drawCcip();
+    }
+    ctx.strokeStyle = s.ccipColor;
+    ctx.lineWidth = 1.7;
+    drawCcip();
+    ctx.fillStyle = s.ccipColor;
+    ctx.beginPath();
+    ctx.arc(ccipX, ccipY, 1.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.font = '700 8.5px "JetBrains Mono", monospace';
+    ctx.fillText('CCIP 2.4S', ccipX, ccipY + 18);
+
+    // Locked Missile Reticle + Diamond (lockColor)
+    const lx = w * 0.68;
+    const ly = h * 0.30;
+    setShadow(s.lockColor);
+    const drawLock = () => {
+      ctx.beginPath();
+      ctx.arc(lx, ly, 15, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(lx, ly - 8);
+      ctx.lineTo(lx + 8, ly);
+      ctx.lineTo(lx, ly + 8);
+      ctx.lineTo(lx - 8, ly);
+      ctx.closePath();
+      ctx.stroke();
+    };
+    if (outline) {
+      ctx.strokeStyle = 'rgba(0,0,0,0.8)';
+      ctx.lineWidth = 3.2;
+      drawLock();
+    }
+    ctx.strokeStyle = s.lockColor;
+    ctx.fillStyle = s.lockColor;
+    ctx.lineWidth = 1.8;
+    drawLock();
+    ctx.fillText('IR LOCK', lx, ly - 22);
+
+    // Hostile Bandit + Ship Markers (enemyColor)
+    setShadow(s.enemyColor);
+    ctx.strokeStyle = s.enemyColor;
+    ctx.fillStyle = s.enemyColor;
+    ctx.lineWidth = 1.5;
+    const bx = w * 0.30;
+    const by = h * 0.27;
+    ctx.beginPath();
+    ctx.moveTo(bx, by - 7);
+    ctx.lineTo(bx + 7, by);
+    ctx.lineTo(bx, by + 7);
+    ctx.lineTo(bx - 7, by);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.fillText(isMetric ? '6.2KM' : '3.4NM', bx, by + 15);
+
+    const sx = w * 0.72;
+    const sy = cy + 44;
+    ctx.strokeRect(sx - 7, sy - 7, 14, 14);
+    ctx.fillText('DDG', sx, sy + 15);
+
+    ctx.restore();
   }
 
   private setMenuScreen(screen: MenuScreen): void {
@@ -1508,9 +2331,16 @@ export class Overlay {
     this.engine.openMainMenu();
   }
 
-  private setControlsModalOpen(open: boolean): void {
-    this.controlsModalOpen = open;
-    this.menuControlsModalEl.classList.toggle('is-hidden', !open);
+  private setSettingsModalOpen(open: boolean): void {
+    if (!open) {
+      this.cancelKeyCapture();
+    }
+    this.settingsModalOpen = open;
+    this.settingsModalEl.classList.toggle('is-hidden', !open);
+    this.engine.setSettingsModalOpen(open);
+    if (open && this.activeSettingsTab === 'HUD') {
+      this.renderHudPreview(this.engine.settings.getSnapshot());
+    }
   }
 
   private toggleOptionsDrawer(): void {
@@ -1609,9 +2439,7 @@ export class Overlay {
   }
 
   private toggleTelemetry(): void {
-    this.telemetryVisible = !this.telemetryVisible;
-    this.telemetryPanel.classList.toggle('is-hidden', !this.telemetryVisible);
-    this.f3ToggleButton.classList.toggle('is-active', this.telemetryVisible);
+    this.engine.settings.update({ showPerfHud: !this.telemetryVisible });
   }
 
   private sync(snap: TelemetrySnapshot): void {
@@ -1664,7 +2492,7 @@ export class Overlay {
       } else {
         this.setMenuScreen('HOME');
       }
-      this.setControlsModalOpen(false);
+      this.setSettingsModalOpen(false);
       const defaultItem =
         sessionStarted && !isCrashed && !missionFailed ? this.menuResumeBtn : this.menuQuickStartBtn;
       for (const item of this.menuRailButtons) {
@@ -1861,7 +2689,8 @@ export class Overlay {
         this.trackerDetailEl.textContent = mission.objectiveDetailLine;
         const jetCount = Math.max(2, snap.alliedCount ?? mission.wingmanCount + 1);
         const orderTxt = snap.wingmanOrder === 'ENGAGE' ? 'ANGRIFF' : 'FORMATION';
-        this.trackerWingmanEl.textContent = `[Y] STAFFEL (${jetCount} JETS): ${orderTxt}`;
+        const sqKey = this.engine.settings.getKeyLabel('squadronCommand');
+        this.trackerWingmanEl.textContent = `[${sqKey}] STAFFEL (${jetCount} JETS): ${orderTxt}`;
         this.trackerWingmanEl.classList.toggle('is-engage', snap.wingmanOrder === 'ENGAGE');
         this.trackerRtbBtn.classList.toggle('is-hidden', mission.status !== 'RTB');
       } else {
@@ -1905,9 +2734,6 @@ export class Overlay {
     }
 
     this.f3ToggleButton.classList.toggle('is-active', this.telemetryVisible);
-    const invPitch = snap.flight.invertPitch;
-    this.ctrlInvertPitchBtn.textContent = invPitch ? '[I] PITCH: INVERT' : '[I] PITCH: NORM';
-    this.ctrlInvertPitchBtn.classList.toggle('is-active', invPitch);
     this.stormFlashBtn.style.display =
       snap.weather === 'STORM' || snap.weather === 'N-STORM' ? 'inline-flex' : 'none';
     const isTgp = snap.cameraMode === 'TGP';
@@ -1969,6 +2795,9 @@ export class Overlay {
   }
 
   private handleKeyDown = (event: KeyboardEvent): void => {
+    if (this.capturingAction !== null) {
+      return;
+    }
     const target = event.target as HTMLElement | null;
     if (
       target &&
@@ -1983,6 +2812,14 @@ export class Overlay {
       return;
     }
 
+    if (event.key === 'F2') {
+      event.preventDefault();
+      if (!this.lastMenuOpen && !this.settingsModalOpen) {
+        this.engine.togglePointerLock();
+      }
+      return;
+    }
+
     if (event.metaKey || event.ctrlKey || event.altKey) {
       return;
     }
@@ -1990,8 +2827,8 @@ export class Overlay {
     const k = event.key.toLowerCase();
     if (k === 'escape') {
       event.preventDefault();
-      if (this.controlsModalOpen) {
-        this.setControlsModalOpen(false);
+      if (this.settingsModalOpen) {
+        this.setSettingsModalOpen(false);
       } else if (!this.debriefModal.classList.contains('is-hidden')) {
         this.debriefDismissed = true;
         this.openMenuOn('HOME');
@@ -2007,16 +2844,24 @@ export class Overlay {
 
     if (event.key === '?' || (event.key === '/' && !event.ctrlKey && !event.metaKey)) {
       event.preventDefault();
-      this.setControlsModalOpen(!this.controlsModalOpen);
+      this.setSettingsModalOpen(!this.settingsModalOpen);
       return;
     }
 
-    if (k === 'm') {
+    // Suppress ALL other flight/menu hotkeys while EINSTELLUNGEN modal is open
+    if (this.settingsModalOpen) {
+      return;
+    }
+
+    const tok = SettingsManager.eventToToken(event);
+    const isRebound = tok ? this.engine.settings.isTokenBoundAnywhere(tok) : false;
+
+    if (k === 'm' && (!isRebound || this.lastMenuOpen)) {
       this.engine.toggleAudioMute();
       return;
     }
 
-    if (k === 'j') {
+    if (k === 'j' && (!isRebound || this.lastMenuOpen)) {
       event.preventDefault();
       if (!this.lastMenuOpen) {
         this.openMenuOn('MISSIONS');
@@ -2047,6 +2892,26 @@ export class Overlay {
     // Ignore flight/camera hotkeys while Main Menu overlay is open
     if (this.lastMenuOpen) return;
 
+    // Dynamic rebindable camera / ACLS / squadron actions take priority
+    if (this.engine.settings.matchesEvent('cycleCamera', event)) {
+      event.preventDefault();
+      this.engine.cycleQuickCamera();
+      return;
+    }
+    if (this.engine.settings.matchesEvent('aclsAutoland', event)) {
+      event.preventDefault();
+      this.engine.toggleAclsAutoland();
+      return;
+    }
+    if (this.engine.settings.matchesEvent('squadronCommand', event)) {
+      event.preventDefault();
+      this.engine.cycleWingmanOrder();
+      return;
+    }
+
+    // Guard fixed shortcuts so rebindable flight/combat keys never double-trigger
+    if (isRebound) return;
+
     switch (event.code) {
       case 'Digit1':
         this.engine.setCameraMode('COCKPIT');
@@ -2068,21 +2933,6 @@ export class Overlay {
     }
 
     switch (k) {
-      case 'v':
-        event.preventDefault();
-        this.engine.cycleQuickCamera();
-        break;
-      case 'x':
-        this.engine.togglePointerLock();
-        break;
-      case 'p':
-        event.preventDefault();
-        this.engine.toggleAclsAutoland();
-        break;
-      case 'y':
-        event.preventDefault();
-        this.engine.cycleWingmanOrder();
-        break;
       case 'z':
         if (this.engine.getCameraMode() === 'TGP') {
           event.preventDefault();
